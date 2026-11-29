@@ -4,7 +4,7 @@ import { BryntumSchedulerPro } from '@bryntum/schedulerpro-vue-3';
 import HighLevelBoard from './HighLevelBoard.vue';
 import {
     schedulerProConfig, uiHooks, colorState, searchState, stripNotesFor, noteKeyOf, stripNotesOf, setStripNotes, tipPoQuery, tipKeyOf, tipDataFromCache, warmTipCache, fetchBarHistory, barHistoryIds, invalidateBarHistory, buyerColorOf, autoBuyerColor, buyerKey, textOnColor, BUYER_PALETTE, styleColorOf, productTypeColor, PLAN_STATE_COLORS, recalcCapacity, planOrderDrop,
-    pushFollowers, pullFlushFollowers, packBoardGaps, enforceSequentialLines, buildLineIndex, computeInsertStart, invalidateBarsByLine, barsOnLine, tryMergeAdjacent, keptApart, splitBarIntoPieces, mergeBars, nextStripEventCode, noteManualGap, lineIdOf, isHoldingRes, isSewingRes, isHoldId, firstHoldId, pickHoldId, floorLabelOf, setBarTooltipEnabled, removedDbEventIds, applyLearningCurves, deriveLcForPlacement, invalidateWorkDayCache,
+    pushFollowers, pullFlushFollowers, packBoardGaps, enforceSequentialLines, buildLineIndex, computeInsertStart, invalidateBarsByLine, barsOnLine, tryMergeAdjacent, keptApart, joinSideBySide, splitBarIntoPieces, mergeBars, nextStripEventCode, noteManualGap, lineIdOf, isHoldingRes, isSewingRes, isHoldId, firstHoldId, pickHoldId, floorLabelOf, setBarTooltipEnabled, removedDbEventIds, applyLearningCurves, deriveLcForPlacement, invalidateWorkDayCache,
     refreshGrandTotals, beginBoardInteraction, endBoardInteraction, isBoardInteracting, BAR_H_RATIO,
     applyLineFormulaDuration, sopForRaw, lineCalcParams, tooltipEfficiency, simulateStrip, lcAtDone, rampDaysRun, holdCapacitySet, itemLabelOf, headerDayQty, prof
 } from './AppConfig.js';
@@ -5819,6 +5819,9 @@ function applyPullForward(plan = null, { mouse = null } = {}) {
         return;
     }
     try { stmTx && stm.stopTransaction?.(); } catch { /* no tx */ }
+    // pulled flush: strips of one order + colour side by side become one
+    const pfJoined = joinSideBySide(s, [...new Set(applied.map(a => lineIdOf(s, a.rec)))]);
+    if (pfJoined.length) toast(`${pfJoined.length} side-by-side strip(s) of the same order + colour joined into one`, 'ok');
     // Audit trail: scope, user, before/after per bar
     linkAudit(p.changes.map(c => ({
         eventId : String(c.id).replace(/^db-/, ''), action : 'pull-forward',
@@ -13631,7 +13634,10 @@ function computeBarForecast(s, ev, actDays, todayYmd) {
     // verified cumulative actual = what the board holds as made (hand entries +
     // ERP, applyProdUpdates) — never less than the quantity production already
     // cut off the saved start (madeBase: the bar stands for the rest only)
-    const made = Math.max(Number(raw.made) || 0, Number(raw.madeBase) || 0);
+    // — a madeBase on a strip that has NO production of its own is stale (a
+    // split / re-cut copied it: GSL-251164's 1,055 strip carried 9,507 with
+    // nothing sewn and showed "remaining 0"), it never counts as made
+    const made = Number(raw.made) > 0 ? Math.max(Number(raw.made), Number(raw.madeBase) || 0) : 0;
     // Only REAL production opens a progress / forecast view: board
     // production, a hand entry, or ERP output ATTRIBUTED to this strip's
     // line. PO-level rows the ERP could not put on a line (24 sample pcs
@@ -16583,6 +16589,10 @@ async function placeCarried(date, resourceRecord) {
         }
         // Consolidated group: the other bars of the order follow onto the row
         placeGroupMembers(s, rec, targetId, false);
+        // strips of one order + colour now standing side by side on the line
+        // are ONE strip (a group drop sets them down flush)
+        const joined = joinSideBySide(s, [targetId]);
+        if (joined.length) { applyLearningCurves(s, { lineIds : [targetId] }); toast(`${joined.length} side-by-side strip(s) of the same order + colour joined into one`, 'ok'); }
         // Rule: a bar pushed past the visible range must stay real & visible —
         // extend the timeline instead of letting it render nowhere
         let maxEnd = end;

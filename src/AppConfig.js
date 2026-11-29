@@ -4,7 +4,7 @@ import {
     PLAN_START, PLAN_END, VIEW_START, VIEW_END, TOTAL_AVAIL_MIN,
     computeLineUtil, calcRisk, addWorkDays, isFriday, isOffDay, isLineOffDay, nextLineWorkingDay, lineOverrideOf, fmtQty, fmtDate,
     buildManpowerRanges, buildOffDayRanges, nextWorkingDay,
-    startOfWorkDay, endOfWork, endOfWorkDay, workEndOfDay, nextStartAfter, workDaysBetween,
+    startOfWorkDay, endOfWork, endOfWorkDay, workEndOfDay, nextStartAfter, workDaysBetween, startOfNextWorkDay,
     clampIntoWorkWindow,
     elapsedDays, orderTypeOf, barDisplayLine, barStyleLine, barProductLine, addCalDays, randSmv, productTypeFor,
     mbmOrderNo, orderDeliveryOf, fmtDateDdMonRr, erpOrderInfo, orderTwinOf, osInfoOf, barOrderNo, barStyleOf, barBuyerOf, buyerShortOf, garmentTypeOf, resolveProfileType, resolveProfileEfficiency,
@@ -2008,6 +2008,24 @@ export function mergeBars(scheduler, recs) {
 // ---------------------------------------------------------------------------
 const SIDE_BY_SIDE_MS = 2 * 3600 * 1000;
 
+// Working minutes between two instants (the working windows of the days in
+// between) — the board length of a bar, in the units endOfWork consumes
+function workMinBetween(a, b) {
+    // the same walk addWorkingMinutes (endOfWork) makes, so the two agree
+    const end = new Date(b);
+    let t = clampIntoWorkWindow(new Date(a));
+    let m = 0;
+    for (let g = 0; g < 3000 && t < end; g++) {
+        const we = workEndOfDay(t);
+        const upto = we < end ? we : end;
+        if (upto > t) m += (upto - t) / 60000;
+        const nt = startOfNextWorkDay(t);
+        if (+nt <= +t) break;
+        t = nt;
+    }
+    return m;
+}
+
 // "Keep separate from other strips" that the PLANNER ticked (strip
 // properties → keepSepUser). Auto plan marks its own split / gap-fill pieces
 // keepSeparate too (raw.split / gapFill / pieceOf) — that flag never stopped
@@ -2067,8 +2085,16 @@ export function tryMergeAdjacent(scheduler, rec, targetLineId = null) {
         // "Keep separate from other strips" (strip properties) blocks re-join
         // — the planner's tick, not the flag Auto plan puts on its pieces
         if (keptApart(rp) || keptApart(rn)) continue;
+        // a completed strip, or a LATER strip with production of its own
+        // (its output and anchor would be lost in the sum), stays apart
+        if (rp.status === 'completed' || rn.status === 'completed' || (Number(rn.made) || 0) > 0) continue;
         let qty  = rp.qty + rn.qty;
-        let dur  = rp.dur + rn.dur;
+        // the length the two strips STAND for on the board (raw.dur of a bar
+        // production cut is its original length — summed, the joined strip
+        // ran over the next bar: GSL-251164 7,924 + 1,055 + 643 ended 12/02
+        // 11:17 with the 1,433 strip at 09:52)
+        let dur  = (workMinBetween(prev.startDate, prev.endDate) + workMinBetween(next.startDate, next.endDate)) / WORK_MIN_PER_DAY;
+        if (!(dur > 0)) dur = rp.dur + rn.dur;
         // never more than the order's rows (the part over them was a duplicate)
         const { cap, base : rowsBase } = rowsPlanCapOf([rp, rn]);
         if (cap > 0 && qty > cap + capTol(cap)) {
@@ -2098,6 +2124,30 @@ export function tryMergeAdjacent(scheduler, rec, targetLineId = null) {
         raw = rp;
     }
     return merged;
+}
+
+// Every pair of side-by-side strips of one order + colour on the given lines
+// joins into one strip (planner, 2026-11-29, GSL-251164 on CEIL Line 01:
+// four strips of the order moved together and standing flush stayed four).
+// Runs after the planner's own moves (drop, group drop, Pull Forward) —
+// never on load. Returns the joins made.
+export function joinSideBySide(scheduler, lineIds) {
+    const out = [];
+    for (const lid of new Set((lineIds || []).filter(Boolean))) {
+        if (isHoldId(lid)) continue;
+        for (let guard = 0; guard < 200; guard++) {
+            invalidateBarsByLine();
+            const bars = barsOnLine(scheduler, lid)
+                .filter(ev => ev.data?.raw && !ev.data.raw.stage && ev.draggable !== false)
+                .sort((a, b) => a.startDate - b.startDate);
+            let m = null;
+            for (const ev of bars) { m = tryMergeAdjacent(scheduler, ev, lid); if (m) break; }
+            if (!m) break;
+            out.push(m);
+        }
+    }
+    invalidateBarsByLine();
+    return out;
 }
 
 // DB-persisted events removed from the board (e.g. a strip merged back into
