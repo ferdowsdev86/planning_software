@@ -10,7 +10,7 @@ import compression from 'compression';
 import cors from 'cors';
 import mysql from 'mysql2/promise';
 import { groupAndSplit, deliveryStatus, firstGroupDelivery } from './groupingService.mjs';
-import { reconcileSewingOutput, sewKeyOfRow, sewingOutputSql } from './sewingOutput.mjs';
+import { reconcileSewingOutput, sewKeyOfRow, sewingOutputSql, boardToday } from './sewingOutput.mjs';
 import { sewingActualsSql, normalizeActualRows } from './sewingActuals.mjs';
 import { buildBarHistory } from './barHistory.mjs';
 import { resolveEffectivePcd, projectedEligibility } from './pcdService.mjs';
@@ -374,8 +374,11 @@ async function sewingOutputForRows(rows, q = pool) {
               WHERE erp_po_id IN (${part.map(() => '?').join(',')}) AND planning_status != 'cancelled'`, part);
         for (const r of sib) { if (!have.has(Number(r.id))) { have.add(Number(r.id)); lotRows.push(r); } }
     }
+    // up to YESTERDAY: the running day's output is never taken off the board
+    // (sewingOutput.mjs — the production table and its reports hold today)
+    const today = boardToday();
     for (const part of chunks(allPo)) {
-        const [outRows] = await q.query(sewingOutputSql(ERP_DB, part.length), part);
+        const [outRows] = await q.query(sewingOutputSql(ERP_DB, part.length, true), [...part, today]);
         output.push(...outRows);
     }
     return reconcileSewingOutput([...rows, ...lotRows], poMaster, osColor, output);

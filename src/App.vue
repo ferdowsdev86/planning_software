@@ -21,6 +21,7 @@ import {
 import { deliveryMonthColor, lineOverrideOf, isLineOffDay, clampIntoLineWorkWindow, productTypeFor, erpOrderInfo, orderTwinOf, WORK_SNAP_MIN } from './planningData.js';
 import { AP_LOCK_DAYS, AP_LOCK_CHOICES, AP_HOLD_SPACE, AP_GROUP_DELIVERY_WINDOW_DAYS, joinsDeliveryGroup, lockWindow, lockHoldReason, overlapsLock, holdReason, remainingToPlan, attributeErpOutput } from './autoPlanRules.mjs';
 import { planAutoV2, AP2_NO_SPACE, scheduleMetrics } from './autoPlanV2.mjs';
+import { boardProduction, lastWorkingDayBefore } from './prodDayRules.mjs';
 import { balanceSplits } from './equalOrderService.mjs';
 import { curveLag, consumePlan } from './learningCurveService.mjs';
 import { planQtyChange, orderShares, qtyTol } from './qtyUpdateService.mjs';
@@ -63,7 +64,7 @@ const legendBar = computed(() => {
     const dd = d => (d && !Number.isNaN(+d) ? fmtDateDdMonRr(d) : '—');
     const floatDays = ship && end ? Math.round((ship.setHours(0, 0, 0, 0) - new Date(end).setHours(0, 0, 0, 0)) / 864e5) : null;
     let made = Number(r.made) || 0;
-    if (!made && src.id) { try { made = madeOf(loadProdStore(), String(src.id)); } catch { /* none */ } }
+    if (!made && src.id) { try { made = madeOf(boardProdStore(), String(src.id)); } catch { /* none */ } }
     const lid  = src.lid || null;
     const base = Number(r.planEff) > 0 ? Number(r.planEff) : (buyerDefaultEff(r.buyer) ?? (lid ? tooltipEfficiency(lid, r.productType) : null));
     const strip = Number(r.stripEff) > 0 ? Number(r.stripEff) : 100;
@@ -12908,7 +12909,7 @@ function exportPlanBeforePcdExcel() {
 // ---------------------------------------------------------------------------
 const puOpen = ref(false);
 const puMin  = ref(false);
-const puDate = ref(isoInputDate(new Date()));
+const puDate = ref(isoInputDate(lastWorkingDayBefore(new Date(), isOffDay)));   // re-set on every open (openProdUpdate)
 const puRows = ref([]);
 // Totals of the "Update a date" table (Prod Qty follows what is typed)
 // Planned output of one bar on one date: the production model run from the
@@ -13156,6 +13157,13 @@ const loadProdStore = () => {
 const madeOf = (store, evId) =>
     Object.values(store[evId] || {}).reduce((a, v) => a + (Number(v) || 0), 0);
 
+// What the BOARD may count of that store: production up to YESTERDAY. The
+// running day has no final figure — its rows (typed, or synced from the ERP
+// through the day) stay in the production table for the dialogs and reports
+// and reach the strips when the day is over (planner, 2026-11-29: "under no
+// circumstances is the current date's production taken off the board").
+const boardProdStore = () => boardProduction(loadProdStore(), ymdOf(new Date()));
+
 // Push saved production totals into the strips: progress % and remaining.
 // FastReact behaviour: the produced part is CUT OFF the front of the bar -
 // the bar gets shorter from the left while the future days stay unchanged.
@@ -13303,7 +13311,8 @@ function repairPeakRateCut(s, ev, lid, made, dayRec) {
 // start or end changes — a reload shows the saved plan exactly
 function applyProdUpdates(s, { push = true, cut = true } = {}) {
     if (!s) return;
-    const store = loadProdStore();
+    // up to yesterday — today's production never touches a strip (boardProdStore)
+    const store = boardProdStore();
     try { applyErpOutput(s, store); }
     catch (e) { console.warn('[production] ERP output not applied:', e.message); }
     s.eventStore?.suspendEvents?.();
@@ -13712,8 +13721,17 @@ function computeBarForecast(s, ev, actDays, todayYmd) {
     };
 }
 
+// The day the dialog opens on: the last working day BEFORE today — yesterday,
+// or the day before it when the board shows yesterday off (planner,
+// 2026-11-29). Today is a day still being sewn: its figures are for the
+// report, never for the board; the planner can still pick it by hand.
+const puDefaultDate = () => {
+    try { return isoInputDate(lastWorkingDayBefore(new Date(), isOffDay)); }
+    catch { return isoInputDate(addCalDays(new Date(), -1)); }
+};
 function openProdUpdate() {
     openMenu.value = null;
+    puDate.value = puDefaultDate();
     buildPuRows();
     puOpen.value = true;
     puMin.value = false;
@@ -13948,7 +13966,9 @@ function saveProdUpdate() {
         saveDate      : puDate.value
     }));
     saveProdUpdatesDb(payload)
-        .then(res => toast(`Production saved to fastreact DB (day_production_update_plan) — ${res.saved} row(s), strips updated`, 'ok'))
+        .then(res => toast(puDate.value >= isoInputDate(new Date())
+            ? `Production of ${puDate.value} saved (${res.saved} row(s)) — a day still running: in the report only, the strips take it when the day is over`
+            : `Production saved to fastreact DB (day_production_update_plan) — ${res.saved} row(s), strips updated`, 'ok'))
         .catch(e => toast(`DB save failed (${e.message}) — saved locally only`, 'warn'));
 }
 
@@ -19701,6 +19721,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <label class="dp-range">Save date
                             <input v-model="puDate" class="cal-in dp-date" type="date">
                         </label>
+                        <span v-if="puDate >= isoInputDate(new Date())" class="pu-today-note" title="A day still being sewn has no final figure. Its production is kept for the report; the strips on the board count production up to yesterday and take this day's figure when the day is over.">⏳ চলতি দিন — শুধু report; board-এর strip থেকে কাটে না</span>
                         <button class="dp-act dp-act-gen" @click="buildPuRows">⟳ Load</button>
                         <button class="dp-act dp-act-gen" :disabled="puBusy" title="Pull the ERP's sewing output of this date (and the two days before) into the production table now — line to line, else the PO's / order's bars" @click="puSyncErpNow">⬇ Sync ERP now</button>
                         <button class="dp-act dp-act-xls" :disabled="!puRows.length" @click="saveProdUpdate">💾 Save</button>
@@ -22723,6 +22744,7 @@ body {
 .pu-unit-tot { margin-left : 14px; font-weight : normal; font-size : 11px; color : #345; }
 .pu-q { width : 140px; }
 .pu-dim { opacity : .5; }
+.pu-today-note { margin-left : 6px; padding : 2px 8px; border-radius : 10px; background : #fff4d6; border : 1px solid #e0b84a; color : #6b4a00; font-size : 11.5px; font-weight : 600; white-space : nowrap; }
 .pu-osum { padding : 4px 10px 6px; font-size : 12px; color : #233; display : flex; flex-wrap : wrap; gap : 6px 18px; border-bottom : 1px solid #dde; }
 .pu-osum-i b { color : #1a5c2e; }
 /* "Update a date": the filtered order's production date by date */

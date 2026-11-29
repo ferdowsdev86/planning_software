@@ -57,12 +57,22 @@
 // sewing output filter, for a daily_productions alias
 export const SEW_OUT_SQL = (a = 'd') => `${a}.mr_operation_type_id = 2 AND ${a}.status = 'out'`;
 
+// THE RUNNING DAY IS NOT COUNTED (planner, 2026-11-29: "under no
+// circumstances is the current date's production taken off the board"): a day
+// still being sewn has no final figure, so the output every board figure is
+// built on — a bar's sewn quantity, the pool's remaining, the lists — stops
+// at YESTERDAY. `before` = today's date (yyyy-mm-dd, the factory's day); the
+// production table and its reports read the day's rows themselves.
+export const boardToday = (now = new Date()) =>
+    new Intl.DateTimeFormat('en-CA', { timeZone : 'Asia/Dhaka', year : 'numeric', month : '2-digit', day : '2-digit' }).format(now);
+
 // one grouped read per PO identity — before any join to planning rows
-export const sewingOutputSql = (erpDb, n) => `
+// (params: the PO ids, then — with `before` — the first date NOT counted)
+export const sewingOutputSql = (erpDb, n, before = false) => `
     SELECT d.po_id, d.clr_id, d.prod_unit_id, d.order_id, SUM(d.prod_qty) AS qty,
            COUNT(DISTINCT d.prod_date) AS days, MIN(d.prod_date) AS first_date, MAX(d.prod_date) AS last_date
       FROM \`${erpDb}\`.daily_productions d
-     WHERE ${SEW_OUT_SQL('d')} AND d.po_id IN (${Array(n).fill('?').join(',')})
+     WHERE ${SEW_OUT_SQL('d')} AND d.po_id IN (${Array(n).fill('?').join(',')})${before ? ' AND d.prod_date < ?' : ''}
      GROUP BY d.po_id, d.clr_id, d.prod_unit_id, d.order_id`;
 
 // planning row → { kind, poId, ocId }   (ocId: os_order_color.id to resolve)

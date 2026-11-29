@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reconcileSewingOutput, sewKeyOfRow, sewingOutputSql, SEW_OUT_SQL } from './sewingOutput.mjs';
+import { reconcileSewingOutput, sewKeyOfRow, sewingOutputSql, SEW_OUT_SQL, boardToday } from './sewingOutput.mjs';
 
 const po = (clr, order = 900) => ({ clr_id : clr, order_id : order });
 
@@ -11,6 +11,17 @@ test('source filter: sewing out rows only, grouped per PO identity before any jo
     assert.match(sql, /d\.po_id IN \(\?,\?,\?\)/);
     assert.match(sql, /GROUP BY d\.po_id, d\.clr_id, d\.prod_unit_id, d\.order_id/);
     assert.doesNotMatch(sql, /JOIN/);
+    assert.doesNotMatch(sql, /prod_date </);
+});
+
+test('the running day is not counted: the board\'s output stops before today (the factory\'s date)', () => {
+    const sql = sewingOutputSql('cuttingedgedb', 2, true);
+    assert.match(sql, /d\.po_id IN \(\?,\?\) AND d\.prod_date < \?/);
+    assert.equal((sql.match(/\?/g) || []).length, 3);                       // the PO ids, then the date
+    // today = the day in Asia/Dhaka, whatever the server's own zone
+    assert.equal(boardToday(new Date('2026-11-29T12:34:00Z')), '2026-11-29');    // 18:34 in Dhaka
+    assert.equal(boardToday(new Date('2026-11-29T18:30:00Z')), '2026-11-30');    // 00:30 the next day in Dhaka
+    assert.equal(boardToday(new Date('2026-11-28T17:59:00Z')), '2026-11-28');    // 23:59 in Dhaka
 });
 
 test('row keys: in-house PO, OS colour row, OS size-key row, projection', () => {
