@@ -13004,21 +13004,48 @@ const puFrom   = ref(isoInputDate(addCalDays(new Date(), -6)));
 const puTo     = ref(isoInputDate(new Date()));
 const puReport = shallowRef(null);
 const puBusy   = ref(false);
+// Style / Order search of the report (planner, 2026-11-29): with a style or
+// order given the report shows EVERY production of it, on every line, from
+// its first day up to the "As of" date (no date → up to today) — "how much of
+// this order has been sewn so far, where"; without one, the dates alone:
+// From → To, or one "As of" date = that day's production line-wise
+const puStyleQ = ref('');
+const puOrderQ = ref('');
+const puByOrder = computed(() => !!(String(puStyleQ.value || '').trim() || String(puOrderQ.value || '').trim()));
 
 async function buildPuReport() {
-    const from = puFrom.value, to = puTo.value;
-    if (!from || !to || from > to) { toast('From date must not be after To date', 'warn'); return; }
+    const styleQ = String(puStyleQ.value || '').trim().toLowerCase();
+    const orderQ = String(puOrderQ.value || '').trim().toLowerCase();
+    const byOrder = !!(styleQ || orderQ);
+    let from = puFrom.value || '', to = puTo.value || '';
+    if (!byOrder && !from && !to) { toast('Give a From / As of date — or a Style / Order to see all its production', 'warn'); return; }
+    if (!byOrder) {
+        if (!to) to = from;                                  // From alone = that one day
+        if (!from) from = to;                                // As of alone = that one day
+        if (from > to) { toast('From date must not be after the As of date', 'warn'); return; }
+    }
+    else {
+        from = '';                                           // all of it, from the first day
+        if (!to) to = isoInputDate(new Date());              // up to today
+    }
     puBusy.value = true;
     try {
-        const all = (await loadProdRowsApplied()).filter(r => puUnitAllowed(r.unit));   // write-permission units only
         const dkey = d => (typeof d === 'string' ? d.slice(0, 10) : new Date(d).toLocaleDateString('en-CA'));
+        const hit = r => (!styleQ || String(r.style || '').toLowerCase().includes(styleQ))
+            && (!orderQ || String(r.order_no || '').toLowerCase().includes(orderQ) || String(r.po_number || '').toLowerCase().includes(orderQ));
+        const all = (await loadProdRowsApplied()).filter(r => puUnitAllowed(r.unit) && (!byOrder || hit(r)));   // write-permission units only
+        if (byOrder) from = all.reduce((m, r) => { const d = dkey(r.save_date); return d <= to && (!m || d < m) ? d : m; }, '') || to;
         const dates = [...new Set(all.map(r => dkey(r.save_date)).filter(d => d >= from && d <= to))].sort();
+        // many dates (an order's whole run): one column per month
+        const monthly = dates.length > 31;
+        const ck = d => (monthly ? d.slice(0, 7) : d);
+        const cols = [...new Set(dates.map(ck))];
         const lines = new Map();
         for (const r of all) {
             const d = dkey(r.save_date);
             if (d > to) continue;
             const line = r.line || '— (no line)';
-            if (!lines.has(line)) lines.set(line, { line, items : new Map(), byDate : {}, last : 0, total : 0 });
+            if (!lines.has(line)) lines.set(line, { line, unit : r.unit || '', items : new Map(), byDate : {}, last : 0, total : 0 });
             const g = lines.get(line);
             const key = `${r.event_ref || ''}|${r.po_number || ''}|${r.order_no || ''}`;
             if (!g.items.has(key)) g.items.set(key, { key, order : r.order_no || '—', po : r.po_number || '—', style : r.style || '—', color : r.color || '—', orderQty : Number(r.order_qty) || 0, byDate : {}, made : 0, last : 0, total : 0 });
@@ -13026,37 +13053,57 @@ async function buildPuReport() {
             const q = Number(r.prod_qty) || 0;
             it.made += q;                                   // everything up to To
             if (d >= from) {
-                it.byDate[d] = (it.byDate[d] || 0) + q;
+                const c = ck(d);
+                it.byDate[c] = (it.byDate[c] || 0) + q;
                 it.total += q;
-                g.byDate[d] = (g.byDate[d] || 0) + q;
+                g.byDate[c] = (g.byDate[c] || 0) + q;
                 g.total += q;
                 if (d === to) { it.last += q; g.last += q; }
             }
         }
         const groups = [...lines.values()]
-            .map(g => ({ ...g, items : [...g.items.values()].filter(it => it.total > 0 || it.byDate[to]).map(it => ({ ...it, rest : Math.max(0, it.orderQty - it.made) })).sort((a, b) => a.order.localeCompare(b.order) || a.po.localeCompare(b.po)) }))
+            .map(g => ({ ...g, items : [...g.items.values()].filter(it => it.total > 0 || it.byDate[ck(to)]).map(it => ({ ...it, rest : Math.max(0, it.orderQty - it.made) })).sort((a, b) => a.order.localeCompare(b.order) || a.po.localeCompare(b.po)) }))
             .filter(g => g.items.length)
-            .sort((a, b) => a.line.localeCompare(b.line));
+            .sort((a, b) => String(a.unit).localeCompare(String(b.unit)) || a.line.localeCompare(b.line, undefined, { numeric : true }));
         const grand = { byDate : {}, last : 0, total : 0 };
-        for (const g of groups) { for (const d of dates) grand.byDate[d] = (grand.byDate[d] || 0) + (g.byDate[d] || 0); grand.last += g.last; grand.total += g.total; }
-        puReport.value = { from, to, dates, groups, grand };
-        if (!groups.length) toast('No production rows in this date range', 'warn');
+        for (const g of groups) { for (const c of cols) grand.byDate[c] = (grand.byDate[c] || 0) + (g.byDate[c] || 0); grand.last += g.last; grand.total += g.total; }
+        // the order's / style's figures across every line (the query's answer)
+        const orders = new Map();
+        if (byOrder) {
+            for (const g of groups) for (const it of g.items) {
+                const k = `${it.order}|${it.style}`;
+                if (!orders.has(k)) orders.set(k, { order : it.order, style : it.style, orderQty : 0, made : 0, total : 0, pos : new Set(), lines : new Set() });
+                const o = orders.get(k);
+                o.made += it.made; o.total += it.total; o.pos.add(`${it.po}|${it.color}`); o.lines.add(g.line);
+            }
+            // order qty: each PO / colour once (a PO on two lines is still one PO)
+            const poQty = new Map();
+            for (const g of groups) for (const it of g.items) poQty.set(`${it.order}|${it.style}|${it.po}|${it.color}`, Math.max(poQty.get(`${it.order}|${it.style}|${it.po}|${it.color}`) || 0, it.orderQty));
+            for (const [k, q] of poQty) { const o = orders.get(k.split('|').slice(0, 2).join('|')); if (o) o.orderQty += q; }
+        }
+        puReport.value = { from, to, dates : cols, monthly, groups, grand, byOrder, styleQ : puStyleQ.value.trim(), orderQ : puOrderQ.value.trim(),
+            orders : [...orders.values()].map(o => ({ ...o, pos : o.pos.size, lines : [...o.lines].join(', '), rest : Math.max(0, o.orderQty - o.made) })) };
+        if (!groups.length) toast(byOrder ? 'No production rows for that style / order' : 'No production rows in this date range', 'warn');
     }
     catch (e) { toast(`Report failed: ${e.message}`, 'error'); }
     finally { puBusy.value = false; }
 }
+// column label: a date (28-Nov) or, for a long run, a month (Nov-26)
+const puColLabel = c => (c.length === 7 ? `${['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][Number(c.slice(5, 7)) - 1]}-${c.slice(2, 4)}` : puDd(c));
 
 function puPrint() {
     const r = puReport.value;
     if (!r) return;
     const esc = v => String(v ?? '').replace(/[&<>]/g, c => ({ '&' : '&amp;', '<' : '&lt;', '>' : '&gt;' }[c]));
     const dd = d => d.slice(8, 10) + '-' + ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][Number(d.slice(5, 7)) - 1];
-    const head = `<tr><th>Order</th><th>PO</th><th>Style</th><th>Color</th><th>Order Qty</th>${r.dates.map(d => `<th>${dd(d)}</th>`).join('')}<th>Last (${dd(r.to)})</th><th>Total</th><th>Made so far</th><th>Remaining</th></tr>`;
+    const head = `<tr><th>Order</th><th>PO</th><th>Style</th><th>Color</th><th>Order Qty</th>${r.dates.map(d => `<th>${puColLabel(d)}</th>`).join('')}<th>Last (${dd(r.to)})</th><th>Total</th><th>Made so far</th><th>Remaining</th></tr>`;
     const body = r.groups.map(g => `<tr class="g"><td colspan="5"><b>${esc(g.line)}</b></td>${r.dates.map(d => `<td><b>${fmtQty(g.byDate[d] || 0)}</b></td>`).join('')}<td><b>${fmtQty(g.last)}</b></td><td><b>${fmtQty(g.total)}</b></td><td></td><td></td></tr>`
         + g.items.map(it => `<tr><td>${esc(it.order)}</td><td>${esc(it.po)}</td><td>${esc(it.style)}</td><td>${esc(it.color)}</td><td>${fmtQty(it.orderQty)}</td>${r.dates.map(d => `<td>${it.byDate[d] ? fmtQty(it.byDate[d]) : ''}</td>`).join('')}<td>${fmtQty(it.last)}</td><td>${fmtQty(it.total)}</td><td>${fmtQty(it.made)}</td><td>${fmtQty(it.rest)}</td></tr>`).join('')).join('');
     const w = window.open('', '_blank');
     if (!w) return;
-    w.document.write(`<html><head><title>Production ${esc(r.from)} → ${esc(r.to)}</title><style>body{font:11px Verdana,sans-serif;padding:14px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #999;padding:2px 5px;font-size:10.5px;text-align:right}th:nth-child(-n+4),td:nth-child(-n+4){text-align:left}th{background:#eee}tr.g td{background:#dde8f5}h2{margin:0 0 6px}</style></head><body><h2>Line-wise production ${esc(r.from)} → ${esc(r.to)}</h2><p>Total ${fmtQty(r.grand.total)} pcs · last day (${esc(r.to)}) ${fmtQty(r.grand.last)} pcs</p><table><thead>${head}</thead><tbody>${body}</tbody></table></body></html>`);
+    const q = r.byOrder ? ` — ${[r.orderQ ? `order ${esc(r.orderQ)}` : '', r.styleQ ? `style ${esc(r.styleQ)}` : ''].filter(Boolean).join(', ')} (every line, as of ${esc(r.to)})` : '';
+    const sum = r.byOrder && r.orders?.length ? `<p>${r.orders.map(o => `<b>${esc(o.order)}</b> ${esc(o.style)}: made ${fmtQty(o.made)} of ${fmtQty(o.orderQty)} (remaining ${fmtQty(o.rest)}) on ${esc(o.lines)}`).join('<br>')}</p>` : '';
+    w.document.write(`<html><head><title>Production ${esc(r.from)} → ${esc(r.to)}</title><style>body{font:11px Verdana,sans-serif;padding:14px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #999;padding:2px 5px;font-size:10.5px;text-align:right}th:nth-child(-n+4),td:nth-child(-n+4){text-align:left}th{background:#eee}tr.g td{background:#dde8f5}h2{margin:0 0 6px}</style></head><body><h2>Line-wise production ${esc(r.from)} → ${esc(r.to)}${q}</h2><p>Total ${fmtQty(r.grand.total)} pcs · last day (${esc(r.to)}) ${fmtQty(r.grand.last)} pcs</p>${sum}<table><thead>${head}</thead><tbody>${body}</tbody></table></body></html>`);
     w.document.close(); w.focus(); w.print();
 }
 const puDd = d => d.slice(8, 10) + '-' + ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][Number(d.slice(5, 7)) - 1];
@@ -19494,8 +19541,10 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <button class="dp-act dp-act-xls" :disabled="!puRows.length" @click="saveProdUpdate">💾 Save</button>
                     </template>
                     <template v-else>
-                        <label class="dp-range">From <input v-model="puFrom" class="cal-in dp-date" type="date"></label>
-                        <label class="dp-range">To <input v-model="puTo" class="cal-in dp-date" type="date"></label>
+                        <label class="dp-range" :class="{ 'pu-dim' : puByOrder }" :title="puByOrder ? 'With a Style / Order the report starts from its first production day' : ''">From <input v-model="puFrom" class="cal-in dp-date" type="date" :disabled="puByOrder"></label>
+                        <label class="dp-range" title="Up to and including this date (blank with a Style / Order = up to today)">As of <input v-model="puTo" class="cal-in dp-date" type="date"></label>
+                        <label class="dp-range" title="Every production of this style so far, on every line — up to the As of date">Style <input v-model="puStyleQ" class="cal-in pu-q" type="text" placeholder="style…" @keyup.enter="buildPuReport"></label>
+                        <label class="dp-range" title="Every production of this order (or PO) so far, on every line — up to the As of date">Order <input v-model="puOrderQ" class="cal-in pu-q" type="text" placeholder="order / PO…" @keyup.enter="buildPuReport"></label>
                         <button class="dp-act dp-act-gen" :disabled="puBusy" @click="buildPuReport">⟳ Load</button>
                         <button class="dp-act dp-act-xls" :disabled="!puReport" @click="puPrint">🖨 Print</button>
                     </template>
@@ -19521,15 +19570,20 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <div v-if="puBusy" class="ls-dim">Loading…</div>
                     <template v-else-if="puReport && puReport.groups.length">
                         <div class="pf-sum">
-                            {{ puReport.from }} → {{ puReport.to }} · Total production <b>{{ fmtQty(puReport.grand.total) }}</b> pcs ·
-                            Last day ({{ puDd(puReport.to) }}) <b>{{ fmtQty(puReport.grand.last) }}</b> pcs · {{ puReport.groups.length }} line(s)
+                            <template v-if="puReport.byOrder"><b>{{ [puReport.orderQ ? 'Order ' + puReport.orderQ : '', puReport.styleQ ? 'Style ' + puReport.styleQ : ''].filter(Boolean).join(' · ') }}</b> — every line, as of {{ puReport.to }} (first production {{ puReport.from }}) · </template>
+                            <template v-else>{{ puReport.from }} → {{ puReport.to }} · </template>
+                            Total production <b>{{ fmtQty(puReport.grand.total) }}</b> pcs ·
+                            Last day ({{ puDd(puReport.to) }}) <b>{{ fmtQty(puReport.grand.last) }}</b> pcs · {{ puReport.groups.length }} line(s)<span v-if="puReport.monthly" class="ls-dim"> · columns per month</span>
+                        </div>
+                        <div v-if="puReport.byOrder && puReport.orders.length" class="pu-osum">
+                            <span v-for="o in puReport.orders" :key="o.order + o.style" class="pu-osum-i" title="PO qty = the POs / colours with production up to the As of date"><b>{{ o.order }}</b> {{ o.style }}: made <b>{{ fmtQty(o.made) }}</b> of {{ fmtQty(o.orderQty) }} PO qty ({{ o.pos }} PO/colour) · remaining {{ fmtQty(o.rest) }} · on {{ o.lines }}</span>
                         </div>
                         <table class="st-table dp-table pu-rtable">
                             <thead>
                                 <tr>
                                     <th>Order</th><th>PO</th><th>Style</th><th>Color</th>
                                     <th class="od-num">Order Qty</th>
-                                    <th v-for="d in puReport.dates" :key="d" class="od-num pu-dcol">{{ puDd(d) }}</th>
+                                    <th v-for="d in puReport.dates" :key="d" class="od-num pu-dcol">{{ puColLabel(d) }}</th>
                                     <th class="od-num pu-last">Last ({{ puDd(puReport.to) }})</th>
                                     <th class="od-num pu-tot">Total</th>
                                     <th class="od-num">Made so far</th>
@@ -19561,7 +19615,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             </tbody>
                         </table>
                     </template>
-                    <div v-else class="st-hint dp-hint">From / To দিয়ে ⟳ Load চাপুন — line-wise order / PO / style / colour, প্রতিটি তারিখের production, শেষ তারিখের production, range total, made so far ও remaining</div>
+                    <div v-else class="st-hint dp-hint">From / As of দিয়ে ⟳ Load চাপুন — ওই দিন(গুলো)র line-wise production (order / PO / style / colour, প্রতিটি তারিখ, শেষ দিন, total, made so far, remaining)। Style বা Order লিখলে ওই style / order-এর এ পর্যন্ত সব production, সব line-এ — As of দিলে ওই তারিখ পর্যন্ত, না দিলে আজ পর্যন্ত</div>
                 </div>
                 <div v-else class="st-body od-body dp-body">
                     <table v-if="puRows.length" class="st-table dp-table">
@@ -22471,6 +22525,10 @@ body {
 .pu-total td:first-child { text-align : left; }
 .pu-total .pu-total-prod { font-size : 13px; }
 .pu-unit-tot { margin-left : 14px; font-weight : normal; font-size : 11px; color : #345; }
+.pu-q { width : 140px; }
+.pu-dim { opacity : .5; }
+.pu-osum { padding : 4px 10px 6px; font-size : 12px; color : #233; display : flex; flex-wrap : wrap; gap : 6px 18px; border-bottom : 1px solid #dde; }
+.pu-osum-i b { color : #1a5c2e; }
 .pu-unit-tot b { margin-left : 8px; color : #1a5c2e; }
 .pu-mode { display : inline-flex; align-items : center; gap : 4px; margin-right : 10px; font-size : 12px; font-weight : 600; }
 .pu-rtable td, .pu-rtable th { white-space : nowrap; }
