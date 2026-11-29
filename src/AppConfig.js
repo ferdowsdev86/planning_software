@@ -2006,6 +2006,21 @@ export function mergeBars(scheduler, recs) {
 // that sit flush against each other (no gap) merge back into one strip.
 // Quantities add up, progress is quantity-weighted. A gap keeps them apart.
 // ---------------------------------------------------------------------------
+const SIDE_BY_SIDE_MS = 2 * 3600 * 1000;
+
+// "Keep separate from other strips" that the PLANNER ticked (strip
+// properties → keepSepUser). Auto plan marks its own split / gap-fill pieces
+// keepSeparate too (raw.split / gapFill / pieceOf) — that flag never stopped
+// the planner re-joining the pieces by hand, but it did (planner, 2026-11-29,
+// 27FAJCP002 BRITISH KHAKI: an Auto plan piece of 3,439 split into 1,379 +
+// 2,060 and put side by side stayed two strips). A keepSeparate without any
+// Auto plan marker is the planner's own (saved before keepSepUser existed).
+export function keptApart(raw) {
+    if (!raw?.keepSeparate) return false;
+    if (raw.keepSepUser) return true;
+    return !(raw.split || raw.gapFill || raw.pieceOf != null);
+}
+
 export function tryMergeAdjacent(scheduler, rec, targetLineId = null) {
     let raw = rec?.data?.raw;
     if (!raw || raw.stage) return null;
@@ -2035,16 +2050,23 @@ export function tryMergeAdjacent(scheduler, rec, targetLineId = null) {
             next = other;
         }
         else continue;
-        // flush = next strip starts exactly at the previous strip's end, or
-        // at the next working slot after it (20:00 -> next day 08:00)
-        const flush =
-            Math.abs(next.startDate - prev.endDate) < 60000 ||
-            Math.abs(next.startDate - nextStartAfter(prev.endDate)) < 60000;
+        // flush = next strip starts at the previous strip's end, or at the
+        // next working slot after it (20:00 -> next day 08:00) — side by side
+        // as the planner drops it: a gap of up to SIDE_BY_SIDE_MS (a strip
+        // dropped a few pixels off, planner 2026-11-29: 1,379 ended 09:49,
+        // the 2,060 dropped at 10:40) still joins
+        const gapA = next.startDate - prev.endDate;
+        const gapB = next.startDate - nextStartAfter(prev.endDate);
+        const gap  = gapB >= 0 ? Math.min(gapA, gapB) : gapA;
+        const flush = Math.abs(next.startDate - prev.endDate) < 60000
+            || Math.abs(next.startDate - nextStartAfter(prev.endDate)) < 60000
+            || (gap > 0 && gap <= SIDE_BY_SIDE_MS);
         if (!flush) continue;
 
         const rp = prev.data.raw, rn = next.data.raw;
         // "Keep separate from other strips" (strip properties) blocks re-join
-        if (rp.keepSeparate || rn.keepSeparate) continue;
+        // — the planner's tick, not the flag Auto plan puts on its pieces
+        if (keptApart(rp) || keptApart(rn)) continue;
         let qty  = rp.qty + rn.qty;
         let dur  = rp.dur + rn.dur;
         // never more than the order's rows (the part over them was a duplicate)

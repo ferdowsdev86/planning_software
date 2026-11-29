@@ -4,7 +4,7 @@ import { BryntumSchedulerPro } from '@bryntum/schedulerpro-vue-3';
 import HighLevelBoard from './HighLevelBoard.vue';
 import {
     schedulerProConfig, uiHooks, colorState, searchState, stripNotesFor, noteKeyOf, stripNotesOf, setStripNotes, tipPoQuery, tipKeyOf, tipDataFromCache, warmTipCache, fetchBarHistory, barHistoryIds, invalidateBarHistory, buyerColorOf, autoBuyerColor, buyerKey, textOnColor, BUYER_PALETTE, styleColorOf, productTypeColor, PLAN_STATE_COLORS, recalcCapacity, planOrderDrop,
-    pushFollowers, pullFlushFollowers, packBoardGaps, enforceSequentialLines, buildLineIndex, computeInsertStart, invalidateBarsByLine, barsOnLine, tryMergeAdjacent, splitBarIntoPieces, mergeBars, nextStripEventCode, noteManualGap, lineIdOf, isHoldingRes, isSewingRes, isHoldId, firstHoldId, pickHoldId, floorLabelOf, setBarTooltipEnabled, removedDbEventIds, applyLearningCurves, deriveLcForPlacement, invalidateWorkDayCache,
+    pushFollowers, pullFlushFollowers, packBoardGaps, enforceSequentialLines, buildLineIndex, computeInsertStart, invalidateBarsByLine, barsOnLine, tryMergeAdjacent, keptApart, splitBarIntoPieces, mergeBars, nextStripEventCode, noteManualGap, lineIdOf, isHoldingRes, isSewingRes, isHoldId, firstHoldId, pickHoldId, floorLabelOf, setBarTooltipEnabled, removedDbEventIds, applyLearningCurves, deriveLcForPlacement, invalidateWorkDayCache,
     refreshGrandTotals, beginBoardInteraction, endBoardInteraction, isBoardInteracting, BAR_H_RATIO,
     applyLineFormulaDuration, sopForRaw, lineCalcParams, tooltipEfficiency, simulateStrip, lcAtDone, rampDaysRun, holdCapacitySet, itemLabelOf, headerDayQty, prof
 } from './AppConfig.js';
@@ -2858,7 +2858,7 @@ function openStripProps(rec) {
     propsRec.value = rec;
     propsForm.value = {
         stripEff     : raw.stripEff || 100,
-        keepSeparate : !!raw.keepSeparate,
+        keepSeparate : keptApart(raw),   // the planner's own tick (not Auto plan's piece flag)
         profileEff   : readProfileEff(raw, lineIdOf(getInstance(), rec))
     };
     propsOpen.value = true;
@@ -6682,7 +6682,10 @@ function propsUpdate() {
     const se = Math.max(1, Math.min(500, Number(propsForm.value.stripEff) || 100));
     const pe = Math.max(1, Math.min(200, Number(propsForm.value.profileEff) || 0));
     raw.stripEff     = se;
-    raw.keepSeparate = !!propsForm.value.keepSeparate;
+    // the planner's tick blocks re-joining side-by-side strips (keepSepUser);
+    // un-ticked, an Auto plan piece keeps its own flag (which never blocks)
+    if (propsForm.value.keepSeparate) { raw.keepSeparate = true; raw.keepSepUser = true; }
+    else { delete raw.keepSepUser; raw.keepSeparate = !!(raw.keepSeparate && (raw.split || raw.gapFill || raw.pieceOf != null)); }
     raw.planEff      = pe;
 
     const lid = propsLine.value?.id;

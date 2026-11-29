@@ -213,6 +213,7 @@ function eventNotesPayload(raw, onHold, unitId = null) {
     if (Number(raw.stripEff) > 0 && Number(raw.stripEff) !== 100) notes.stripEff = Number(raw.stripEff);
     if (Number(raw.planEff) > 0) notes.planEff = Number(raw.planEff);
     if (raw.keepSeparate) notes.keepSeparate = true;
+    if (raw.keepSepUser) notes.keepSepUser = true;   // the planner's own "Keep separate" tick
     // a gap-fill piece stays linked to its order (Orders list status) across reloads
     if (raw.gapFill) notes.gapFill = true;
     if (raw.pieceOf != null) notes.pieceOf = raw.pieceOf;
@@ -401,6 +402,7 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
         stripEff     : Number(noteGroup.stripEff) > 0 ? Number(noteGroup.stripEff) : 100,
         planEff      : Number(noteGroup.planEff) > 0 ? Number(noteGroup.planEff) : 0,
         keepSeparate : !!noteGroup.keepSeparate,
+        keepSepUser  : !!noteGroup.keepSepUser,
         gapFill      : !!noteGroup.gapFill,
         pieceOf      : noteGroup.pieceOf ?? undefined,
         split        : noteGroup.split && noteGroup.split.of != null ? noteGroup.split : undefined,
