@@ -25,6 +25,7 @@ import { balanceSplits } from './equalOrderService.mjs';
 import { curveLag, consumePlan } from './learningCurveService.mjs';
 import { planQtyChange, orderShares, qtyTol } from './qtyUpdateService.mjs';
 import { planDedupe, uncoveredRows } from './dedupeService.mjs';
+import { orderLineRows, lineDayRows, prodBaseRef } from './orderLines.mjs';
 import { splitByDelivery, mergeSameSource } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
 import {
@@ -722,7 +723,7 @@ const openWindows = computed(() => [
     { id : 'produpd',  icon : '🏭', title : 'Production update',   open : puOpen.value,       min : puMin.value },
     { id : 'lateplan', icon : '⚠️', title : 'Late plan',           open : lpOpen.value,       min : lpMin.value },
     { id : 'pbpcd',    icon : '⏱', title : 'Plan before PCD',     open : ppOpen.value,       min : ppMin.value },
-    { id : 'stripprod', icon : '🏭', title : `Production update — ${spHead.value?.po || 'strip'}`, open : spOpen.value, min : spMin.value },
+    { id : 'stripprod', icon : '🏭', title : `Production update — ${spHead.value?.order || 'strip'}`, open : spOpen.value, min : spMin.value },
     { id : 'settings', icon : '⚙️', title : 'Settings',            open : settingsOpen.value, min : settingsMin.value },
     { id : 'roles',    icon : '👤', title : 'Planning roles',      open : rolesOpen.value,    min : rolesMin.value },
     { id : 'eff',      icon : '📊', title : 'Efficiency profiles', open : effOpen.value,      min : effMin.value },
@@ -13969,6 +13970,31 @@ const spRows = ref([]);
 const spHead = ref(null);
 const spBusy = ref(false);
 const spComplete = ref(false);   // "Mark strip complete" tick — Save then finishes THIS strip (order completes when it was the last open one)
+// The ORDER's Sew rows, one per line (FastReact "Update Progress": Updated ·
+// Balance · Allocated Quantity · Group · Row — planner, 2026-11-29): a click
+// on a line opens that line's dates below (orderLines.mjs)
+const spLines  = ref([]);        // the line rows
+const spLineTotal = ref({ allocated : 0, updated : 0, balance : 0 });
+const spSel    = ref('');        // the line whose dates are shown
+const spUndated = ref(0);        // made on the shown line's strips with no saved day (ERP sewing output the board holds for the bar)
+let   spData   = { lines : new Map(), heads : {} };   // per line: its strips' day plan / saved production; per strip: what a save writes
+const spSelLine = computed(() => spLines.value.find(l => l.key === spSel.value) || null);
+// the Strip column shows when the line's dates are not one strip's
+const spMulti = computed(() => new Set(spRows.value.map(r => r.stripId || 'fin')).size > 1 || spRows.value.some(r => r.finished));
+const spDirty = () => spRows.value.some(r => r.editable && r.prodQty !== '' && r.prodQty != null && Number(r.prodQty) !== Number(r.saved));
+function spShowLine(key) {
+    const d = spData.lines.get(key);
+    spSel.value = key;
+    spUndated.value = d ? Math.round(d.undated || 0) : 0;
+    spRows.value = d ? lineDayRows({ strips : d.strips, finished : d.finished, today : ymdOf(new Date()) }) : [];
+}
+function spSelectLine(key) {
+    if (key === spSel.value) return;
+    if (spDirty() && !window.confirm('এই line-এ লেখা Prod qty এখনো Save হয়নি — অন্য line-এ গেলে সেগুলো মুছে যাবে। যাবেন?')) return;
+    spShowLine(key);
+    // the "Mark strip complete" tick belongs to the clicked strip's line — never left ticked out of sight
+    if (key !== spHead.value?.lineKey) spComplete.value = false;
+}
 
 // ---------------------------------------------------------------------------
 // Strip notes (FastReact Notes window): right-click a bar → "Strip notes".
@@ -14148,6 +14174,7 @@ async function openStripProd(rec) {
     if (boardViewOnly.value) { toast('🔒 Read-only board — production can be updated only with write access to this board', 'warn'); return; }
     spRec.value = rec;
     spComplete.value = false;
+    spSel.value = '';
     spOpen.value = true;
     spMin.value = false;
     await spBuild();
@@ -14158,81 +14185,132 @@ async function spBuild() {
     const s = getInstance();
     const rec = spRec.value;
     const raw = eventRawOf(rec);
-    if (!s || !rec || !raw) { spRows.value = []; spHead.value = null; return; }
+    if (!s || !rec || !raw) { spRows.value = []; spHead.value = null; spLines.value = []; spData = { lines : new Map(), heads : {} }; return; }
     spBusy.value = true;
     try {
         const evId = String(rec.id);
-        let dbRows = [];
-        try { dbRows = (await loadProdRowsApplied()).filter(r => String(r.event_ref).split(':po')[0] === evId); }
+        const upper = v => String(v ?? '').trim().toUpperCase();
+        // the order: its code, and the code the ERP books an OS order under
+        const order = mbmOrderNo(raw.po, raw.mbmOrder);
+        const codes = new Set([order, orderTwinOf(order).twin, raw.os?.mbm, raw.os?.code].filter(Boolean).map(upper));
+        const hasCode = !!String(raw.mbmOrder || '').trim();
+        let allDb = [];
+        try { allDb = await loadProdRowsApplied(); }
         catch { /* offline — this browser's store only */ }
         const store = loadProdStore();
-        // actual per date: DB rows (manual row + ERP rows per PO / other line), else the local store
-        const actual = {};
-        for (const r of dbRows) {
-            const d = String(r.save_date).slice(0, 10);
-            const a = actual[d] ||= { qty : 0, erp : false, manual : false, lines : new Set() };
-            a.qty += Number(r.prod_qty) || 0;
-            if (/:po\d+/.test(String(r.event_ref))) a.erp = true;
-            else a.manual = true;
-            if (r.line) a.lines.add(r.line);
-        }
-        if (!dbRows.length) {
-            for (const [d, q] of Object.entries(store[evId] || {})) actual[d] = { qty : Number(q) || 0, erp : false, manual : true, lines : new Set() };
-        }
-        // plan per date (dayPlanMap): a date with production keeps the
-        // target it was planned with, the dates after the strip's present
-        // start show the schedule of what is left — the revised targets when
-        // the output has put the curve behind
-        const lid = lineIdOf(s, rec);
-        const plan = dayPlanMap(s, rec, lid);
-        const dates = [...new Set([...Object.keys(plan), ...Object.keys(actual)])].sort();
-        const today = ymdOf(new Date());
-        const res  = s.resourceStore.getById(lid);
-        const line = LINE_BY_ID[lid];
-        spHead.value = {
-            evId, dbId : rec.data?.dbId ?? null,
-            unit  : res?.data?.unit || line?.unit || currentBoard.value?.unitName || 'AQL',
-            floor : res?.data?.floor || line?.floor || '—',
-            line  : res?.name || lid || '—',
-            style : raw.style || '—', order : mbmOrderNo(raw.po, raw.mbmOrder), po : raw.po || '—',
-            mbmOrder : String(raw.mbmOrder || ''),
-            color : orderColor(raw.po), orderQty : Number(raw.qty) || 0
-        };
-        let cumPlan = 0;
-        spRows.value = dates.map(d => {
-            const p = plan[d], a = actual[d];
-            const planQ = p?.q || 0;
-            cumPlan += planQ;
-            const has = !!a;
-            const status = has
-                ? (a.erp && a.manual ? 'ERP + manual' : a.erp ? 'ERP' : 'Updated')
-                : (d > today ? 'Future' : d === today ? 'Today — pending' : 'Pending');
-            return {
-                d, wd : DAY_NAMES[new Date(d + 'T00:00:00').getDay()].slice(0, 3),
-                off : !!p?.off && !has, planQ, cumPlan,
-                prodQty : has ? a.qty : '', saved : has ? a.qty : null,
-                status, has,
-                // every day of the strip takes a figure (FastReact: the planner
-                // reports whichever day they like); ERP-fed days stay the ERP's
-                editable : !a?.erp,
-                lines : a ? [...a.lines].join(', ') : ''
+        // every strip of the order on this board, line by line (the clicked
+        // strip always; a strip without an order code stands alone)
+        const idx = buildLineIndex(s);
+        const strips = [], heads = {};
+        for (const ev of s.eventStore.records) {
+            const r = ev.data?.raw;
+            if (!r || r.stage) continue;
+            if (ev !== rec && !(hasCode && codes.has(upper(mbmOrderNo(r.po, r.mbmOrder))))) continue;
+            const lid = lineIdOf(s, ev, idx);
+            if (!lid) continue;
+            const res  = s.resourceStore.getById(lid);
+            const line = LINE_BY_ID[lid];
+            const hold = isHoldId(lid);
+            const id   = String(ev.id);
+            heads[id] = {
+                evId : id, dbId : ev.data?.dbId ?? null, lineKey : String(lid),
+                unit  : res?.data?.unit || line?.unit || currentBoard.value?.unitName || 'AQL',
+                floor : res?.data?.floor || line?.floor || '—',
+                line  : res?.name || lid || '—',
+                style : r.style || '—', order : mbmOrderNo(r.po, r.mbmOrder), po : r.po || '—',
+                mbmOrder : String(r.mbmOrder || ''),
+                color : orderColor(r.po), orderQty : Number(r.qty) || 0
             };
+            strips.push({ id, ev, lid, hold, lineKey : String(lid), line : heads[id].line, floor : heads[id].floor, unit : heads[id].unit,
+                qty : Number(r.qty) || 0, made : Number(r.made) || 0, start : +ev.startDate });
+        }
+        strips.sort((a, b) => a.start - b.start);
+        const live = new Set(strips.map(st => st.id));
+        // production saved for the order under a strip that is not on this
+        // board any more (finished / another unit's board)
+        const away = hasCode ? allDb.filter(r => codes.has(upper(r.order_no)) && !live.has(prodBaseRef(r.event_ref))) : [];
+        const { rows, total } = orderLineRows({
+            strips,
+            prod : away.map(r => ({ ref : r.event_ref, line : r.line, floor : r.floor, unit : r.unit, qty : Number(r.prod_qty) || 0 }))
         });
+        spLines.value = rows;
+        spLineTotal.value = total;
+        // per line: each strip's plan per date (dayPlanMap — a date with
+        // production keeps the target it was planned with, the dates after
+        // the strip's present start show the schedule of what is left) and
+        // the actual saved per date (DB rows: manual row + ERP rows per PO /
+        // other line; else this browser's store)
+        const byStrip = new Map();
+        for (const r of allDb) {
+            const k = prodBaseRef(r.event_ref);
+            if (!live.has(k)) continue;
+            if (!byStrip.has(k)) byStrip.set(k, []);
+            byStrip.get(k).push(r);
+        }
+        const lines = new Map();
+        const manyOn = key => strips.filter(st => st.lineKey === key).length > 1;
+        for (const st of strips) {
+            const actual = {};
+            const dbRows = byStrip.get(st.id) || [];
+            for (const r of dbRows) {
+                const d = String(r.save_date).slice(0, 10);
+                const a = actual[d] ||= { qty : 0, erp : false, manual : false, lines : [] };
+                a.qty += Number(r.prod_qty) || 0;
+                if (/:po\d+/.test(String(r.event_ref))) a.erp = true;
+                else a.manual = true;
+                if (r.line && !a.lines.includes(r.line)) a.lines.push(r.line);
+            }
+            if (!dbRows.length) {
+                for (const [d, q] of Object.entries(store[st.id] || {})) actual[d] = { qty : Number(q) || 0, erp : false, manual : true, lines : [] };
+            }
+            const h = heads[st.id];
+            const L = lines.get(st.lineKey) || { strips : [], finished : [], undated : 0 };
+            // what the board counts as made of this strip beyond the days saved
+            // for it (the ERP's sewing output of its PO rows, raw.erpMade) —
+            // part of the line's Updated, without a date to show it on
+            const dated = Object.values(actual).reduce((t, a) => t + (Number(a.qty) || 0), 0);
+            L.undated += Math.max(0, Math.min(st.qty, Math.max(0, st.made)) - dated);
+            L.strips.push({ id : st.id, plan : dayPlanMap(s, st.ev, st.lid),
+                label : manyOn(st.lineKey) ? `${h.po}${h.color && h.color !== '—' ? ' · ' + h.color : ''} · ${fmtQty(h.orderQty)}` : '', actual });
+            lines.set(st.lineKey, L);
+        }
+        const rowOfName = new Map(rows.map(r => [`${upper(r.unit)}|${upper(r.line)}`, r]));
+        for (const r of away) {
+            const row = rowOfName.get(`${upper(r.unit)}|${upper(r.line)}`);
+            if (!row || !(Number(r.prod_qty) > 0)) continue;
+            const L = lines.get(row.key) || { strips : [], finished : [], undated : 0 };
+            L.finished.push({ ymd : String(r.save_date).slice(0, 10), qty : Number(r.prod_qty) || 0,
+                label : `${r.po_number || '—'}${r.color ? ' · ' + r.color : ''}` });
+            lines.set(row.key, L);
+        }
+        spData = { lines, heads };
+        spHead.value = { ...heads[evId], lines : rows.filter(r => !r.offBoard).length, strips : strips.length };
+        // the line shown: the one picked before (a rebuild after Save), else the clicked strip's
+        spShowLine(rows.some(r => r.key === spSel.value) ? spSel.value : (heads[evId]?.lineKey || rows[0]?.key || ''));
     }
     finally { spBusy.value = false; }
 }
 
 // cumulative actual / variance follow what is typed (before Save)
 const spView = computed(() => {
-    let cum = 0;
+    // Cum. actual runs over every row of the line; the variance compares the
+    // strips ON the board with their plan — production of a strip that left
+    // the board has no plan here to be judged against
+    let cum = 0, live = 0;
     return spRows.value.map(r => {
-        cum += Number(r.prodQty) || 0;
-        return { ...r, cumAct : cum, diff : cum - r.cumPlan };
+        const q = Number(r.prodQty) || 0;
+        cum += q;
+        if (!r.finished) live += q;
+        return { ...r, cumAct : cum, diff : r.finished ? null : live - r.cumPlan };
     });
 });
 const spTotals = computed(() => {
-    const t = { plan : 0, act : 0 };
-    for (const r of spRows.value) { t.plan += r.planQ; t.act += Number(r.prodQty) || 0; }
+    const t = { plan : 0, act : 0, live : 0 };
+    for (const r of spRows.value) {
+        const q = Number(r.prodQty) || 0;
+        t.plan += r.planQ; t.act += q;
+        if (!r.finished) t.live += q;
+    }
     return t;
 });
 
@@ -14247,26 +14325,30 @@ async function spSave() {
     const head = spHead.value;
     if (!s || !head) return;
     // days whose figure was typed / changed — a blank stays unreported, 0 is a real zero
-    const changed = spRows.value.filter(r => r.editable && r.prodQty !== '' && r.prodQty != null && Number(r.prodQty) !== Number(r.saved));
+    // (each row is a day of ITS strip: the line shown can hold several strips of the order)
+    const heads = spData.heads || {};
+    const changed = spRows.value.filter(r => r.editable && r.stripId && heads[r.stripId] && r.prodQty !== '' && r.prodQty != null && Number(r.prodQty) !== Number(r.saved));
     if (!changed.length && !spComplete.value) { toast('কোনো দিনের Prod qty বদলায়নি', 'warn'); return; }
     if (changed.length) {
         const store = loadProdStore();
-        store[head.evId] ||= {};
-        for (const r of changed) store[head.evId][r.d] = Math.max(0, Number(r.prodQty) || 0);
+        for (const r of changed) (store[r.stripId] ||= {})[r.d] = Math.max(0, Number(r.prodQty) || 0);
         localStorage.setItem('mbm-prod-updates', JSON.stringify(store));
         // the day's plan figure goes to the DB with the entry (day_plan_qty)
         // — known here at once: the curve lag judges the day against it
-        for (const r of changed) if (r.planQ > 0 && !(Number(savedPlanStore[head.evId]?.[r.d]) > 0)) (savedPlanStore[head.evId] ||= {})[r.d] = r.planQ;
-        pushUndo(s, `production update ${head.po}`);
+        for (const r of changed) if (r.planQ > 0 && !(Number(savedPlanStore[r.stripId]?.[r.d]) > 0)) (savedPlanStore[r.stripId] ||= {})[r.d] = r.planQ;
+        pushUndo(s, `production update ${head.order}`);
         applyProdUpdates(s);
-        const payload = changed.map(r => ({
-            eventId : head.dbId, eventRef : head.evId, unit : head.unit, floor : head.floor, line : head.line,
-            operationType : 'Sewing', style : head.style, orderNo : head.order, po : head.po, color : head.color,
-            orderQty : head.orderQty, dayPlanQty : r.planQ, prodQty : Math.max(0, Number(r.prodQty) || 0), saveDate : r.d
-        }));
+        const payload = changed.map(r => {
+            const h = heads[r.stripId];
+            return {
+                eventId : h.dbId, eventRef : h.evId, unit : h.unit, floor : h.floor, line : h.line,
+                operationType : 'Sewing', style : h.style, orderNo : h.order, po : h.po, color : h.color,
+                orderQty : h.orderQty, dayPlanQty : r.planQ, prodQty : Math.max(0, Number(r.prodQty) || 0), saveDate : r.d
+            };
+        });
         try {
             const res = await saveProdUpdatesDb(payload);
-            toast(`Production saved — ${res.saved} day(s) of ${head.po} (day_production_update_plan), strip updated`, 'ok');
+            toast(`Production saved — ${res.saved} day(s) of ${head.order} on ${spSelLine.value?.line || head.line} (day_production_update_plan), strip updated`, 'ok');
         }
         catch (e) { toast(`DB save failed (${e.message}) — saved locally only`, 'warn'); }
         // production saved → a strip with nothing left to make leaves the
@@ -19357,7 +19439,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
         <div v-if="spOpen && !spMin" class="cal-overlay" @click.self="spOpen = false">
             <div class="cal-dialog sp-dialog">
                 <div class="cal-title">
-                    Production update — {{ spHead?.po || '' }}
+                    Production update — {{ spHead?.order || '' }}
                     <span class="cal-title-btns">
                         <span class="cal-x cal-minbtn" @click="spMin = true">—</span>
                         <span class="cal-x" @click="spOpen = false">✕</span>
@@ -19366,58 +19448,101 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                 <div class="st-body">
                     <div v-if="spHead" class="sp-head">
                         <span><b>Order</b> {{ spHead.order }}</span>
-                        <span><b>PO</b> {{ spHead.po }}</span>
                         <span><b>Style</b> {{ spHead.style }}</span>
-                        <span><b>Colour</b> {{ spHead.color }}</span>
-                        <span><b>Line</b> {{ spHead.line }} · {{ spHead.unit }}</span>
-                        <span><b>Order qty</b> {{ fmtQty(spHead.orderQty) }}</span>
-                        <span><b>Made</b> {{ fmtQty(spTotals.act) }}</span>
-                        <span><b>Remaining</b> {{ fmtQty(Math.max(0, spHead.orderQty - spTotals.act)) }}</span>
+                        <span title="The order's strips on this board (plan pieces) and the production of its strips that left the board"><b>Allocated</b> {{ fmtQty(spLineTotal.allocated) }}</span>
+                        <span><b>Updated</b> {{ fmtQty(spLineTotal.updated) }}</span>
+                        <span><b>Balance</b> {{ fmtQty(spLineTotal.balance) }}</span>
+                        <span class="ls-dim">{{ spHead.strips }} strip(s) on {{ spHead.lines }} row(s) of this board</span>
                     </div>
                     <div v-if="spBusy" class="st-hint">Loading…</div>
+                    <!-- the order's Sew rows, one per line (FastReact "Update Progress") — click a line for its dates -->
+                    <div class="sp-lines-wrap">
+                        <table class="st-table ef-table sp-table sp-lines">
+                            <thead>
+                                <tr>
+                                    <th class="sp-line-mark"></th><th>Operation</th>
+                                    <th class="od-num">Updated</th><th class="od-num">Balance</th><th class="od-num">Allocated Quantity</th>
+                                    <th>Group</th><th>Row</th><th class="od-num">Strips</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr v-for="l in spLines" :key="l.key" class="sp-line"
+                                    :class="{ 'sp-line-sel' : l.key === spSel, 'sp-line-off' : l.offBoard, 'sp-line-hold' : l.hold }"
+                                    :title="l.offBoard ? 'Production saved for this order on this line — its strip is not on this board any more (finished, or on another unit\'s board). Click for the dates'
+                                        : `${l.strips.length} strip(s) of the order on this row${l.finished ? ` · ${fmtQty(l.finished)} pcs made by strips that left the board are part of Updated and Allocated` : ''} — click for the date-wise production update`"
+                                    @click="spSelectLine(l.key)">
+                                    <td class="sp-line-mark">{{ l.key === spSel ? '▶' : '' }}</td>
+                                    <td>Sew</td>
+                                    <td class="od-num">{{ fmtQty(l.updated) }}</td>
+                                    <td class="od-num">{{ fmtQty(l.balance) }}</td>
+                                    <td class="od-num">{{ fmtQty(l.allocated) }}</td>
+                                    <td>{{ l.floor }}</td>
+                                    <td>{{ l.line }}<span v-if="l.offBoard" class="ls-dim"> · not on this board</span></td>
+                                    <td class="od-num">{{ l.strips.length || '—' }}</td>
+                                </tr>
+                                <tr v-if="!spLines.length && !spBusy"><td colspan="8" class="st-hint">এই order-এর কোনো strip নেই</td></tr>
+                            </tbody>
+                            <tfoot v-if="spLines.length > 1">
+                                <tr>
+                                    <th colspan="2">Total</th>
+                                    <th class="od-num">{{ fmtQty(spLineTotal.updated) }}</th>
+                                    <th class="od-num">{{ fmtQty(spLineTotal.balance) }}</th>
+                                    <th class="od-num">{{ fmtQty(spLineTotal.allocated) }}</th>
+                                    <th colspan="3"></th>
+                                </tr>
+                            </tfoot>
+                        </table>
+                    </div>
+                    <div v-if="spSelLine" class="sp-day-cap">
+                        <b>{{ spSelLine.line }}</b><template v-if="spSelLine.floor && spSelLine.floor !== '—'"> · {{ spSelLine.floor }}</template> — date-wise production update
+                        <span class="ls-dim">· উপরের যেকোনো line-এ click করলে সেই line-এর দিনগুলো এখানে আসে</span>
+                    </div>
                     <div class="sp-wrap">
                         <table class="st-table ef-table sp-table">
                             <thead>
                                 <tr>
                                     <th>Date</th><th>Day</th>
+                                    <th v-if="spMulti">Strip</th>
                                     <th class="od-num">Plan qty</th><th class="od-num">Cum. plan</th>
                                     <th class="od-num">Prod qty</th><th class="od-num">Cum. actual</th>
                                     <th class="od-num">Variance</th><th>Status</th>
                                 </tr>
                             </thead>
                             <tbody>
-                                <tr v-for="(r, i) in spView" :key="r.d" :class="{ 'sp-off' : r.off, 'sp-done' : r.has, 'sp-future' : !r.editable && !r.has }">
+                                <tr v-for="(r, i) in spView" :key="r.key" :class="{ 'sp-off' : r.off, 'sp-done' : r.has, 'sp-future' : !r.editable && !r.has }">
                                     <td>{{ fmtDate(new Date(r.d + 'T00:00:00')) }}</td>
                                     <td>{{ r.wd }}</td>
-                                    <td class="od-num">{{ r.off ? 'off' : fmtQty(r.planQ) }}</td>
-                                    <td class="od-num">{{ fmtQty(r.cumPlan) }}</td>
+                                    <td v-if="spMulti" class="sp-strip" :title="r.strip">{{ r.strip || '—' }}</td>
+                                    <td class="od-num">{{ r.off ? 'off' : r.finished ? '—' : fmtQty(r.planQ) }}</td>
+                                    <td class="od-num">{{ r.finished ? '—' : fmtQty(r.cumPlan) }}</td>
                                     <td class="od-num">
                                         <input v-if="r.editable" v-model="spRows[i].prodQty" class="cal-in ef-in sp-in" type="number" min="0" placeholder="—">
                                         <span v-else>{{ r.has ? fmtQty(r.prodQty) : '—' }}</span>
                                     </td>
                                     <td class="od-num">{{ fmtQty(r.cumAct) }}</td>
-                                    <td class="od-num" :class="{ 'sp-neg' : r.diff < 0, 'sp-pos' : r.diff > 0 }">{{ r.diff > 0 ? '+' : '' }}{{ fmtQty(r.diff) }}</td>
+                                    <td class="od-num" :class="{ 'sp-neg' : r.diff < 0, 'sp-pos' : r.diff > 0 }">{{ r.diff == null ? '—' : (r.diff > 0 ? '+' : '') + fmtQty(r.diff) }}</td>
                                     <td>
                                         <span class="sp-st" :class="'sp-st-' + (r.has ? 'ok' : r.editable ? 'pend' : 'fut')">{{ r.status }}</span>
                                         <span v-if="r.lines" class="ls-dim"> · {{ r.lines }}</span>
                                     </td>
                                 </tr>
-                                <tr v-if="!spRows.length && !spBusy"><td colspan="8" class="st-hint">এই strip-এর কোনো দিন নেই</td></tr>
+                                <tr v-if="!spRows.length && !spBusy"><td :colspan="spMulti ? 9 : 8" class="st-hint">{{ spSelLine?.hold ? 'Holding Row — এই strip এখনো কোনো line-এ plan হয়নি, তাই কোনো দিন নেই' : 'এই line-এ order-এর কোনো দিন নেই' }}</td></tr>
                             </tbody>
                             <tfoot>
                                 <tr>
-                                    <th colspan="2">Total</th>
+                                    <th :colspan="spMulti ? 3 : 2">Total</th>
                                     <th class="od-num">{{ fmtQty(spTotals.plan) }}</th><th></th>
                                     <th class="od-num">{{ fmtQty(spTotals.act) }}</th><th></th>
-                                    <th class="od-num" :class="{ 'sp-neg' : spTotals.act < spTotals.plan }">{{ spTotals.act - spTotals.plan > 0 ? '+' : '' }}{{ fmtQty(spTotals.act - spTotals.plan) }}</th><th></th>
+                                    <th class="od-num" :class="{ 'sp-neg' : spTotals.live < spTotals.plan }" title="The strips on the board against their plan — production of strips that left the board is not part of the variance">{{ spTotals.live - spTotals.plan > 0 ? '+' : '' }}{{ fmtQty(spTotals.live - spTotals.plan) }}</th><th></th>
                                 </tr>
                             </tfoot>
                         </table>
                     </div>
-                    <label class="sp-complete">
+                    <div v-if="spUndated > 0" class="st-hint sp-undated">ℹ এই line-এর strip-এ ERP-র sewing output আরও <b>{{ fmtQty(spUndated) }}</b> pcs আছে যার দিন production table-এ save করা নেই — উপরের Updated-এ ধরা আছে, নিচের তারিখের ঘরে নেই</div>
+                    <label v-if="spHead && spSel === spHead.lineKey" class="sp-complete">
                         <input v-model="spComplete" type="checkbox">
                         Mark strip complete — Save করলে এই strip টা finished হয়ে board থেকে সরে যাবে · order-এর আর কোনো open strip না থাকলে order complete হবে, Orders list-এ completed দেখাবে
-                        <span v-if="spHead?.mbmOrder" class="ls-dim">({{ spHead.mbmOrder }})</span>
+                        <span class="ls-dim">({{ spHead.mbmOrder || spHead.order }} · PO {{ spHead.po }} · {{ fmtQty(spHead.orderQty) }} pcs · {{ spHead.line }} — যে strip-এ right-click করেছেন)</span>
                     </label>
                     <div class="st-actions">
                         <button class="cal-btn cal-btn-primary st-btn" :disabled="spBusy" @click="spSave">{{ spComplete ? '💾 Save & complete' : '💾 Save' }}</button>
@@ -22462,7 +22587,7 @@ body {
 .fr-tb-btn.fr-tb-on { background : #cfe0ff; box-shadow : inset 0 0 0 1px #1b52ad; color : #1b52ad; }
 
 /* Production update of one strip (right-click) */
-.sp-dialog { width : 840px; max-width : 96vw; }
+.sp-dialog { width : 980px; max-width : 96vw; }
 /* Strip notes window (FastReact Notes) */
 .sn-dialog { width : 780px; max-width : 96vw; max-height : 90vh; display : flex; flex-direction : column; }
 .sn-toolbar { display : flex; align-items : center; gap : 6px; padding : 6px 10px; background : #e9e7df; border-bottom : 1px solid #c9c5b8; }
@@ -22520,7 +22645,7 @@ body {
 .t4-note-meta b { color : #0d2b72; }
 .t4-note-txt { white-space : pre-wrap; word-break : break-word; color : #18284a; }
 .sp-head { display : flex; flex-wrap : wrap; gap : 6px 18px; font-size : 12px; margin-bottom : 8px; }
-.sp-wrap { max-height : 420px; overflow : auto; }
+.sp-wrap { max-height : 340px; overflow : auto; }
 .sp-table th, .sp-table td { white-space : nowrap; }
 .sp-in { width : 84px; text-align : right; }
 .sp-off td { color : #999; background : #f6f6f6; }
@@ -22533,6 +22658,16 @@ body {
 .sp-st-pend { background : #ffe0b2; }
 .sp-st-fut { background : #eee; }
 .sp-complete { display : flex; align-items : center; gap : 6px; font-size : 12px; margin : 10px 0 2px; }
+/* the order's Sew rows, one per line (FastReact "Update Progress"): click → that line's dates */
+.sp-lines-wrap { max-height : 190px; overflow : auto; margin-bottom : 8px; }
+.sp-lines .sp-line td { background : #fffa8a; cursor : pointer; }
+.sp-lines .sp-line:hover td { background : #fff36b; }
+.sp-lines .sp-line.sp-line-hold td { background : #fff7cf; }
+.sp-lines .sp-line.sp-line-off td { background : #eef1f5; color : #55606e; }
+.sp-lines .sp-line.sp-line-sel td { background : #cfe0ff; font-weight : 700; }
+.sp-line-mark { width : 16px; text-align : center; color : #1b52ad; padding-left : 2px !important; padding-right : 2px !important; }
+.sp-day-cap { font-size : 12px; margin : 2px 0 4px; }
+.sp-strip { max-width : 190px; overflow : hidden; text-overflow : ellipsis; font-size : 11px; color : #33415c; }
 
 /* Late plan report */
 .lp-dialog { width : min(1180px, 96vw); }
