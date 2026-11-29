@@ -12959,6 +12959,42 @@ const PU_COLS = [
     { k : 'prodQty', label : 'Prod Qty', num : true }
 ];
 const puFilters = ref(Object.fromEntries(PU_COLS.map(c => [c.k, ''])));
+// every saved production row (all dates, all units) as last loaded by the
+// dialog — the date-wise history of a filtered order / style below
+const puDbRows = shallowRef([]);
+// "Update a date" with an Order / PO / Style column filter (planner,
+// 2026-11-29: "style and order wise qty — show all its production date-wise"):
+// the whole production of what is filtered, date by date, with the lines and
+// POs of each day — not only the date in the box
+const puOrderHist = computed(() => {
+    const f = puFilters.value;
+    const oq = String(f.order || '').trim().toLowerCase(), pq = String(f.po || '').trim().toLowerCase(), sq = String(f.style || '').trim().toLowerCase();
+    if (!oq && !pq && !sq) return null;
+    const has = (v, q) => !q || String(v || '').toLowerCase().includes(q);
+    const dkey = d => (typeof d === 'string' ? d.slice(0, 10) : new Date(d).toLocaleDateString('en-CA'));
+    const byDate = new Map(), lineTot = new Map(), names = new Set();
+    let total = 0, upTo = 0;
+    for (const r of puDbRows.value) {
+        if (!puUnitAllowed(r.unit)) continue;
+        if (!(has(r.order_no, oq) || has(r.po_number, oq)) || !has(r.po_number, pq) || !has(r.style, sq)) continue;
+        const d = dkey(r.save_date), q = Number(r.prod_qty) || 0, line = r.line || '—';
+        if (!byDate.has(d)) byDate.set(d, { date : d, qty : 0, lines : new Map(), pos : new Map() });
+        const e = byDate.get(d);
+        e.qty += q;
+        e.lines.set(line, (e.lines.get(line) || 0) + q);
+        const pk = `${r.po_number || '—'}${r.color ? ' ' + r.color : ''}`;
+        e.pos.set(pk, (e.pos.get(pk) || 0) + q);
+        lineTot.set(line, (lineTot.get(line) || 0) + q);
+        total += q;
+        if (d <= puDate.value) upTo += q;
+        if (r.order_no) names.add(`${r.order_no}${r.style ? ' / ' + r.style : ''}`);
+    }
+    if (!byDate.size) return { empty : true, query : [oq, pq, sq].filter(Boolean).join(' ') };
+    const days = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date))
+        .map(e => ({ ...e, lines : [...e.lines].map(([l, q]) => `${l} ${fmtQty(q)}`).join(' · '), pos : [...e.pos].map(([p, q]) => `${p} ${fmtQty(q)}`).join(' · ') }));
+    return { days, total, upTo, names : [...names].slice(0, 4).join(', ') + (names.size > 4 ? ` +${names.size - 4}` : ''),
+        lines : [...lineTot].sort((a, b) => b[1] - a[1]).map(([l, q]) => `${l} ${fmtQty(q)}`).join(' · ') };
+});
 const puFiltered = computed(() => PU_COLS.some(c => String(puFilters.value[c.k] || '').trim()));
 function puClearFilters() { for (const c of PU_COLS) puFilters.value[c.k] = ''; }
 const puView = computed(() => {
@@ -13726,6 +13762,7 @@ async function buildPuRows() {
     try { dbRows = await loadProdRowsApplied(); } catch (e) { dbFailed = true; console.warn('[production update] saved rows not loaded:', e?.message); }
     if (gen !== puBuildGen) return;
     if (dbFailed) toast('The saved production rows could not be loaded — the figures below are not the DB\'s. Press ⟳ Load again', 'warn');
+    puDbRows.value = dbRows;
     // Fresh store from the DB (per-PO rows of a projection bar summed onto the bar)
     let store = loadProdStore();
     if (dbRows.length) {
@@ -19618,6 +19655,27 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <div v-else class="st-hint dp-hint">From / As of দিয়ে ⟳ Load চাপুন — ওই দিন(গুলো)র line-wise production (order / PO / style / colour, প্রতিটি তারিখ, শেষ দিন, total, made so far, remaining)। Style বা Order লিখলে ওই style / order-এর এ পর্যন্ত সব production, সব line-এ — As of দিলে ওই তারিখ পর্যন্ত, না দিলে আজ পর্যন্ত</div>
                 </div>
                 <div v-else class="st-body od-body dp-body">
+                    <!-- an Order / PO / Style column filter: that order's whole production, date by date -->
+                    <div v-if="puOrderHist" class="pu-hist">
+                        <div v-if="puOrderHist.empty" class="ls-dim">No production saved yet for "{{ puOrderHist.query }}"</div>
+                        <template v-else>
+                            <div class="pu-hist-h">
+                                <b>{{ puOrderHist.names || 'Filtered order' }}</b> — production so far <b>{{ fmtQty(puOrderHist.total) }}</b> pcs
+                                <span class="ls-dim">(up to {{ puDate }}: {{ fmtQty(puOrderHist.upTo) }})</span> · {{ puOrderHist.lines }}
+                            </div>
+                            <table class="st-table dp-table pu-hist-t">
+                                <thead><tr><th>Date</th><th class="od-num">Qty</th><th>Lines</th><th>PO / colour</th></tr></thead>
+                                <tbody>
+                                    <tr v-for="d in puOrderHist.days" :key="d.date" :class="{ 'pu-hist-sel' : d.date === puDate }">
+                                        <td>{{ puDd(d.date) }}-{{ d.date.slice(2, 4) }}</td>
+                                        <td class="od-num"><b>{{ fmtQty(d.qty) }}</b></td>
+                                        <td>{{ d.lines }}</td>
+                                        <td class="ls-dim">{{ d.pos }}</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </template>
+                    </div>
                     <table v-if="puRows.length" class="st-table dp-table">
                         <thead>
                             <tr>
@@ -22529,6 +22587,13 @@ body {
 .pu-dim { opacity : .5; }
 .pu-osum { padding : 4px 10px 6px; font-size : 12px; color : #233; display : flex; flex-wrap : wrap; gap : 6px 18px; border-bottom : 1px solid #dde; }
 .pu-osum-i b { color : #1a5c2e; }
+/* "Update a date": the filtered order's production date by date */
+.pu-hist { margin : 4px 0 8px; padding : 6px 8px; background : #f4f8f2; border : 1px solid #cfe0c8; border-radius : 4px; }
+.pu-hist-h { font-size : 12px; margin-bottom : 4px; }
+.pu-hist-h b { color : #1a5c2e; }
+.pu-hist-t { width : auto; min-width : 60%; max-height : 220px; }
+.pu-hist-t td, .pu-hist-t th { padding : 2px 8px; font-size : 11.5px; white-space : nowrap; }
+.pu-hist-sel td { background : #fff3c4; }
 .pu-unit-tot b { margin-left : 8px; color : #1a5c2e; }
 .pu-mode { display : inline-flex; align-items : center; gap : 4px; margin-right : 10px; font-size : 12px; font-weight : 600; }
 .pu-rtable td, .pu-rtable th { white-space : nowrap; }
