@@ -25692,20 +25692,37 @@ body.mb-carry-active * { cursor : grabbing !important; }
 .b-sch-event-wrap:has(.mb-consol-member) { display : none !important; }
 .b-sch-event.mb-consol-head { box-shadow : inset 0 0 0 2px rgba(255, 255, 255, .45); }
 .mb-consol-badge {
+    /* a solid end cap as tall as the bar, the figure centred in it: reads on
+       any bar colour and on a compressed row (13-px bars) alike (planner,
+       2026-11-29, screenshot of "⧉6 · ⏳8,690" — 8.5 px, grey on blue, its
+       last digit under the 📝 mark: "the marked value must show clearly and
+       in full") */
     position      : absolute;
-    top           : 1px;
+    top           : 0;
+    bottom        : 0;
     right         : 3px;
-    z-index       : 2;
-    padding       : 0 4px;
-    border-radius : 2px;
-    background    : rgba(0, 0, 0, .6);
+    z-index       : 4;
+    display       : flex;
+    align-items   : center;
+    box-sizing    : border-box;
+    padding       : 0 5px;
+    border        : 1px solid #ffffff;
+    border-radius : 3px;
+    background    : #0d2b72;
     color         : #ffffff;
-    font-size     : 8.5px;
-    font-weight   : 700;
-    line-height   : 11px;
+    font-size     : 11px;
+    font-weight   : 800;
+    line-height   : 1;
+    font-variant-numeric : tabular-nums;
     white-space   : nowrap;
     pointer-events : none;
 }
+/* the corner marks keep their own place: the badge stands left of the 📝
+   note mark and the 🔗 link mark, never under them */
+.b-sch-event.mb-has-note .mb-consol-badge,
+.b-sch-event:has(.mb-linked-badge) .mb-consol-badge { right : 17px; }
+.b-sch-event.mb-has-note:has(.mb-linked-badge) .mb-consol-badge { right : 30px; }
+.b-sch-event.mb-has-note:has(.mb-linked-badge) .mb-linked-badge { right : 15px; }
 /* Ctrl+click multi-selection */
 .b-sch-event.mb-multi-sel {
     outline : 3px solid #1b52ad;

@@ -3137,7 +3137,8 @@ export const schedulerProConfig = {
             // — the same figure as the tooltip's Production · N bars Remaining
             const run  = consolRunProduction(cg);
             const encQ = n => StringHelper.encodeHtml(fmtQty(n));
-            consolHtml = `<span class="mb-consol-badge" title="Consolidated — ${cg.count} bars of the same order · ${encQ(run.plan)} pcs · done ${encQ(run.made)} · remaining ${encQ(run.left)}">⧉${cg.count} · ⏳${encQ(run.left)}</span>`;
+            // a narrow run shows the figure alone (the bar count is in the title) — the full value always fits
+            consolHtml = `<span class="mb-consol-badge" title="Consolidated — ${cg.count} bars of the same order · ${encQ(run.plan)} pcs · done ${encQ(run.made)} · remaining ${encQ(run.left)}">${renderData.width >= 120 ? `⧉${cg.count} · ` : ''}⏳${encQ(run.left)}</span>`;
         }
         // The joint of two orders (planner, 2026-11-21, FastReact beside
         // MbmPlan): where the next bar on the line starts where this one ends,
