@@ -13135,6 +13135,67 @@ async function buildPuReport() {
 // column label: a date (28-Nov) or, for a long run, a month (Nov-26)
 const puColLabel = c => (c.length === 7 ? `${['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][Number(c.slice(5, 7)) - 1]}-${c.slice(2, 4)}` : puDd(c));
 
+// Excel export of the dialog (planner, 2026-11-30, the "Update a date" table
+// of 29/11 filtered to CEIL: "add an Excel export option here"): what is on
+// screen — the date's rows as filtered (with the Prod Qty typed, saved or
+// not) and their total, or the date range report line by line. Numbers go
+// out as numbers (no thousands text), the .xls HTML way of the other reports.
+function puExportExcel() {
+    const num = v => `<td style="text-align:right;mso-number-format:'\\#\\,\\#\\#0'">${v === '' || v == null ? '' : Math.round(Number(v) || 0)}</td>`;
+    const txt = v => `<td style="text-align:left;mso-number-format:'\\@'">${dpEsc(v ?? '')}</td>`;
+    let title, sub = '', table, file, count;
+    if (puMode.value === 'range') {
+        const r = puReport.value;
+        if (!r || !r.groups.length) { toast('Load the report first — nothing to export', 'warn'); return; }
+        title = r.byOrder
+            ? `Production — ${[r.orderQ ? 'Order ' + r.orderQ : '', r.styleQ ? 'Style ' + r.styleQ : ''].filter(Boolean).join(' · ')} — every line, as of ${r.to} (first production ${r.from})`
+            : `Production ${r.from} → ${r.to}`;
+        sub = `Total production ${fmtQty(r.grand.total)} pcs · last day (${puDd(r.to)}) ${fmtQty(r.grand.last)} pcs · ${r.groups.length} line(s)`;
+        const th = ['Line', 'Order', 'PO', 'Style', 'Color', 'Order Qty', ...r.dates.map(puColLabel), `Last (${puDd(r.to)})`, 'Total', 'Made so far', 'Remaining'].map(h => `<th>${dpEsc(h)}</th>`).join('');
+        const body = r.groups.map(g =>
+            g.items.map(it => `<tr>${txt(g.line)}${txt(it.order)}${txt(it.po)}${txt(it.style)}${txt(it.color)}${num(it.orderQty)}${r.dates.map(d => num(it.byDate[d] || '')).join('')}${num(it.last)}${num(it.total)}${num(it.made)}${num(it.rest)}</tr>`).join('')
+            + `<tr style="font-weight:bold;background:#eef3fb">${txt(g.line + ' — total')}<td></td><td></td><td></td><td></td><td></td>${r.dates.map(d => num(g.byDate[d] || 0)).join('')}${num(g.last)}${num(g.total)}<td></td><td></td></tr>`
+        ).join('');
+        const grandByDate = d => r.groups.reduce((t, g) => t + (Number(g.byDate[d]) || 0), 0);
+        const foot = `<tr style="font-weight:bold;background:#dfe8f5">${txt('Grand total')}<td></td><td></td><td></td><td></td><td></td>${r.dates.map(d => num(grandByDate(d))).join('')}${num(r.grand.last)}${num(r.grand.total)}<td></td><td></td></tr>`;
+        table = `<table><thead><tr>${th}</tr></thead><tbody>${body}${foot}</tbody></table>`;
+        file = `Production_${r.byOrder ? [r.orderQ, r.styleQ].filter(Boolean).join('_').replace(/[^\w-]+/g, '') + '_' : r.from + '_'}${r.to}.xls`;
+        count = r.groups.reduce((t, g) => t + g.items.length, 0);
+    }
+    else {
+        const rows = puView.value;
+        if (!rows.length) { toast('No row to export', 'warn'); return; }
+        title = `Daily production update — ${puDate.value}`;
+        const filt = PU_COLS.map(c => ({ c, q : String(puFilters.value[c.k] || '').trim() })).filter(x => x.q).map(x => `${x.c.label} "${x.q}"`).join(', ');
+        const recon = puRecon.value.map(u => `${u.unit} ERP ${fmtQty(u.erpTotal)} · MbmPlan ${fmtQty(u.planTotal)}${Math.abs(u.diff) < 1 ? ' ✔' : ` ✘ ${u.diff > 0 ? '+' : ''}${fmtQty(u.diff)}`}`).join('   ');
+        sub = [`${rows.length}${puFiltered.value ? ' of ' + puRows.value.length : ''} row(s)`, filt ? `filter: ${filt}` : '', recon ? `ERP vs MbmPlan — ${recon}` : ''].filter(Boolean).join(' · ');
+        const th = PU_COLS.map(c => `<th>${dpEsc(c.label)}</th>`).join('');
+        const body = rows.map(r => `<tr>${PU_COLS.map(c => (c.num ? num(c.k === 'prodQty' && (r.prodQty === '' || r.prodQty == null) ? '' : r[c.k]) : txt(r[c.k]))).join('')}</tr>`).join('');
+        const t = puTotals.value;
+        const foot = `<tr style="font-weight:bold;background:#dfe8f5">${txt('Total')}<td></td><td></td><td></td><td></td><td></td><td></td><td></td>${num(t.orderQty)}${num(t.made)}${num(t.rest)}${num(t.planQty)}${num(t.prodQty)}</tr>`;
+        table = `<table><thead><tr>${th}</tr></thead><tbody>${body}${foot}</tbody></table>`;
+        file = `DailyProduction_${puDate.value}${puFiltered.value ? '_filtered' : ''}.xls`;
+        count = rows.length;
+    }
+    const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">
+<head><meta charset="UTF-8"><style>
+  table { border-collapse: collapse; font-family: Calibri, Arial, sans-serif; font-size: 10pt; }
+  th, td { border: 1px solid #000; white-space: nowrap; padding: 2px 6px; }
+  th { font-weight: bold; background: #d9e2f3; text-align: center; }
+</style></head><body>
+<h2 style="margin:0">${dpEsc(title)}</h2>
+<div style="margin:4px 0 8px;font-size:9pt">${dpEsc(sub)} · exported ${dpEsc(new Date().toLocaleString('en-GB'))}</div>
+${table}
+</body></html>`;
+    const blob = new Blob(['\uFEFF' + html], { type : 'application/vnd.ms-excel' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = file;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast(`Exported ${count} row(s) to Excel — ${file}`, 'ok');
+}
+
 function puPrint() {
     const r = puReport.value;
     if (!r) return;
@@ -19735,6 +19796,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <button class="dp-act dp-act-gen" @click="buildPuRows">⟳ Load</button>
                         <button class="dp-act dp-act-gen" :disabled="puBusy" title="Pull the ERP's sewing output of this date (and the two days before) into the production table now — line to line, else the PO's / order's bars" @click="puSyncErpNow">⬇ Sync ERP now</button>
                         <button class="dp-act dp-act-xls" :disabled="!puRows.length" @click="saveProdUpdate">💾 Save</button>
+                        <button class="dp-act dp-act-gen" :disabled="!puView.length" title="Export the rows on screen (as filtered, with the Prod Qty in the boxes) and their total to Excel" @click="puExportExcel">📊 Excel</button>
                     </template>
                     <template v-else>
                         <label class="dp-range" :class="{ 'pu-dim' : puByOrder }" :title="puByOrder ? 'With a Style / Order the report starts from its first production day' : ''">From <input v-model="puFrom" class="cal-in dp-date" type="date" :disabled="puByOrder"></label>
@@ -19743,6 +19805,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <label class="dp-range" title="Every production of this order (or PO) so far, on every line — up to the As of date">Order <input v-model="puOrderQ" class="cal-in pu-q" type="text" placeholder="order / PO…" @keyup.enter="buildPuReport"></label>
                         <button class="dp-act dp-act-gen" :disabled="puBusy" @click="buildPuReport">⟳ Load</button>
                         <button class="dp-act dp-act-xls" :disabled="!puReport" @click="puPrint">🖨 Print</button>
+                        <button class="dp-act dp-act-gen" :disabled="!puReport || !puReport.groups.length" title="Export this report to Excel — one row per line / order / PO, a column per date" @click="puExportExcel">📊 Excel</button>
                     </template>
                     <span class="dp-flex"></span>
                     <button class="dp-act dp-act-close" @click="puOpen = false">✕ Close</button>
