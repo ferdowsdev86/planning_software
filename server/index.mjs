@@ -5446,12 +5446,21 @@ async function syncErpProduction({ from, to, summary = false } = {}) {
                 // the bar's own line, not "another line"
                 const erpCode = erpLineCode(r.erp_unit, r.erp_line);
                 const ownRow  = erpCode && bar.line_code && String(bar.line_code).toUpperCase().startsWith(erpCode);
-                const erpRes  = ownRow ? { name : bar.line, floor_id : bar.floor_id } : erpLineToBoard(r.erp_unit, r.erp_line);
-                const erpLine = erpRes?.name || null;
-                const line    = erpLine || bar.line || null;
-                const otherLn = erpLine && bar.line && erpLine !== bar.line;
-                const ref     = otherLn ? `db-${bar.id}:po${r.po_id}:${String(r.erp_line).trim()}` : `db-${bar.id}:po${r.po_id}`;
-                const floorId = erpRes?.floor_id ?? bar.floor_id;
+                // A line the board does not have (CEIL "Pilot Line", MBM "TC", an
+                // entry without a line) keeps the ERP's OWN name, like the bar-less
+                // rows above (planner, 2026-11-30, CEIL 29/11: the ERP's Line 39
+                // read 60 and its Pilot Line 34, MbmPlan showed 84 and 12 — the
+                // Pilot Line output of POs planned on Line 39 / 36 / 29 was stored
+                // under the BAR's line, so the day was equal in total and wrong
+                // line by line). It still counts on the bar (":po<id>:<ERP line>").
+                const erpName  = String(r.erp_line || '').trim();
+                const boardRes = ownRow ? { name : bar.line, floor_id : bar.floor_id } : erpLineToBoard(r.erp_unit, r.erp_line);
+                const erpRes   = boardRes || { name : `ERP ${erpName || 'no line'}`, floor_id : null };
+                const erpLine = erpRes.name;
+                const line    = erpLine;
+                const otherLn = !ownRow && erpLine !== bar.line;
+                const ref     = otherLn ? `db-${bar.id}:po${r.po_id}:${erpName || 'none'}` : `db-${bar.id}:po${r.po_id}`;
+                const floorId = boardRes ? (erpRes.floor_id ?? bar.floor_id) : null;
                 const floor = erpFloorOf(r.erp_unit, line) || (floorId != null ? `F${floorId}` : null);
                 const unit  = String(r.erp_unit || unitLabel(bar.line_unit) || 'AQL').toUpperCase();
                 const date  = typeof r.prod_date === 'string' ? r.prod_date.slice(0, 10) : new Date(r.prod_date).toLocaleDateString('en-CA');

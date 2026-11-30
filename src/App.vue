@@ -13974,6 +13974,58 @@ async function buildPuRows() {
         const made = madeOf(store, c.evId);
         rows.push({ ...c, made, rest : Math.max(0, c.orderQty - made), prodQty : store[c.evId]?.[date] == null ? '' : dayQty(c.evId), erpNote : erpNoteOf(c.evId, c.line) });
     }
+    // LINE-WISE AND PO-WISE AS THE ERP REPORTS IT (planner, 2026-11-30, CEIL
+    // 29/11 beside the ERP's "Daily Sewing Line Input Output Status": "equal
+    // in total, but line and order / PO / colour-wise it does not match —
+    // fix it"). A bar with ERP-synced rows on the date is listed as THOSE
+    // rows — one per PO, under the line the ERP booked it on, with the ERP's
+    // order / PO / colour and PO quantity — read only (Sync ERP now refreshes
+    // them). Before, the bar was ONE row under its own line with the bar's
+    // PO: Line 44's 1,550 pcs stood under Line 42 (where the PO is planned)
+    // and eleven POs of 2627G-S152 were one figure. The output still counts
+    // on the bar's strip; a bar without ERP rows keeps its own row to type in.
+    const erpOfBar = new Map(), manualOfBar = new Map(), poMade = new Map();
+    const poKey = r => `${r.order_no || ''}|${r.po_number || ''}|${r.color || ''}`;
+    for (const r of dbRows) {
+        const q = Number(r.prod_qty) || 0;
+        poMade.set(poKey(r), (poMade.get(poKey(r)) || 0) + q);
+        if (String(r.save_date).slice(0, 10) !== date) continue;
+        const base = String(r.event_ref).split(':po')[0];
+        if (isAutoProdRow(r)) { if (!erpOfBar.has(base)) erpOfBar.set(base, []); erpOfBar.get(base).push(r); }
+        else manualOfBar.set(base, (manualOfBar.get(base) || 0) + q);
+    }
+    const listedRows = rows.splice(0);
+    for (const row of listedRows) {
+        const list = erpOfBar.get(row.evId);
+        if (!list) { rows.push(row); continue; }
+        // (a figure typed for the bar besides the ERP's — the bar's own row keeps it)
+        if (manualOfBar.has(row.evId)) rows.push({ ...row, prodQty : manualOfBar.get(row.evId), erpNote : '' });
+        // the line the bar itself stands on (a bar not running that day is listed from its saved rows)
+        let barLine = row.fromDb ? '' : row.line;
+        if (row.fromDb && s) {
+            const bev = s.eventStore.getById(row.evId);
+            const blid = bev ? lineIdOf(s, bev) : null;
+            if (blid && !isHoldId(blid)) barLine = s.resourceStore.getById(blid)?.name || '';
+        }
+        const own = barLine ? list.findIndex(r => (r.line || barLine) === barLine) : -1;
+        list.forEach((r, i) => {
+            const orderQty = Number(r.order_qty) || 0;
+            const made = poMade.get(poKey(r)) || 0;
+            const line = r.line || barLine || row.line;
+            rows.push({
+                evId : String(r.event_ref), barId : row.evId, dbId : row.dbId,
+                unit : r.unit || row.unit, floor : r.floor || (line === row.line ? row.floor : '—'), line,
+                opType : r.operation_type || 'Sewing', style : r.style || row.style, order : r.order_no || row.order,
+                po : r.po_number || row.po, color : r.color || row.color,
+                orderQty, made, rest : Math.max(0, orderQty - made),
+                // the bar's day plan stands once: on its own line's first row, else on its first row
+                planQty : !manualOfBar.has(row.evId) && i === (own >= 0 ? own : 0) ? row.planQty : 0,
+                prodQty : Number(r.prod_qty) || 0,
+                fromErp : true, otherBoard : row.otherBoard,
+                erpNote : barLine && line !== barLine ? `The strip of this PO is planned on ${barLine} — the ERP booked this output on ${line}; it counts on that strip` : ''
+            });
+        });
+    }
     // the open board's unit first, then the other boards, each unit line-wise
     const unitRank = u => (s && currentBoard.value && String(u).toUpperCase() === String(currentBoard.value.unitName || '').toUpperCase() ? 0 : 1);
     rows.sort((a, b) => unitRank(a.unit) - unitRank(b.unit) || String(a.unit).localeCompare(String(b.unit))
@@ -19912,7 +19964,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             </tr>
                         </thead>
                         <tbody>
-                            <tr v-for="r in puView" :key="r.evId" :class="{ 'pu-fromdb' : r.fromDb, 'pu-fromerp' : r.fromErp, 'pu-other' : r.otherBoard, 'pu-erpline' : !!r.erpNote }" :title="[r.fromErp ? 'ERP: this order / PO was produced on this line that day (bar is planned on another line) — read only' : r.fromDb ? 'Production saved for this date — the bar is not planned on this day on the board' : r.otherBoard ? `${r.unit} board (not open here): bar from the saved plan — Day Plan Qty is the production model's estimate` : '', r.erpNote || ''].filter(Boolean).join('\n')">
+                            <tr v-for="r in puView" :key="r.evId" :class="{ 'pu-fromdb' : r.fromDb, 'pu-fromerp' : r.fromErp, 'pu-other' : r.otherBoard, 'pu-erpline' : !!r.erpNote }" :title="[r.fromErp ? 'ERP sewing output of this PO on this line (Made so far / Remaining = the PO\'s) — read only; ⬇ Sync ERP now refreshes it' : r.fromDb ? 'Production saved for this date — the bar is not planned on this day on the board' : r.otherBoard ? `${r.unit} board (not open here): bar from the saved plan — Day Plan Qty is the production model's estimate` : '', r.erpNote || ''].filter(Boolean).join('\n')">
                                 <td>{{ r.unit }}</td>
                                 <td>{{ r.floor }}</td>
                                 <td>{{ r.line }}</td>
