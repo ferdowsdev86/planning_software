@@ -2049,11 +2049,19 @@ export function tryMergeAdjacent(scheduler, rec, targetLineId = null) {
     const lineId = targetLineId ?? lineIdOf(scheduler, rec);
     // One PO number can belong to several COLOUR groups of the same order —
     // strips join only within one colour group, never across colours
+    // One strip = one CONFIRM ORDER ROW: order + colour + delivery date
+    // (planner, 2026-12-01, 26WOJCP003 MED ANTIQUE TINT on CEIL Line 42: the
+    // two strips are POs 300137378249 and 300137385287 of the same order,
+    // colour and 08/12 delivery — side by side they stayed two because the
+    // rule wanted the same PO). Without an order code or a delivery date the
+    // PO must match as before.
+    const shipYmd = o => { const d = o?.ship ? new Date(o.ship) : null; return d && !Number.isNaN(d.getTime()) ? ymdOf(d) : ''; };
     const sameOrder = o =>
-        String(o.po || '') === String(raw.po || '')
-        && String(o.mbmOrder || '') === String(raw.mbmOrder || '')
+        String(o.mbmOrder || '') === String(raw.mbmOrder || '')
         && String(o.color || '').trim().toLowerCase() === String(raw.color || '').trim().toLowerCase()
-        && (String(raw.po || '') !== '' || String(raw.mbmOrder || '') !== '');
+        && (String(raw.po || '') !== '' || String(raw.mbmOrder || '') !== '')
+        && (String(o.po || '') === String(raw.po || '')
+            || (String(raw.mbmOrder || '') !== '' && shipYmd(raw) !== '' && shipYmd(o) === shipYmd(raw)));
     const same = barsOnLine(scheduler, lineId, rec.id).filter(ev =>
         sameOrder(ev.data.raw));
     let merged = null;
@@ -2106,9 +2114,21 @@ export function tryMergeAdjacent(scheduler, rec, targetLineId = null) {
             rp.orderQty = rowsBase;
             uiHooks.onMergeCapped?.({ po : rp.po, order : rp.mbmOrder, qty, cap });
         }
+        else {
+            // the ERP quantity the strip stands for = both strips' (pieces
+            // carry their share; another PO its own rows)
+            if (Number(rp.orderQty) > 0 && Number(rn.orderQty) > 0) rp.orderQty = Number(rp.orderQty) + Number(rn.orderQty);
+            if (Number(rp.baseQty) > 0 && Number(rn.baseQty) > 0) rp.baseQty = Number(rp.baseQty) + Number(rn.baseQty);
+        }
         const prog = Math.min(100, Math.round((rp.progress * rp.qty + rn.progress * rn.qty) / Math.max(1, qty)));
         const start = new Date(prev.startDate);
         const end   = endOfWork(start, dur);
+        // the joined strip carries the PO rows of both (other POs of the row)
+        const poU = [...new Set([rp.po, ...(rp.poList || []), rn.po, ...(rn.poList || [])]
+            .filter(x => x != null && String(x) !== '').map(String))];
+        if (poU.length > 1) rp.poList = poU;
+        const idU = [...new Set([...(rp.idList || []), ...(rn.idList || [])].filter(x => x != null && String(x) !== ''))];
+        if (idU.length) rp.idList = idU;
         rp.qty      = qty;
         rp.reqMin   = Math.round(qty * rp.smv);
         rp.dur      = dur;
