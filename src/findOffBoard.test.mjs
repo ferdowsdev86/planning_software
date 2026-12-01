@@ -1,0 +1,49 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { groupOffBoard, poolOffBoard } from './findOffBoard.mjs';
+
+const planQty = q => (q > 0 ? q + Math.round(q * 0.03) : 0);
+
+test('26WOJCP003: the two strips on the board + the parts off the board = the plan quantity, the output = the ERP', () => {
+    // three POs (6,287 pcs): one strip of 3,230 left on Line 42, the other half sewn on Line 44 and taken off
+    const a = groupOffBoard({ groupQty : 6287, groupSewn : 4083, strips : [{ qty : 3230, done : 1300 }], planQty });
+    assert.deepEqual([a.qty, a.done, a.status, a.full, a.onBoard], [3246, 2783, 'complete', 6476, 3230]);
+    // the fourth PO (1,067 pcs): a strip of 1,004 with nothing counted on it, the ERP has 1,088 sewn
+    const b = groupOffBoard({ groupQty : 1067, groupSewn : 1088, strips : [{ qty : 1004, done : 0 }], planQty });
+    assert.deepEqual([b.qty, b.done, b.status], [95, 1088, 'complete']);
+    assert.equal(3230 + 1004 + a.qty + b.qty, planQty(7354));          // 7,575
+    assert.equal(1300 + 0 + a.done + b.done, 4083 + 1088);              // 5,171 = the ERP's output
+});
+
+test('a group that stands on the board in full has no extra row (rounding of split pieces is not a part)', () => {
+    assert.equal(groupOffBoard({ groupQty : 1000, groupSewn : 0, strips : [{ qty : 1030, done : 0 }], planQty }), null);
+    assert.equal(groupOffBoard({ groupQty : 1000, groupSewn : 400, strips : [{ qty : 514, done : 400 }, { qty : 514, done : 0 }], planQty }), null);
+    assert.equal(groupOffBoard({ groupQty : 1000, strips : [{ qty : 1400, done : 0 }], planQty }), null);   // more on the board than the rows hold
+    assert.equal(groupOffBoard({ groupQty : 0, strips : [], planQty }), null);
+    assert.equal(groupOffBoard({ groupQty : 1000, strips : [] }), null);
+});
+
+test('status: complete when the output covers the part, part when some of it is sewn, off when nothing is', () => {
+    // half lost without any production
+    const lost = groupOffBoard({ groupQty : 10000, groupSewn : 4000, strips : [{ qty : 5150, done : 4000 }], planQty });
+    assert.deepEqual([lost.qty, lost.done, lost.status], [5150, 0, 'off']);
+    // 500 pcs sewn that no strip counts — the output (4,500) does not cover the missing 5,000 ERP pcs
+    const part = groupOffBoard({ groupQty : 10000, groupSewn : 4500, strips : [{ qty : 5150, done : 4000 }], planQty });
+    assert.deepEqual([part.done, part.status], [500, 'part']);
+    // output belongs first to quantity no strip carries: 5,000 sewn cover the missing 5,000
+    const cov = groupOffBoard({ groupQty : 10000, groupSewn : 5000, strips : [{ qty : 5150, done : 4000 }], planQty });
+    assert.deepEqual([cov.done, cov.status], [1000, 'complete']);
+    // the rows are sewn in full: complete even when the strips count the whole output
+    const full = groupOffBoard({ groupQty : 1000, groupSewn : 1000, strips : [{ qty : 500, done : 1000 }], planQty });
+    assert.deepEqual([full.qty, full.done, full.status], [530, 0, 'complete']);
+});
+
+test('a pool row: sewn in full → complete, partly sewn → complete + unplanned, not sewn → unplanned', () => {
+    assert.deepEqual(poolOffBoard({ orderQty : 2000, remaining : 0, sewn : 2040, planQty }), { complete : { qty : 2060, done : 2040 }, unplanned : null });
+    assert.deepEqual(poolOffBoard({ orderQty : 2000, remaining : 1500, sewn : 500, planQty }), { complete : { qty : 515, done : 500 }, unplanned : { qty : 1545 } });
+    assert.deepEqual(poolOffBoard({ orderQty : 2000, planQty }), { complete : null, unplanned : { qty : 2060 } });
+    assert.deepEqual(poolOffBoard({ orderQty : 2000, remaining : 2000, sewn : 0, planQty }), { complete : null, unplanned : { qty : 2060 } });
+    // the rest of a group whose other rows are on a bar: remaining below the quantity, output not known per row
+    assert.deepEqual(poolOffBoard({ orderQty : 800, remaining : 300, sewn : 0, planQty }), { complete : { qty : 515, done : 500 }, unplanned : { qty : 309 } });
+    assert.deepEqual(poolOffBoard({ orderQty : 0, planQty }), { complete : null, unplanned : null });
+});

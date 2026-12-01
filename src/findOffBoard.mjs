@@ -1,0 +1,84 @@
+// ---------------------------------------------------------------------------
+// FIND STRIPS: THE PART OF AN ORDER THAT IS NOT ON THE BOARD (planner,
+// 2026-12-01, 26WOJCP003 — Plan Qty 7,575, the find listed two strips of
+// 3,230 + 1,004 = 4,234: "where is the rest? What is not on the board must
+// show in the search with the full quantity; where there is production, show
+// the production; a bar that is on the board no more shows as complete").
+//
+// A confirm strip knows its PO rows: what they hold now (groupQty, ERP pcs)
+// and the ERP's sewing output of them (groupSewn). The plan quantity of the
+// rows minus what the group's strips on the board carry is the part that
+// stands on the board no more — a finished strip that was taken off, the sewn
+// part of an order planned for its remaining quantity. It is ONE extra row of
+// the find: its quantity, the output no strip on the board counts, and its
+// status.
+//
+// PO rows without any strip (the pool: rows sewn in full, rows not planned
+// yet) are rows of the find too: the sewn part "complete", the rest
+// "unplanned" — so an order always reads with its full quantity.
+//
+// Pure — the board supplies the figures; node-tested.
+// ---------------------------------------------------------------------------
+
+const num = v => Math.max(0, Number(v) || 0);
+
+/**
+ * The part of a confirm group (the PO rows a strip stands for) that no strip
+ * on the board carries.
+ * @param {object} o
+ * @param {number} o.groupQty   the PO rows' quantity now (ERP pcs)
+ * @param {number} [o.groupSewn] the ERP's sewing output of those rows
+ * @param {Array<{qty:number, done:number}>} o.strips  EVERY strip of the group on the board
+ * @param {(q:number)=>number} o.planQty  the plan-quantity rule (+3 %)
+ * @param {number} [o.minQty]   a rest smaller than this is rounding of the split pieces
+ * @returns {null|{qty:number, done:number, status:'complete'|'part'|'off', full:number, onBoard:number, sewn:number}}
+ *   qty  = plan pieces not on the board
+ *   done = sewing output the strips on the board do not count (the footer
+ *          then adds up to the ERP's output of the group)
+ *   status: 'complete' the output covers the part · 'part' some of it is
+ *          sewn · 'off' nothing sewn of it (a piece that was lost, a
+ *          quantity the plan lock keeps off the board)
+ */
+export function groupOffBoard({ groupQty, groupSewn = 0, strips = [], planQty, minQty = 5 } = {}) {
+    const rows = Math.round(num(groupQty));
+    if (!rows || typeof planQty !== 'function') return null;
+    const full = planQty(rows);
+    const onBoard = (strips || []).reduce((a, s) => a + num(s?.qty), 0);
+    const off = Math.round(full - onBoard);
+    if (off < minQty) return null;
+    const sewn = num(groupSewn);
+    const counted = (strips || []).reduce((a, s) => a + num(s?.done), 0);
+    const done = Math.max(0, Math.round(sewn - counted));
+    // the ERP pieces of the part (the plan quantity carries the allowance)
+    const offErp = Math.round(off * rows / full);
+    // output belongs first to quantity no strip carries (the rule the board
+    // uses when it attributes the ERP's output): sewn in full, or the output
+    // covers the part and some of it is counted on no strip
+    const status = sewn >= rows || (done > 0 && sewn >= offErp) ? 'complete' : done > 0 ? 'part' : 'off';
+    return { qty : off, done, status, full, onBoard : Math.round(onBoard), sewn : Math.round(sewn) };
+}
+
+/**
+ * A PO-row group that has NO strip on the board (a pool row): its sewn part
+ * and what is still to plan.
+ * @param {object} o
+ * @param {number} o.orderQty    the rows' quantity (ERP pcs)
+ * @param {number} [o.remaining] what is still to sew of it (ERP pcs; default: all)
+ * @param {number} [o.sewn]      the ERP's sewing output of it
+ * @param {(q:number)=>number} o.planQty
+ * @returns {{complete:null|{qty:number, done:number}, unplanned:null|{qty:number}}}
+ */
+export function poolOffBoard({ orderQty, remaining, sewn = 0, planQty } = {}) {
+    const q = Math.round(num(orderQty));
+    if (!q || typeof planQty !== 'function') return { complete : null, unplanned : null };
+    const rem = remaining == null || !Number.isFinite(Number(remaining)) ? q : Math.min(q, Math.round(num(remaining)));
+    const full = planQty(q), restPlan = planQty(rem);
+    const made = num(sewn) > 0 ? Math.round(num(sewn)) : q - rem;
+    // a part that reads as "not remaining" with no output behind it is not sewn — it stays to plan
+    if (!(made > 0)) return { complete : null, unplanned : { qty : full } };
+    const cq = full - restPlan;
+    return {
+        complete  : cq > 0 ? { qty : cq, done : made } : null,
+        unplanned : restPlan > 0 ? { qty : restPlan } : null
+    };
+}
