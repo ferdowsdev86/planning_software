@@ -13230,7 +13230,7 @@ async function buildPuReport() {
         const groups = [...lines.values()]
             .map(g => ({ ...g, items : [...g.items.values()].filter(it => it.total > 0 || it.byDate[ck(to)]).map(it => {
                 const t = poTot.get(poKeyOf(it)) || { planQty : planQtyOf(it.orderQty), made : it.made, rest : Math.max(0, planQtyOf(it.orderQty) - it.made) };
-                return { ...it, madeLine : it.made, planQty : t.planQty, made : t.made, rest : t.rest };
+                return { ...it, madeLine : it.made, planQty : t.planQty, made : t.made, rest : t.rest, over : t.over || 0 };
             }).sort((a, b) => a.order.localeCompare(b.order) || a.po.localeCompare(b.po)) }))
             .filter(g => g.items.length)
             .sort((a, b) => String(a.unit).localeCompare(String(b.unit)) || a.line.localeCompare(b.line, undefined, { numeric : true }));
@@ -13241,7 +13241,7 @@ async function buildPuReport() {
         if (byOrder) {
             for (const g of groups) for (const it of g.items) {
                 const k = `${it.order}|${it.style}`;
-                if (!orders.has(k)) orders.set(k, { order : it.order, style : it.style, orderQty : 0, planQty : 0, made : 0, rest : 0, total : 0, pos : new Set(), lines : new Set() });
+                if (!orders.has(k)) orders.set(k, { order : it.order, style : it.style, orderQty : 0, planQty : 0, made : 0, rest : 0, over : 0, total : 0, pos : new Set(), lines : new Set() });
                 const o = orders.get(k);
                 o.total += it.total; o.lines.add(g.line);
                 // order / plan qty, made and remaining: each PO / colour once
@@ -13250,7 +13250,7 @@ async function buildPuReport() {
                 if (!o.pos.has(pk)) {
                     o.pos.add(pk);
                     const t = poTot.get(pk);
-                    if (t) { o.orderQty += t.orderQty; o.planQty += t.planQty; o.made += t.made; o.rest += t.rest; }
+                    if (t) { o.orderQty += t.orderQty; o.planQty += t.planQty; o.made += t.made; o.rest += t.rest; o.over += t.over; }
                 }
             }
         }
@@ -13337,7 +13337,7 @@ function puPrint() {
     const w = window.open('', '_blank');
     if (!w) return;
     const q = r.byOrder ? ` — ${[r.orderQ ? `order ${esc(r.orderQ)}` : '', r.styleQ ? `style ${esc(r.styleQ)}` : ''].filter(Boolean).join(', ')} (every line, as of ${esc(r.to)})` : '';
-    const sum = r.byOrder && r.orders?.length ? `<p>${r.orders.map(o => `<b>${esc(o.order)}</b> ${esc(o.style)}: made ${fmtQty(o.made)} of ${fmtQty(o.orderQty)} order qty · plan qty ${fmtQty(o.planQty)} · remaining ${fmtQty(o.rest)} (plan qty − made) on ${esc(o.lines)}`).join('<br>')}</p>` : '';
+    const sum = r.byOrder && r.orders?.length ? `<p>${r.orders.map(o => `<b>${esc(o.order)}</b> ${esc(o.style)}: made ${fmtQty(o.made)} of ${fmtQty(o.orderQty)} order qty · plan qty ${fmtQty(o.planQty)} · remaining ${fmtQty(o.rest)} (plan qty − made, per PO)${o.over > 0 ? ` · ${fmtQty(o.over)} over plan` : ''} on ${esc(o.lines)}`).join('<br>')}</p>` : '';
     w.document.write(`<html><head><title>Production ${esc(r.from)} → ${esc(r.to)}</title><style>body{font:11px Verdana,sans-serif;padding:14px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #999;padding:2px 5px;font-size:10.5px;text-align:right}th:nth-child(-n+4),td:nth-child(-n+4){text-align:left}th{background:#eee}tr.g td{background:#dde8f5}h2{margin:0 0 6px}</style></head><body><h2>Line-wise production ${esc(r.from)} → ${esc(r.to)}${q}</h2><p>Total ${fmtQty(r.grand.total)} pcs · last day (${esc(r.to)}) ${fmtQty(r.grand.last)} pcs</p>${sum}<table><thead>${head}</thead><tbody>${body}</tbody></table></body></html>`);
     w.document.close(); w.focus(); w.print();
 }
@@ -20120,7 +20120,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             <span v-else class="pu-today-note" title="The ERP could not be reached: the report shows the production table only — days that were never synced are missing.">⚠ production table only — may be incomplete</span>
                         </div>
                         <div v-if="puReport.byOrder && puReport.orders.length" class="pu-osum">
-                            <span v-for="o in puReport.orders" :key="o.order + o.style" class="pu-osum-i" title="PO qty = the POs / colours with production up to the As of date"><b>{{ o.order }}</b> {{ o.style }}: made <b>{{ fmtQty(o.made) }}</b> of {{ fmtQty(o.orderQty) }} PO qty ({{ o.pos }} PO/colour) · plan qty {{ fmtQty(o.planQty) }} · remaining <b>{{ fmtQty(o.rest) }}</b> <span class="ls-dim">(plan qty − made, per PO)</span> · on {{ o.lines }}</span>
+                            <span v-for="o in puReport.orders" :key="o.order + o.style" class="pu-osum-i" title="PO qty = the POs / colours with production up to the As of date"><b>{{ o.order }}</b> {{ o.style }}: made <b>{{ fmtQty(o.made) }}</b> of {{ fmtQty(o.orderQty) }} PO qty ({{ o.pos }} PO/colour) · plan qty {{ fmtQty(o.planQty) }} · remaining <b>{{ fmtQty(o.rest) }}</b> <span class="ls-dim">(plan qty − made, per PO)</span><template v-if="o.over > 0"> · <span class="pu-over" title="Pieces made BEYOND the plan qty of a PO / colour. They are counted in 'made' but they are not another PO's remainder, so: plan qty = made − over plan + remaining">{{ fmtQty(o.over) }} over plan</span> <span class="ls-dim">→ {{ fmtQty(o.made) }} − {{ fmtQty(o.over) }} + {{ fmtQty(o.rest) }} = {{ fmtQty(o.planQty) }}</span></template> · on {{ o.lines }}</span>
                         </div>
                         <table class="st-table dp-table pu-rtable">
                             <thead>
@@ -20155,7 +20155,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                         <td class="od-num pu-last">{{ fmtQty(it.last) }}</td>
                                         <td class="od-num pu-tot">{{ fmtQty(it.total) }}</td>
                                         <td class="od-num">{{ fmtQty(it.made) }}</td>
-                                        <td class="od-num pu-rest">{{ fmtQty(it.rest) }}</td>
+                                        <td class="od-num pu-rest" :title="it.over > 0 ? `${fmtQty(it.over)} pcs made over the plan qty of this PO / colour` : ''">{{ fmtQty(it.rest) }}<span v-if="it.over > 0" class="pu-over"> +{{ fmtQty(it.over) }} over</span></td>
                                     </tr>
                                 </template>
                             </tbody>
@@ -23113,6 +23113,7 @@ body {
 .pu-unit-tot { margin-left : 14px; font-weight : normal; font-size : 11px; color : #345; }
 .pu-q { width : 140px; }
 .pu-dim { opacity : .5; }
+.pu-over { color : #b45309; font-weight : 600; white-space : nowrap; }
 .pu-today-note { margin-left : 6px; padding : 2px 8px; border-radius : 10px; background : #fff4d6; border : 1px solid #e0b84a; color : #6b4a00; font-size : 11.5px; font-weight : 600; white-space : nowrap; }
 .pu-osum { padding : 4px 10px 6px; font-size : 12px; color : #233; display : flex; flex-wrap : wrap; gap : 6px 18px; border-bottom : 1px solid #dde; }
 .pu-osum-i b { color : #1a5c2e; }

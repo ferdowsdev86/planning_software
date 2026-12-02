@@ -68,20 +68,25 @@ export const poKeyOf = it => [it.order, it.style, it.po, it.color].map(norm).joi
  * @param {Array<{order, style, po, color, orderQty:number, made:number}>} items
  *        — every line row of the report (made = that line's output so far)
  * @param {(q:number)=>number} planOf — the plan-quantity rule (order qty + 3 %)
- * @returns {Map<string, {orderQty, planQty, made, rest}>} per PO / colour
+ * @returns {Map<string, {orderQty, planQty, made, rest, over}>} per PO / colour
+ *   over = pieces made BEYOND the plan qty of that PO. They are in "made" but
+ *   are no remainder of another PO, so for an order:
+ *       plan qty = made − over + remaining
+ *   (26SPNAU037: 16,789 = 14,581 − 21 + 2,229 — 7207930A 4TN made 3,214 of 3,193)
  */
 export function poTotals(items, planOf) {
     const out = new Map();
     for (const it of items || []) {
         const k = poKeyOf(it);
         let t = out.get(k);
-        if (!t) { t = { orderQty : 0, planQty : 0, made : 0, rest : 0 }; out.set(k, t); }
+        if (!t) { t = { orderQty : 0, planQty : 0, made : 0, rest : 0, over : 0 }; out.set(k, t); }
         t.orderQty = Math.max(t.orderQty, Number(it.orderQty) || 0);     // the PO's quantity, whichever line states it
         t.made    += Number(it.made) || 0;                               // every line
     }
     for (const t of out.values()) {
         t.planQty = Math.max(0, Number(planOf ? planOf(t.orderQty) : t.orderQty) || 0);
         t.rest    = Math.max(0, t.planQty - t.made);
+        t.over    = Math.max(0, t.made - t.planQty);
     }
     return out;
 }
