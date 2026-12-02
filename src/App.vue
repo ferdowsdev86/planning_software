@@ -18,7 +18,7 @@ import {
     computeLineUtil, formulaWorkingDays, isLateVsDelivery, planQtyOf, buyerDefaultEff,
     isLateVsTarget, earliestSewStart, sewTargetDay, SEW_START_AFTER_PCD_DAYS, SEW_END_BEFORE_DELIVERY_DAYS, workingMinutesBetween
 } from './planningData.js';
-import { deliveryMonthColor, lineOverrideOf, isLineOffDay, clampIntoLineWorkWindow, productTypeFor, erpOrderInfo, orderTwinOf, WORK_SNAP_MIN } from './planningData.js';
+import { deliveryMonthColor, lineOverrideOf, isLineOffDay, clampIntoLineWorkWindow, productTypeFor, erpOrderInfo, orderTwinOf, barBuyerOf, barOrderNo, barStyleOf, WORK_SNAP_MIN } from './planningData.js';
 import { AP_LOCK_DAYS, AP_LOCK_CHOICES, AP_HOLD_SPACE, AP_GROUP_DELIVERY_WINDOW_DAYS, joinsDeliveryGroup, lockWindow, lockHoldReason, overlapsLock, holdReason, remainingToPlan, attributeErpOutput } from './autoPlanRules.mjs';
 import { planAutoV2, AP2_NO_SPACE, scheduleMetrics } from './autoPlanV2.mjs';
 import { boardProduction, lastWorkingDayBefore } from './prodDayRules.mjs';
@@ -11754,6 +11754,47 @@ const dpLineF  = ref([]);    // line resource ids
 const dpBuyerF = ref([]);    // buyer names
 const dpStyleF = ref([]);    // style numbers
 const dpFilterTick = ref(0);
+// RULE (planner, 2026-12-02, the CEIL Day Plan Report listing "GREAT SYNERGY
+// LTD. · GSL-251164 · GSLB-44-626": "the planning report shows a GSL order's
+// ORIGINAL buyer, style and order"): a GSL (OS) order reads in the report as
+// it does on its bar — the buyer, order number and style of the MBM order it
+// is a part of (JCP · 26SPJCP081 · 307386), from the bar's saved snapshot
+// (notes.os) or the server's twin labels. Its PO number and colour are the
+// original order's already (the OS row carries the buyer's PO); the
+// quantities stay the strip's own — what is planned on the line. Any other
+// order: its own names. The Buyer / Style pickers list the same names.
+const dpBuyerOf = raw => barBuyerOf(raw) || String(raw?.buyer || '').trim();
+const dpStyleOf = raw => barStyleOf(raw) || String(raw?.style || '').trim();
+// a picked name matches the name the report shows (or the row's own, so a
+// pick made before this rule still finds its orders)
+const dpNameHit = (picked, shown, own) => {
+    const a = String(shown || '').trim().toUpperCase(), b = String(own || '').trim().toUpperCase();
+    return picked.some(x => { const u = String(x).toUpperCase(); return u === a || u === b; });
+};
+// A bar placed this session (a new order planned from the pool) has no saved
+// snapshot and the board's load did not bring its order's labels: they are
+// fetched once, and the report is built again when a GSL order's original
+// order arrives with them
+const dpInfoAsked = new Set();
+function dpFetchMissingOrderInfo(s) {
+    const miss = [];
+    for (const ev of s?.eventStore?.records || []) {
+        const raw = ev.data?.raw;
+        const code = String(raw?.mbmOrder || '').trim();
+        if (!code || raw.stage || raw.os?.mbm || erpOrderInfo[code] || dpInfoAsked.has(code)) continue;
+        dpInfoAsked.add(code);
+        miss.push(code);
+    }
+    if (!miss.length) return;
+    const jobs = [];
+    for (let i = 0; i < miss.length; i += 120) jobs.push(loadErpOrderInfoDb(miss.slice(i, i + 120)).catch(() => false));
+    Promise.all(jobs).then(() => {
+        if (!dpOpen.value || !dpGenerated.value || !miss.some(c => orderTwinOf(c).twin)) return;
+        const view = dpView.value;
+        generateDayPlan({ quiet : true });
+        dpView.value = view;
+    });
+}
 const dpFilterOptions = computed(() => {
     void dpFilterTick.value;
     const s = getInstance();
@@ -11767,10 +11808,10 @@ const dpFilterOptions = computed(() => {
     for (const ev of s?.eventStore?.records || []) {
         const raw = ev.data?.raw;
         if (!raw || raw.stage) continue;
-        const b = String(raw.buyer || '').trim();
+        const b = dpBuyerOf(raw);
         if (b) buyers.add(b);
         // Styles narrow to the picked buyers (buyer-wise, then style-wise)
-        const st = String(raw.style || '').trim();
+        const st = dpStyleOf(raw);
         if (st && (!buyerPick.size || buyerPick.has(b.toUpperCase()))) styles.add(st);
     }
     const byName = (a, b) => a.localeCompare(b);
@@ -12207,6 +12248,7 @@ function generateDayPlan({ quiet = false } = {}) {
         return false;
     }
     dpFilterTick.value++;
+    dpFetchMissingOrderInfo(s);
     dpLinesFiltered.value = !!(dpLineF.value.length || dpFloorF.value || dpBuyerF.value.length || dpStyleF.value.length);
     let from, to;
     if (dpScope.value === 'board') {
@@ -12267,8 +12309,8 @@ function generateDayPlan({ quiet = false } = {}) {
         // Line / floor / buyer / style filters (Generate applies them; [] = all)
         if (dpLineF.value.length && !dpLineF.value.includes(lid)) continue;
         if (dpFloorF.value && dpFloorLabel(res, line) !== dpFloorF.value) continue;
-        if (dpBuyerF.value.length && !dpBuyerF.value.some(b => b.toUpperCase() === String(raw.buyer || '').trim().toUpperCase())) continue;
-        if (dpStyleF.value.length && !dpStyleF.value.some(st => st.toUpperCase() === String(raw.style || '').trim().toUpperCase())) continue;
+        if (dpBuyerF.value.length && !dpNameHit(dpBuyerF.value, dpBuyerOf(raw), raw.buyer)) continue;
+        if (dpStyleF.value.length && !dpNameHit(dpStyleF.value, dpStyleOf(raw), raw.style)) continue;
         const smv  = Number(raw.smv) || randSmv(raw.po);
         const qty  = Number(raw.qty) || 0;
         // Orders-list parity: a confirm bar's PO Qty is its colour-group total
@@ -12308,11 +12350,12 @@ function generateDayPlan({ quiet = false } = {}) {
             unit        : res?.data?.unit || line.unit || currentBoard.value?.unitName || 'AQL',
             floor       : isHold ? (res?.data?.holdFloor ? dpFloorLabel(res, line) : (res?.data?.unit || 'AQL')) : dpFloorLabel(res, line),
             line        : isHold ? 'Holding Row' : dpLineCode(res),
-            buyer       : raw.buyer,
-            mbm         : raw.mbmOrder || mbmOrderNo(raw.po),
+            // a GSL (OS) order: the ORIGINAL order's buyer / number / style
+            buyer       : dpBuyerOf(raw),
+            mbm         : barOrderNo(raw) || raw.mbmOrder || mbmOrderNo(raw.po),
             pcd         : raw.pcd ? fmtDdMmYy(raw.pcd) : '—',
             groupQty    : poQty,
-            style       : raw.style || '—',
+            style       : dpStyleOf(raw) || '—',
             itemName    : pType,
             code        : String(raw.po || '').replace(/\D/g, '').slice(-6) || '—',
             smv,
@@ -12698,11 +12741,14 @@ function buildLatePlanRows() {
         if (isHoldId(lid)) { held++; continue; }
         const close = lpCloseDay(ev.endDate);
         if (!close) continue;
-        const erp = String(raw.mbmOrder || raw.id || '').trim();
-        const key = `${erp}|${ymdOf(ship)}`;
+        // one row per order of the board (its own code); a GSL (OS) order
+        // READS as its original order — buyer, number, style (dpBuyerOf)
+        const code = String(raw.mbmOrder || raw.id || '').trim();
+        const erp = (raw.mbmOrder && barOrderNo(raw)) || code;
+        const key = `${code}|${ymdOf(ship)}`;
         let g = groups.get(key);
         if (!g) {
-            g = { erp, buyer : raw.buyer || '', style : raw.style || '', item : raw.productType || '',
+            g = { erp, code, buyer : dpBuyerOf(raw), style : dpStyleOf(raw), item : raw.productType || '',
                 smv : Number(raw.smv) || 0, qty : 0, pcd : raw.pcd ? new Date(raw.pcd) : null,
                 ship, close, lines : new Set(), bars : 0 };
             groups.set(key, g);
@@ -12860,11 +12906,12 @@ function buildPlanBeforePcdRows() {
         const start = new Date(ev.startDate);
         if (!close || Number.isNaN(start.getTime())) continue;
         start.setHours(0, 0, 0, 0);
-        const erp = String(raw.mbmOrder || raw.id || '').trim();
-        const key = `${erp}|${ymdOf(new Date(raw.ship))}`;   // raw.ship may be a string on a loaded bar
+        const code = String(raw.mbmOrder || raw.id || '').trim();
+        const erp = (raw.mbmOrder && barOrderNo(raw)) || code;     // a GSL order reads as its original order
+        const key = `${code}|${ymdOf(new Date(raw.ship))}`;   // raw.ship may be a string on a loaded bar
         let g = groups.get(key);
         if (!g) {
-            g = { erp, buyer : raw.buyer || '', style : raw.style || '', item : raw.productType || '',
+            g = { erp, code, buyer : dpBuyerOf(raw), style : dpStyleOf(raw), item : raw.productType || '',
                 smv : Number(raw.smv) || 0, qty : 0, pcd : raw.pcd ? new Date(raw.pcd) : null,
                 ship : new Date(raw.ship), start, close, lines : new Set(), bars : 0 };
             groups.set(key, g);
@@ -19884,7 +19931,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         </thead>
                         <tbody>
                             <tr v-if="!lpView.length"><td :colspan="LP_COLS.length" class="ls-dim">No row matches the search.</td></tr>
-                            <tr v-for="r in lpView" :key="r.erp + '|' + +r.ship" :title="`${r.bars} strip(s) on ${r.lines}`">
+                            <tr v-for="r in lpView" :key="(r.code || r.erp) + '|' + +r.ship" :title="`${r.bars} strip(s) on ${r.lines}`">
                                 <td v-for="c in LP_COLS" :key="c.k" :class="{ 'od-num' : c.num, 'lp-late' : c.k === 'delay' }">{{ lpCell(r, c.k) }}</td>
                             </tr>
                         </tbody>
@@ -19949,7 +19996,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         </thead>
                         <tbody>
                             <tr v-if="!ppView.length"><td :colspan="PP_COLS.length" class="ls-dim">No row matches the search.</td></tr>
-                            <tr v-for="r in ppView" :key="r.erp + '|' + +r.ship" :title="`${r.bars} strip(s) on ${r.lines}`">
+                            <tr v-for="r in ppView" :key="(r.code || r.erp) + '|' + +r.ship" :title="`${r.bars} strip(s) on ${r.lines}`">
                                 <td v-for="c in PP_COLS" :key="c.k" :class="{ 'od-num' : c.num, 'lp-late' : c.k === 'before' }">{{ ppCell(r, c.k) }}</td>
                             </tr>
                         </tbody>
