@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeReportRows } from './prodReportRows.mjs';
+import { mergeReportRows, poTotals, poKeyOf } from './prodReportRows.mjs';
 
 const row = (ref, po, color, date, qty, extra = {}) => ({ event_ref : ref, po_number : po, color, order_no : '26SPNAU037', save_date : date, prod_qty : qty, line : 'Line 05', ...extra });
 const total = rows => rows.reduce((a, r) => a + r.prod_qty, 0);
@@ -67,4 +67,29 @@ test('a period report: what the PO made before the period comes once from the ER
     const m = mergeReportRows(erp, table, { priorBefore : '2026-11-28' });
     assert.equal(total(m.rows), 900 + 400 + 70);
     assert.deepEqual([m.fromTable, m.dropped], [1, 2]);
+});
+
+const plan3 = q => (q > 0 ? q + Math.round(q * 0.03) : 0);
+const it = (po, color, orderQty, made) => ({ order : '26SPNAU037', style : 'B81002', po, color, orderQty, made });
+
+test('remaining = plan qty − made so far, per PO / colour: a PO on two lines is one PO', () => {
+    const items = [
+        it('7207493A', '4TN', 2800, 1738),      // Line 04
+        it('7207493A', '4TN', 2800, 1059),      // Line 06 — the same PO / colour
+        it('7207930A', '0TQ', 3000, 2069),
+        it('7207930A', '4TN', 3100, 510), it('7207930A', '4TN', 3100, 2704)     // over-sewn: 3,214 of plan 3,193
+    ];
+    const t = poTotals(items, plan3);
+    assert.deepEqual(t.get(poKeyOf(items[0])), { orderQty : 2800, planQty : 2884, made : 2797, rest : 87 });
+    assert.deepEqual(t.get(poKeyOf(items[2])), { orderQty : 3000, planQty : 3090, made : 2069, rest : 1021 });
+    assert.deepEqual(t.get(poKeyOf(items[3])), { orderQty : 3100, planQty : 3193, made : 3214, rest : 0 });   // never negative
+    assert.equal(t.size, 3);
+});
+
+test('26SPNAU037 as a whole: plan 16,789, made 14,581, remaining counted once per PO', () => {
+    const items = [it('7207493A', '0TQ', 1600, 1600), it('7207493A', '4IE', 3200, 3241), it('7207493A', '4TN', 2800, 1738), it('7207493A', '4TN', 2800, 1059),
+        it('7207930A', '0TQ', 3000, 2069), it('7207930A', '4IE', 2600, 1660), it('7207930A', '4TN', 3100, 510), it('7207930A', '4TN', 3100, 2704)];
+    const t = [...poTotals(items, plan3).values()];
+    const sum = k => t.reduce((a, x) => a + x[k], 0);
+    assert.deepEqual([sum('orderQty'), sum('planQty'), sum('made'), sum('rest')], [16300, 16789, 14581, 48 + 55 + 87 + 1021 + 1018 + 0]);
 });

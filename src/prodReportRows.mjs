@@ -51,3 +51,37 @@ export function mergeReportRows(erpRows, tableRows, { priorBefore = null } = {})
     }
     return { rows : [...erp, ...kept], fromErp : erp.length, fromTable : kept.length, dropped };
 }
+
+// ---------------------------------------------------------------------------
+// REMAINING = PLAN QTY − MADE SO FAR, per PO / colour (planner, 2026-12-02:
+// "add Plan Qty beside Order Qty; plan qty − made so far = remaining qty").
+// A PO sewn on several lines is still ONE PO: its "made so far" is its output
+// on every line, and what remains is counted once — the report's line rows
+// printed order qty − that line's own output (7207493A 4TN, 2,800 pcs: Line 04
+// "remaining 1,062", Line 06 "remaining 1,741", while 2,797 were made in all).
+// ---------------------------------------------------------------------------
+
+/** the PO / colour a report row belongs to */
+export const poKeyOf = it => [it.order, it.style, it.po, it.color].map(norm).join('|');
+
+/**
+ * @param {Array<{order, style, po, color, orderQty:number, made:number}>} items
+ *        — every line row of the report (made = that line's output so far)
+ * @param {(q:number)=>number} planOf — the plan-quantity rule (order qty + 3 %)
+ * @returns {Map<string, {orderQty, planQty, made, rest}>} per PO / colour
+ */
+export function poTotals(items, planOf) {
+    const out = new Map();
+    for (const it of items || []) {
+        const k = poKeyOf(it);
+        let t = out.get(k);
+        if (!t) { t = { orderQty : 0, planQty : 0, made : 0, rest : 0 }; out.set(k, t); }
+        t.orderQty = Math.max(t.orderQty, Number(it.orderQty) || 0);     // the PO's quantity, whichever line states it
+        t.made    += Number(it.made) || 0;                               // every line
+    }
+    for (const t of out.values()) {
+        t.planQty = Math.max(0, Number(planOf ? planOf(t.orderQty) : t.orderQty) || 0);
+        t.rest    = Math.max(0, t.planQty - t.made);
+    }
+    return out;
+}
