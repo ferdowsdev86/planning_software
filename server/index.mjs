@@ -5583,6 +5583,112 @@ app.get(`${BASE}/production-reconcile`, async (req, res) => {
     catch (e) { res.status(500).json({ success : false, error : e.message }); }
 });
 
+// --------------------------------------------------------------------------
+// PRODUCTION HISTORY FOR THE REPORTS — read from the ERP itself (planner,
+// 2026-12-02, 26SPNAU037: "total production is done but the report does not
+// show the full production — why"). The production table holds only the days
+// a sync pulled (the dialog's "Sync ERP now" = that date and two days
+// before): the order had sewn since 20/11, the table held 29/11 → 01/12, so
+// the order report read 4,304 of the ERP's 14,581. Pulling the older days
+// into the table is NOT the answer — a synced row counts on the PO's bar, and
+// the bars on the board stand for the REMAINING quantity: old output would be
+// taken off them a second time. So the reports (Date range / Style / Order)
+// read the ERP's sewing output directly — date × PO × line, any period,
+// nothing written, no bar touched.
+//   GET /production-history?order=&style=&from=&to=
+//   order: order code / PO number (contains; an OS code such as GSL-251187
+//          is taken through to its MBM order), style: style number (contains),
+//          from / to: yyyy-mm-dd (with an order or style, from is optional)
+//   rows: the production table's own shape (event_ref erp-<po>:po<po>:<line>)
+// --------------------------------------------------------------------------
+app.get(`${BASE}/production-history`, async (req, res) => {
+    const ymd = v => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '').slice(0, 10)) ? String(v).slice(0, 10) : null);
+    const order = String(req.query.order || '').trim().slice(0, 80);
+    const style = String(req.query.style || '').trim().slice(0, 80);
+    const from = ymd(req.query.from), to = ymd(req.query.to);
+    if (!order && !style && !(from && to)) return res.status(400).json({ success : false, error : 'order, style or from + to required' });
+    try {
+        await loadLineCodes();
+        const like = v => `%${v.replace(/[\\%_]/g, m => '\\' + m)}%`;
+        const units = Object.keys(PROD_UNITS);
+        const where = [`d.mr_operation_type_id = 2`, `d.status = 'Out'`, `u.hr_unit_short_name IN (${units.map(() => '?').join(',')})`];
+        const args  = [...units];
+        if (from) { where.push('d.prod_date >= ?'); args.push(from); }
+        if (to)   { where.push('d.prod_date <= ?'); args.push(to); }
+        if (order) {
+            // an OS order code (GSL-…) → the MBM order(s) the ERP books it under
+            let mr = [];
+            try {
+                const [osm] = await pool.query(`SELECT DISTINCT mr_order_code FROM \`${OS_DB}\`.os_orders WHERE os_order_code LIKE ? AND mr_order_code IS NOT NULL LIMIT 50`, [like(order)]);
+                mr = osm.map(r => String(r.mr_order_code || '').trim()).filter(Boolean);
+            }
+            catch { /* OS list unavailable: the ERP's own codes only */ }
+            where.push(`(d.e_order_code LIKE ? OR d.e_po_no LIKE ? OR po.po_no LIKE ?${mr.length ? ` OR d.e_order_code IN (${mr.map(() => '?').join(',')})` : ''})`);
+            args.push(like(order), like(order), like(order), ...mr);
+        }
+        if (style) { where.push('d.e_stl_no LIKE ?'); args.push(like(style)); }
+        const [erp] = await pool.query(`
+            SELECT d.po_id, MAX(COALESCE(NULLIF(d.e_po_no, ''), po.po_no)) AS po_no, MAX(d.e_order_code) AS order_code, MAX(d.e_stl_no) AS style, MAX(d.e_clr_name) AS color,
+                   MAX(po.po_qty) AS po_qty, DATE_FORMAT(d.prod_date, '%Y-%m-%d') AS prod_date, SUM(d.prod_qty) AS qty,
+                   hl.hr_line_name AS erp_line, u.hr_unit_short_name AS erp_unit
+              FROM \`${ERP_DB}\`.daily_productions d
+              LEFT JOIN \`${ERP_DB}\`.hr_unit u ON u.hr_unit_id = d.prod_unit_id
+              LEFT JOIN \`${ERP_DB}\`.mr_purchase_order po ON po.po_id = d.po_id
+              LEFT JOIN \`${ERP_DB}\`.hr_line hl ON hl.hr_line_id = d.hr_line_id
+             WHERE ${where.join(' AND ')}
+             GROUP BY d.po_id, d.prod_date, u.hr_unit_short_name, hl.hr_line_name
+             ORDER BY d.prod_date`, args);
+        const rows = erp.filter(r => Number(r.qty) > 0).map(r => {
+            const res  = erpLineToBoard(r.erp_unit, r.erp_line);
+            const name = String(r.erp_line || '').trim();
+            return {
+                event_id : null, event_ref : `erp-${r.po_id}:po${r.po_id}:${name || 'none'}`,
+                unit : String(r.erp_unit || '').toUpperCase(), floor : res?.floor_id != null ? `F${res.floor_id}` : null,
+                line : res?.name || `ERP ${name || 'no line'}`, operation_type : 'Sewing',
+                style : r.style || null, order_no : r.order_code || null, po_number : r.po_no || null, color : r.color || null,
+                order_qty : Number(r.po_qty) || 0, day_plan_qty : 0, prod_qty : Number(r.qty) || 0, save_date : r.prod_date, erp : true
+            };
+        });
+        // A period report also prints "Made so far": what each PO had made on
+        // each line BEFORE the period comes as ONE row per PO × line, dated
+        // the day before `from` (prior : true) — counted in the totals, in no
+        // date column
+        if (from && rows.length && String(req.query.prior || '') === '1') {
+            const poIds = [...new Set(erp.map(r => Number(r.po_id)).filter(v => v > 0))];
+            const d0 = new Date(`${from}T00:00:00`);
+            d0.setDate(d0.getDate() - 1);
+            const dayBefore = `${d0.getFullYear()}-${String(d0.getMonth() + 1).padStart(2, '0')}-${String(d0.getDate()).padStart(2, '0')}`;
+            const meta = new Map(erp.map(r => [Number(r.po_id), r]));
+            for (let i = 0; i < poIds.length; i += 1000) {
+                const part = poIds.slice(i, i + 1000);
+                const [before] = await pool.query(`
+                    SELECT d.po_id, SUM(d.prod_qty) AS qty, hl.hr_line_name AS erp_line, u.hr_unit_short_name AS erp_unit
+                      FROM \`${ERP_DB}\`.daily_productions d
+                      LEFT JOIN \`${ERP_DB}\`.hr_unit u ON u.hr_unit_id = d.prod_unit_id
+                      LEFT JOIN \`${ERP_DB}\`.hr_line hl ON hl.hr_line_id = d.hr_line_id
+                     WHERE d.mr_operation_type_id = 2 AND d.status = 'Out' AND u.hr_unit_short_name IN (${units.map(() => '?').join(',')})
+                       AND d.prod_date < ? AND d.po_id IN (${part.map(() => '?').join(',')})
+                     GROUP BY d.po_id, u.hr_unit_short_name, hl.hr_line_name`, [...units, from, ...part]);
+                for (const r of before) {
+                    if (!(Number(r.qty) > 0)) continue;
+                    const m = meta.get(Number(r.po_id)) || {};
+                    const lr = erpLineToBoard(r.erp_unit, r.erp_line);
+                    const name = String(r.erp_line || '').trim();
+                    rows.push({
+                        event_id : null, event_ref : `erp-${r.po_id}:po${r.po_id}:${name || 'none'}`,
+                        unit : String(r.erp_unit || '').toUpperCase(), floor : lr?.floor_id != null ? `F${lr.floor_id}` : null,
+                        line : lr?.name || `ERP ${name || 'no line'}`, operation_type : 'Sewing',
+                        style : m.style || null, order_no : m.order_code || null, po_number : m.po_no || null, color : m.color || null,
+                        order_qty : Number(m.po_qty) || 0, day_plan_qty : 0, prod_qty : Number(r.qty) || 0, save_date : dayBefore, erp : true, prior : true
+                    });
+                }
+            }
+        }
+        res.json({ success : true, rows, source : `${ERP_DB}.daily_productions (sewing, status Out) — read directly, nothing written` });
+    }
+    catch (e) { dbFail(res, e); }
+});
+
 // Manual / catch-up: POST { from, to } or { summary : true }
 app.post(`${BASE}/production-sync`, async (req, res) => {
     const b = req.body || {};

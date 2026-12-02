@@ -22,6 +22,8 @@ import { deliveryMonthColor, lineOverrideOf, isLineOffDay, clampIntoLineWorkWind
 import { AP_LOCK_DAYS, AP_LOCK_CHOICES, AP_HOLD_SPACE, AP_GROUP_DELIVERY_WINDOW_DAYS, joinsDeliveryGroup, lockWindow, lockHoldReason, overlapsLock, holdReason, remainingToPlan, attributeErpOutput } from './autoPlanRules.mjs';
 import { planAutoV2, AP2_NO_SPACE, scheduleMetrics } from './autoPlanV2.mjs';
 import { boardProduction, lastWorkingDayBefore } from './prodDayRules.mjs';
+import { mergeReportRows } from './prodReportRows.mjs';
+import { orderErpOpen } from './orderCompleteRule.mjs';
 import { balanceSplits } from './equalOrderService.mjs';
 import { curveLag, consumePlan } from './learningCurveService.mjs';
 import { planQtyChange, orderShares, qtyTol } from './qtyUpdateService.mjs';
@@ -31,7 +33,7 @@ import { groupOffBoard, poolOffBoard } from './findOffBoard.mjs';
 import { splitByDelivery, mergeSameSource } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
 import {
-    loadFromApi, syncToApi, pingApi, loadProdUpdatesDb, loadProdDayBars, loadProdReconcile, runProdSync, saveProdUpdatesDb, saveLineEfficiencyDb, fetchBoardHygiene,
+    loadFromApi, syncToApi, pingApi, loadProdUpdatesDb, loadProdDayBars, loadProdReconcile, loadProdHistoryDb, runProdSync, saveProdUpdatesDb, saveLineEfficiencyDb, fetchBoardHygiene,
     saveEffProfilesDb, loadEffProfilesDb, saveLearningCurvesDb, loadLearningCurvesDb, loadUnplannedDb, loadUnplannedDbPaged, API_BASE,
     loadBoardSnapshots, createBoardSnapshot, compareBoardSnapshot, restoreBoardSnapshot,
     resolveResourceDbId, poBaseEventCode, loadErpAllOrders, loadPlanAllocation, completeOrdersDb, reopenOrdersDb,
@@ -9495,6 +9497,7 @@ async function autoCompleteFinished(s) {
     // 1,465 pcs exist nowhere on the board, so its finished strip just
     // leaves (pieces below) and the order stays open.
     const reqOf = new Map(), covOf = new Map(), covSeen = new Set();
+    const erpOf = new Map();    // order → its PO-row groups { id, qty, sewn } (ERP check, orderCompleteRule)
     for (const ev of s.eventStore.records) {
         const r = ev.data?.raw;
         if (!r || r.stage) continue;
@@ -9509,12 +9512,23 @@ async function autoCompleteFinished(s) {
         const rowQty = Number(r.groupQty) > 0 ? Number(r.groupQty)
             : (Number(r.orderQty) > 0 ? Number(r.orderQty) : (Number(r.baseQty) || Number(r.qty) || 0));
         covOf.set(code, (covOf.get(code) || 0) + rowQty);
+        if (!erpOf.has(code)) erpOf.set(code, []);
+        erpOf.get(code).push({ id : r.id, qty : rowQty, sewn : Number(r.groupSewn) || 0 });
     }
     const coversFullOrder = code => (covOf.get(code) || 0) + 0.5 >= (reqOf.get(code) || 0);
-    const fullyDone = codes.filter(code => coversFullOrder(code) && s.eventStore.records.every(ev => {
+    // …and the ERP must not still show the order unsewn (planner, 2026-12-02,
+    // GSL-251187: completed here on 29/11 with about 10,300 of 16,300 sewn —
+    // it sewed on for days). The strip leaves, the order stays open.
+    const erpOpen = new Map(codes.map(code => [code, orderErpOpen(erpOf.get(code))]));
+    const fullyDone = codes.filter(code => coversFullOrder(code) && !erpOpen.get(code).open && s.eventStore.records.every(ev => {
         const r = ev.data?.raw;
         return !r || r.stage || String(r.mbmOrder || '') !== code || r.status === 'completed' || leftOf(r) === 0;
     }));
+    const keptOpen = codes.filter(code => erpOpen.get(code).open && coversFullOrder(code));
+    if (keptOpen.length) {
+        const c = keptOpen[0], e = erpOpen.get(c);
+        toast(`${c}${keptOpen.length > 1 ? ` (+${keptOpen.length - 1} more)` : ''}: its strip is finished on the board, but the ERP shows ${fmtQty(e.sewn)} of ${fmtQty(e.qty)} sewn (${fmtQty(e.short)} to go) — the order stays OPEN; the rest is in the Orders list as quantity to plan`, 'warn');
+    }
     const fullSet = new Set(fullyDone);
     const pieces = done.filter(ev => !fullSet.has(String(ev.data.raw.mbmOrder || '')));
     if (pieces.length) {
@@ -9559,12 +9573,21 @@ async function finishStrip(s, ev) {
     if (!s || !raw) return false;
     const code = String(raw.mbmOrder || '');
     const label = mbmOrderNo(raw.po, raw.mbmOrder) || raw.po || 'strip';
+    // the ERP's word on the ORDER, read before the strip goes (its row groups
+    // are on the strips): an order the ERP still shows unsewn is not completed
+    // with its last strip — only the strip is (orderCompleteRule)
+    const erpChk = orderErpOpen(code ? s.eventStore.records.map(e => e.data?.raw)
+        .filter(r => r && !r.stage && String(r.mbmOrder || '') === code)
+        .map(r => ({ id : r.id, qty : Number(r.groupQty) > 0 ? Number(r.groupQty) : (Number(r.orderQty) > 0 ? Number(r.orderQty) : (Number(r.baseQty) || Number(r.qty) || 0)), sewn : Number(r.groupSewn) || 0 })) : []);
     await removeFinishedStrips(s, [ev], null);
     const othersOpen = code && s.eventStore.records.some(e => {
         const r = e.data?.raw;
         return r && !r.stage && String(r.mbmOrder || '') === code && r.status !== 'completed';
     });
-    if (code && !othersOpen) {
+    if (code && !othersOpen && erpChk.open) {
+        toast(`Strip ${label} completed and removed — order ${code} stays OPEN: the ERP shows ${fmtQty(erpChk.sewn)} of ${fmtQty(erpChk.qty)} sewn (${fmtQty(erpChk.short)} to go). Tick it complete in the Orders list if it really is finished`, 'warn');
+    }
+    else if (code && !othersOpen) {
         try {
             await completeOrders([code]);
             toast(`Strip ${label} completed — it was the order's last open strip: ${code} is complete (Orders list → completed)`, 'ok');
@@ -13155,7 +13178,22 @@ async function buildPuReport() {
         const dkey = d => (typeof d === 'string' ? d.slice(0, 10) : new Date(d).toLocaleDateString('en-CA'));
         const hit = r => (!styleQ || String(r.style || '').toLowerCase().includes(styleQ))
             && (!orderQ || String(r.order_no || '').toLowerCase().includes(orderQ) || String(r.po_number || '').toLowerCase().includes(orderQ));
-        const all = (await loadProdRowsApplied()).filter(r => puUnitAllowed(r.unit) && (!byOrder || hit(r)));   // write-permission units only
+        // THE ERP'S OWN OUTPUT is the report (planner, 2026-12-02, 26SPNAU037:
+        // sewn since 20/11, the production table held 29/11 → 01/12 — the
+        // report read 4,304 of 14,581): the table has only the days a sync
+        // pulled, so the rows come from the ERP directly (every day, every
+        // line; a period also gets what each PO made before it, for "Made so
+        // far") and the table adds only what the ERP does not hold — a figure
+        // typed by hand (prodReportRows.mjs). ERP unreachable → the table
+        // alone, said so.
+        let erpRows = null;
+        try { erpRows = await loadProdHistoryDb({ order : puOrderQ.value.trim(), style : puStyleQ.value.trim(), from : byOrder ? '' : from, to, prior : !byOrder }); }
+        catch (e) { toast(`ERP production history not reachable (${e.message}) — the report shows the production table only and may miss days that were never synced`, 'warn'); }
+        const merged = mergeReportRows(erpRows, await loadProdRowsApplied(), { priorBefore : byOrder ? null : from });
+        // (the ERP's rows are the server's answer to the Style / Order asked —
+        // an OS code such as GSL-251187 is resolved there to its MBM order —
+        // so only the table's rows are matched here)
+        const all = merged.rows.filter(r => puUnitAllowed(r.unit) && (!byOrder || r.erp || hit(r)));   // write-permission units only
         if (byOrder) from = all.reduce((m, r) => { const d = dkey(r.save_date); return d <= to && (!m || d < m) ? d : m; }, '') || to;
         const dates = [...new Set(all.map(r => dkey(r.save_date)).filter(d => d >= from && d <= to))].sort();
         // many dates (an order's whole run): one column per month
@@ -13204,6 +13242,7 @@ async function buildPuReport() {
             for (const [k, q] of poQty) { const o = orders.get(k.split('|').slice(0, 2).join('|')); if (o) o.orderQty += q; }
         }
         puReport.value = { from, to, dates : cols, monthly, groups, grand, byOrder, styleQ : puStyleQ.value.trim(), orderQ : puOrderQ.value.trim(),
+            erp : !!erpRows, typed : erpRows ? all.filter(r => !r.erp && (byOrder || dkey(r.save_date) >= from) && dkey(r.save_date) <= to).length : 0,
             orders : [...orders.values()].map(o => ({ ...o, pos : o.pos.size, lines : [...o.lines].join(', '), rest : Math.max(0, o.orderQty - o.made) })) };
         if (!groups.length) toast(byOrder ? 'No production rows for that style / order' : 'No production rows in this date range', 'warn');
     }
@@ -20064,6 +20103,8 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             <template v-else>{{ puReport.from }} → {{ puReport.to }} · </template>
                             Total production <b>{{ fmtQty(puReport.grand.total) }}</b> pcs ·
                             Last day ({{ puDd(puReport.to) }}) <b>{{ fmtQty(puReport.grand.last) }}</b> pcs · {{ puReport.groups.length }} line(s)<span v-if="puReport.monthly" class="ls-dim"> · columns per month</span>
+                            <span v-if="puReport.erp" class="ls-dim" title="Read from the ERP's own sewing output (Daily Production, status Out) — every day and every line, whether or not that day was synced into the production table. Figures typed by hand that the ERP does not hold are added."> · source: ERP sewing output<template v-if="puReport.typed"> + {{ puReport.typed }} hand-typed row(s)</template></span>
+                            <span v-else class="pu-today-note" title="The ERP could not be reached: the report shows the production table only — days that were never synced are missing.">⚠ production table only — may be incomplete</span>
                         </div>
                         <div v-if="puReport.byOrder && puReport.orders.length" class="pu-osum">
                             <span v-for="o in puReport.orders" :key="o.order + o.style" class="pu-osum-i" title="PO qty = the POs / colours with production up to the As of date"><b>{{ o.order }}</b> {{ o.style }}: made <b>{{ fmtQty(o.made) }}</b> of {{ fmtQty(o.orderQty) }} PO qty ({{ o.pos }} PO/colour) · remaining {{ fmtQty(o.rest) }} · on {{ o.lines }}</span>

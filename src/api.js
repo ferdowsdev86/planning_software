@@ -514,6 +514,19 @@ export async function loadProdReconcile(date) {
     if (!data.success) throw new Error(data.error || 'reconcile failed');
     return data.rows || [];
 }
+// The ERP's own sewing output for the reports (date × PO × line, any period,
+// nothing written): by order / PO and / or style, or a date range
+export async function loadProdHistoryDb({ order = '', style = '', from = '', to = '', prior = false } = {}) {
+    const q = new URLSearchParams();
+    if (order) q.set('order', order);
+    if (style) q.set('style', style);
+    if (from)  q.set('from', from);
+    if (to)    q.set('to', to);
+    if (prior) q.set('prior', '1');   // + one row per PO × line of everything made before `from`
+    const data = await get(`/production-history?${q.toString()}`, 60000);
+    if (!data.success) throw new Error(data.error || 'production history failed');
+    return data.rows || [];
+}
 // Pull the ERP's sewing output of a date range into the production table now
 export async function runProdSync(from, to) {
     const res = await apiFetch(`${API_BASE}/production-sync`, {
