@@ -7389,19 +7389,27 @@ const boardReadOnly   = ref(false);
 const boardLockHolder = ref(null);   // { username, name } when someone ELSE holds it
 let autoCompleteAfterLock = false;   // board just loaded: run the finished-strip sweep once the lock is ours
 // Explicit plan lock (FastReact toolbar key): { username, name, at } | null —
-// set by the holder, kept until they (or a Planning Manager) open it again;
-// everyone else gets a fully read-only board meanwhile
+// set by the holder, kept until they (or a Planning Manager) open it again.
+// RULE (planner, 2026-12-02, CEIL reading "plan LOCKED by SIUM" the day after
+// Sium had locked it and left: "the orange alert shows only when someone else
+// with WRITE permission IS IN the board"): the lock is IN FORCE only while its
+// owner is in the board — everyone else then gets a fully read-only board.
+// With the owner away it RESTS (planLockIdle): no alert, the board is planned
+// and saved as usual; it is in force again the moment the owner opens the
+// board (server/boardLockRule.mjs decides, the heartbeat brings it)
 const planLock = ref(null);
+const planLockIdle = ref(null);   // someone's plan lock that rests — its owner is not in the board
 const planLockedByMe    = computed(() => !!planLock.value && planLock.value.username === (authUser.value?.username || currentUser.value?.username));
 const planLockedByOther = computed(() => !!planLock.value && !planLockedByMe.value);
 uiHooks.boardFrozen = false;
 watch(planLockedByOther, v => { uiHooks.boardFrozen = v; const s = getInstance(); if (s) s.readOnly = v || boardViewOnly.value; });
-const planLockFrozenMsg = () => `🔒 Plan locked by ${planLock.value?.name || planLock.value?.username || 'another user'} — nothing can be moved or planned until they open it`;
+const planLockFrozenMsg = () => `🔒 Plan locked by ${planLock.value?.name || planLock.value?.username || 'another user'}, who is in the board now — nothing can be moved or planned until they open it or leave the board`;
 
 async function togglePlanLock() {
     if (view.value !== 'board' || !currentUnitId.value) { toast('Open a planning board first', 'warn'); return; }
     const me = authUser.value || currentUser.value;
     const unit = currentBoard.value?.unitName || 'Plan';
+    let removeIdle = false;
     if (planLockedByOther.value) {
         if (me?.role !== 'Planning Manager') { toast(planLockFrozenMsg(), 'warn'); return; }
         if (!window.confirm(`${unit}\n\nThis plan is locked by ${planLock.value.name || planLock.value.username}. Open it to other users anyway (Planning Manager)?`)) return;
@@ -7409,15 +7417,24 @@ async function togglePlanLock() {
     else if (planLockedByMe.value) {
         if (!window.confirm(`${unit}\n\nOk to open this plan to other users after you have finished`)) return;
     }
+    else if (planLockIdle.value && planLockIdle.value.username !== me?.username) {
+        // someone else's lock that rests (they are not in the board): it
+        // freezes nobody now — only they or a Planning Manager can remove it
+        const who = planLockIdle.value.name || planLockIdle.value.username;
+        if (me?.role !== 'Planning Manager') { toast(`🔑 ${who} holds the plan lock of this board. They are not in the board, so it is open to you now — it is in force again when they open the board. Only ${who} or a Planning Manager can remove it`, 'warn'); return; }
+        if (!window.confirm(`${unit}\n\n${who} holds the plan lock of this board. They are not in the board now, so the plan is open — the lock is in force again when they open the board.\n\nRemove ${who}'s lock (Planning Manager)?`)) return;
+        removeIdle = true;
+    }
     else {
         if (boardViewOnly.value) { toast('🔒 Read only access — you cannot lock this plan', 'warn'); return; }
-        if (!window.confirm(`${unit}\n\nOk to lock this plan to other users until you unlock it`)) return;
+        if (!window.confirm(`${unit}\n\nOk to lock this plan to other users while you are in the board — it stays yours until you unlock it`)) return;
     }
     try {
-        const r = await setPlanLockDb({ unitId : currentUnitId.value, username : me?.username, name : me?.name, role : me?.role, lock : !planLock.value });   // none → lock it; mine (or a manager over someone else's) → open it
-        if (!r.ok) { planLock.value = r.lock || null; toast(r.error || 'Could not change the plan lock', 'warn'); return; }
+        const r = await setPlanLockDb({ unitId : currentUnitId.value, username : me?.username, name : me?.name, role : me?.role, lock : removeIdle ? false : !planLock.value });   // none → lock it; mine (or a manager over someone else's) → open it
+        if (!r.ok) { toast(r.error || 'Could not change the plan lock', 'warn'); syncBoardLock(); return; }
+        if (removeIdle) { planLockIdle.value = null; toast(`🔑 ${unit}: the plan lock is removed`, 'ok'); syncBoardLock(); return; }
         planLock.value = r.lock || null;
-        toast(planLock.value ? `🔒 ${unit} plan locked — other users can only look until you open it` : `🔑 ${unit} plan opened to other users`, 'ok');
+        toast(planLock.value ? `🔒 ${unit} plan locked — while you are in the board other users can only look` : `🔑 ${unit} plan opened to other users`, 'ok');
         syncBoardLock();
     }
     catch (e) { toast(`Plan lock failed: ${e.message}`, 'error'); }
@@ -7444,6 +7461,7 @@ async function syncBoardLock() {
         boardReadOnly.value   = false;
         boardLockHolder.value = null;
         planLock.value        = null;
+        planLockIdle.value    = null;
         const s = getInstance();
         if (s) s.readOnly = false;
         return;
@@ -7453,6 +7471,9 @@ async function syncBoardLock() {
     if (boardViewOnly.value) {
         boardReadOnly.value   = true;
         boardLockHolder.value = null;
+        // a viewer is shown nobody's lock: the board is read-only for them anyway
+        planLock.value        = null;
+        planLockIdle.value    = null;
         const s = getInstance();
         if (s) s.readOnly = true;
         return;
@@ -7465,6 +7486,7 @@ async function syncBoardLock() {
         // acting on the reply would resurrect UI state that was just cleared
         if (!lockActive) return;
         planLock.value = r.planLock || null;
+        planLockIdle.value = r.planLockIdle || null;
         const wasReadOnly = boardReadOnly.value;
         if (r.ok) {
             boardReadOnly.value   = false;
@@ -7558,6 +7580,10 @@ function stopLockHeartbeat(release = false) {
     }
     boardReadOnly.value   = false;
     boardLockHolder.value = null;
+    // the lock state belongs to the board that was open: the next board
+    // shows its own (first beat), never the previous board's
+    planLock.value        = null;
+    planLockIdle.value    = null;
 }
 
 // Tab closed / refreshed / navigated away: free the lock immediately so the
@@ -7600,6 +7626,10 @@ async function openBoard(b, { ask = false, forceReload = false, whatIf = null } 
         skipAutoBarSync = false;
         forceReload = true;
     }
+    // Another unit's board is on the screen: leaving it = not in it any more.
+    // Its edit lock is released NOW (it used to linger for the 40 s the
+    // server waits for a silent holder — "in use by X" on a board X had left)
+    if (view.value === 'board' && currentUnitId.value != null && Number(currentUnitId.value) !== Number(b.unitId ?? 3)) stopLockHeartbeat(true);
     currentBoard.value = b;
     currentUnitId.value = b.unitId ?? 3;
     view.value = 'board';
@@ -18617,13 +18647,16 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
         <div class="fr-banner">
             <span class="mb-banner-title" :class="{ 'mb-banner-ro' : boardReadOnly, 'mb-banner-wi' : whatIfActive }">
                 <template v-if="whatIfActive">🗄 {{ currentBoard?.unitName || 'AQL' }} — WHAT-IF "<b>{{ whatIfActive.name }}</b>" (copy of {{ whatIfActive.createdAt }}{{ whatIfActive.createdBy ? ` by ${whatIfActive.createdBy}` : '' }}) · plan here freely — Save keeps the changes in this copy only · the live plan is untouched <a class="mb-banner-link" @click="exitWhatIf">← back to the normal plan</a></template>
-                <template v-else-if="planLockedByOther">🔒 {{ currentBoard?.unitName || 'AQL' }} — plan LOCKED by <b class="mb-holder-name">{{ planLock?.name || planLock?.username }}</b> · nothing can be moved, planned or saved until they open it</template>
+                <template v-else-if="planLockedByOther">🔒 {{ currentBoard?.unitName || 'AQL' }} — plan LOCKED by <b class="mb-holder-name">{{ planLock?.name || planLock?.username }}</b> (in the board now) · nothing can be moved, planned or saved until they open it or leave the board</template>
                 <template v-else-if="planLockedByMe && !boardReadOnly">🔒 {{ currentBoard?.unitName || 'AQL' }} — plan locked by you ({{ authUser?.name || currentUser?.name }}) · other users can only look</template>
                 <template v-else-if="boardReadOnly && boardViewOnly">🔒 {{ currentBoard?.unitName || 'AQL' }} — Read only access ({{ authUser?.name || currentUser?.name }}) · nothing can be changed or saved</template>
                 <template v-else-if="boardReadOnly">🔒 {{ currentBoard?.unitName || 'AQL' }} — this board is in use by <b class="mb-holder-name">{{ boardLockHolder?.name || boardLockHolder?.username || 'another user' }}</b> (Test mode · your changes will NOT save)</template>
                 <template v-else>{{ currentBoard?.unitName || 'AQL' }} (Planning — in use by {{ authUser?.name || currentUser?.name }})</template>
             </span>
-            <span class="mb-banner-sub">{{ planMeta.name }} · {{ currentBoard?.unitName || 'Unit' }}</span>
+            <!-- the board that was opened, by its own name: the project row's name
+                 ("AQL August Sewing Plan") is ONE row shared by every unit's
+                 board and read as another unit's plan on the CEIL / MBM board -->
+            <span class="mb-banner-sub">{{ currentBoard?.name || currentBoard?.unitName || 'Planning board' }}</span>
             <span class="fr-banner-btns">
                 <span v-if="boardPlanProgress.active" class="fr-banner-plan">
                     ⏳ {{ boardPlanProgress.msg }} {{ boardPlanProgress.pct ? `(${boardPlanProgress.pct}%)` : '' }}
@@ -18682,7 +18715,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         </div>
                     </div>
                 </span>
-                <button v-else class="fr-tb-btn" :class="[b.cls, { 'fr-tb-on' : (b.toggle === 'consolidate' && consolidate) || (b.toggle === 'find' && (findOpen || findIds)) || (b.action === 'pullForward' && pfPickActive), 'fr-tb-locked-me' : b.dyn === 'planLock' && planLockedByMe, 'fr-tb-locked-other' : b.dyn === 'planLock' && planLockedByOther, 'fr-tb-dirty' : b.action === 'save' && unsavedCount > 0 }]" :disabled="b.action === 'save' && !unsavedCount" :title="b.dyn === 'planLock' ? (planLock ? `Plan locked by ${planLock.name || planLock.username}${planLockedByMe ? ' (you) — click to open it to other users' : ''}` : b.title) : (b.action === 'save' ? (unsavedCount ? `Save plan to fastreact DB — ${unsavedCount} unsaved change(s) on the board` : 'Save plan — no change on the board yet') : b.title)" :aria-label="b.tip || b.title" :aria-pressed="b.toggle === 'consolidate' ? String(consolidate) : (b.toggle === 'find' ? String(findOpen) : undefined)" @click="b.action && act(b.action)">
+                <button v-else class="fr-tb-btn" :class="[b.cls, { 'fr-tb-on' : (b.toggle === 'consolidate' && consolidate) || (b.toggle === 'find' && (findOpen || findIds)) || (b.action === 'pullForward' && pfPickActive), 'fr-tb-locked-me' : b.dyn === 'planLock' && planLockedByMe, 'fr-tb-locked-other' : b.dyn === 'planLock' && planLockedByOther, 'fr-tb-dirty' : b.action === 'save' && unsavedCount > 0 }]" :disabled="b.action === 'save' && !unsavedCount" :title="b.dyn === 'planLock' ? (planLock ? `Plan locked by ${planLock.name || planLock.username}${planLockedByMe ? ' (you) — in force while you are in the board · click to open it to other users' : ' — in the board now'}` : planLockIdle ? `${planLockIdle.name || planLockIdle.username} holds the plan lock but is not in the board — the plan is open now; the lock is in force again when they open the board` : b.title) : (b.action === 'save' ? (unsavedCount ? `Save plan to fastreact DB — ${unsavedCount} unsaved change(s) on the board` : 'Save plan — no change on the board yet') : b.title)" :aria-label="b.tip || b.title" :aria-pressed="b.toggle === 'consolidate' ? String(consolidate) : (b.toggle === 'find' ? String(findOpen) : undefined)" @click="b.action && act(b.action)">
                     <i class="fa-solid fr-tb-fa" :class="b.dyn === 'planLock' ? (planLock ? 'fa-lock' : 'fa-key') : b.fa" aria-hidden="true"></i>
                     <span v-if="b.action === 'save' && unsavedCount" class="fr-tb-badge" aria-hidden="true">{{ unsavedCount > 99 ? '99+' : unsavedCount }}</span>
                 </button>

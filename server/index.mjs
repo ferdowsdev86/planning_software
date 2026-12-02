@@ -16,6 +16,7 @@ import { buildBarHistory } from './barHistory.mjs';
 import { resolveEffectivePcd, projectedEligibility } from './pcdService.mjs';
 import { simulateAllocation, pickCurve } from './planAllocation.mjs';
 import { buildCalendar, simulateBar, prevRunKey } from './prodDayBars.mjs';
+import { lockBeat } from './boardLockRule.mjs';
 import { mrSourceOkSql, mrSourceOkRow, sqlNotIn, pickSourceWinners, osPoColorQtySql, osColorKeySql } from './orderSources.mjs';
 
 const {
@@ -3755,6 +3756,10 @@ app.post(`${BASE}/plan-lock`, async (req, res) => {
     const cur = planLockOf(key);
     try {
         if (lock) {
+            // the plan is locked by someone who may plan it: read access cannot
+            if (!(await userBoardWrite(username, key))) {
+                return res.json({ success : true, ok : false, lock : cur, error : 'Read access — you cannot lock this plan' });
+            }
             if (cur && cur.username !== username) {
                 return res.json({ success : true, ok : false, lock : cur, error : `Plan is locked by ${cur.name || cur.username}` });
             }
@@ -3822,52 +3827,30 @@ app.post(`${BASE}/board-lock/acquire`, async (req, res) => {
     }
     const key = String(unitId);
     let cur = liveLockHolder(key);
-    // read access only: never the edit lock — view only; a lock this viewer
-    // still holds (older client) is dropped so a planner can take the board
     let canWrite = true;
     try { canWrite = await userBoardWrite(username, key); } catch { canWrite = true; }
-    if (!canWrite) {
-        if (cur && cur.username === username) { boardLocks.delete(key); cur = null; }
-        return res.json({
-            success : true, ok : false, viewOnly : true,
-            holder  : cur ? { username : cur.username, name : cur.name } : null,
-            planLock : planLockOf(key)
-        });
-    }
-    // a viewer (no write access) holding the lock gives way to a planner
-    if (cur && cur.username !== username) {
+    // a viewer (no write access) still holding the lock (older client) gives
+    // way to a planner
+    if (canWrite && cur && cur.username !== username) {
         let holderWrites = true;
         try { holderWrites = await userBoardWrite(cur.username, key); } catch { holderWrites = true; }
         if (!holderWrites) { boardLocks.delete(key); cur = null; }
     }
-    // an explicit plan lock by someone else: the board is theirs, fully
-    // read-only for everyone else (no sandbox either)
-    const pl = planLockOf(key);
-    if (pl && pl.username !== username) {
-        return res.json({ success : true, ok : false, planLocked : true, planLock : pl, holder : { username : pl.username, name : pl.name } });
-    }
-    if (lockBanned(username)) {
-        const other = cur && cur.username !== username ? cur : null;
-        return res.json({
-            success : true, ok : false,
-            holder  : other
-                ? { username : other.username, name : other.name }
-                : { username : 'admin', name : 'Admin — your board session was ended' }
+    // who holds the board now (boardLockRule.mjs): read access never holds
+    // it; a plan lock is in force only while its owner is IN the board — with
+    // the owner away it rests and the board is planned as usual
+    const d = lockBeat({ username, name, canWrite, holder : cur, planLock : planLockOf(key), banned : lockBanned(username) });
+    if (d.release) boardLocks.delete(key);
+    if (d.set) {
+        boardLocks.set(key, {
+            username,
+            name       : name || username,
+            acquiredAt : (cur && cur.username === username && cur.acquiredAt) || Date.now(),
+            lastSeen   : Date.now()
         });
+        if (d.reply.tookOver) console.log(`[plan-lock] unit ${key}: ${username} is back in the board — taken over from ${d.reply.tookOver.username}`);
     }
-    if (cur && cur.username !== username) {
-        return res.json({
-            success : true, ok : false,
-            holder  : { username : cur.username, name : cur.name }
-        });
-    }
-    boardLocks.set(key, {
-        username,
-        name       : name || username,
-        acquiredAt : cur?.acquiredAt || Date.now(),
-        lastSeen   : Date.now()
-    });
-    res.json({ success : true, ok : true, holder : { username, name : name || username }, planLock : pl });
+    res.json({ success : true, ...d.reply });
 });
 
 app.post(`${BASE}/board-lock/release`, (req, res) => {
