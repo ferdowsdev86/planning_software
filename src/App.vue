@@ -19,7 +19,7 @@ import {
     isLateVsTarget, earliestSewStart, sewTargetDay, SEW_START_AFTER_PCD_DAYS, SEW_END_BEFORE_DELIVERY_DAYS, workingMinutesBetween
 } from './planningData.js';
 import { deliveryMonthColor, lineOverrideOf, isLineOffDay, clampIntoLineWorkWindow, productTypeFor, erpOrderInfo, orderTwinOf, barBuyerOf, barOrderNo, barStyleOf, WORK_SNAP_MIN } from './planningData.js';
-import { AP_LOCK_DAYS, AP_LOCK_CHOICES, AP_HOLD_SPACE, AP_GROUP_DELIVERY_WINDOW_DAYS, joinsDeliveryGroup, lockWindow, lockHoldReason, overlapsLock, holdReason, remainingToPlan, attributeErpOutput } from './autoPlanRules.mjs';
+import { AP_LOCK_DAYS, AP_LOCK_CHOICES, AP_HOLD_SPACE, AP_GROUP_DELIVERY_WINDOW_DAYS, joinsDeliveryGroup, lockWindow, lockHoldReason, overlapsLock, holdReason, remainingToPlan, attributeErpOutput, erpOutputAhead } from './autoPlanRules.mjs';
 import { planAutoV2, AP2_NO_SPACE, scheduleMetrics } from './autoPlanV2.mjs';
 import { boardProduction, lastWorkingDayBefore } from './prodDayRules.mjs';
 import { mergeReportRows, poTotals, poKeyOf } from './prodReportRows.mjs';
@@ -10314,7 +10314,7 @@ function applyErpQtyUpdates(s) {
                     qty : plan.toHold, reqMin : Math.round(plan.toHold * (Number(sr.smv) || 0)), dur : days, start, end,
                     progress : 0, status : 'draft', parked : true, holdReason : QTY_HOLD_REASON,
                     latePlan : false, filledLate : false, userPinned : true, manualGap : false,
-                    made : 0, erpMade : 0, madeBase : 0, origStart : undefined, _cutStart : undefined, _cutMade : undefined, _lcBase : undefined, _prodCut : undefined,
+                    made : 0, erpMade : 0, erpAhead : 0, madeBase : 0, origStart : undefined, _cutStart : undefined, _cutMade : undefined, _lcBase : undefined, _prodCut : undefined,
                     lc : undefined, lcDone : undefined, lcRun : undefined, lcLag : undefined, lcT : undefined, lcManual : undefined, lcLink : undefined,
                     sopDur : undefined, sop : undefined, fc : undefined, qtyLock : undefined,
                     split : { of : String(sr.split?.of || sr.id || `proj:${g.code}`), part : kept.length + 1, parts : kept.length + 1 }
@@ -13376,13 +13376,15 @@ function applyErpOutput(s, store) {
         const r = ev.data?.raw;
         if (!r || r.stage) continue;
         r.erpMade = 0;
+        r.erpAhead = 0;
         if (!(Number(r.groupQty) > 0) || !r.id || r.orderType === 'projection' || String(r.eventCode || '').startsWith('ev-proj')) continue;
         const lid = lineIdOf(s, ev, index);
-        if (!lid || isHoldId(lid)) continue;          // a parked bar is not in production
+        if (!lid) continue;
         const k = String(r.id);
         let g = groups.get(k);
-        if (!g) { g = { sewn : Number(r.groupSewn) || 0, rows : Number(r.groupQty) || 0, done : Number(r.groupDone) || 0, bars : [] }; groups.set(k, g); }
-        g.bars.push(ev);
+        if (!g) { g = { sewn : Number(r.groupSewn) || 0, rows : Number(r.groupQty) || 0, done : Number(r.groupDone) || 0, bars : [], parked : [] }; groups.set(k, g); }
+        if (isHoldId(lid)) g.parked.push(ev);         // a parked bar is not in production
+        else g.bars.push(ev);
     }
     const factor = planQtyOf(1000) / 1000;
     const now = Date.now();
@@ -13431,7 +13433,30 @@ function applyErpOutput(s, store) {
             if (take > 0) { ev.data.raw.erpMade = take; bars++; qty += take; }
         }
     }
+    for (const g of groups.values()) if (g.sewn > 0) showErpAhead(g, store, factor);
     return { bars, qty };
+}
+
+// the group's output no started strip took → raw.erpAhead on the strips that
+// stand later / are parked (erpOutputAhead): displayed, never acted on
+function showErpAhead(g, store, factor) {
+    const full = g.sewn >= g.rows;      // the PO rows are sewn in full → every strip's whole plan qty
+    const all = [...g.bars.map(ev => ({ ev, parked : false })), ...g.parked.map(ev => ({ ev, parked : true }))];
+    const list = all.map(({ ev, parked }) => {
+        const r = ev.data.raw;
+        const q = Number(r.qty) || 0;
+        const base = Math.min(q, Number(r.baseQty) > 0 ? Number(r.baseQty) : Math.round(q / factor));
+        return { id : String(ev.id), base : full ? q : base, erp : base, hand : madeOf(store, String(ev.id)), taken : Number(r.erpMade) || 0,
+            completed : r.status === 'completed', parked, start : r.origStart || ev.startDate };
+    });
+    // the same rule as above: output of quantity no strip carries is on no strip
+    const doneErp = Math.round(g.done / factor);
+    const unplanned = Math.max(0, g.rows - doneErp - list.reduce((a, b) => a + b.erp, 0));
+    const share = erpOutputAhead({
+        erpSewn : full ? Number.MAX_SAFE_INTEGER : Math.max(0, g.sewn - unplanned),
+        doneRemoved : full ? 0 : doneErp, bars : list
+    });
+    for (const { ev } of all) ev.data.raw.erpAhead = share.get(String(ev.id)) || 0;
 }
 
 const sameYmd = (a, b) => ymdOf(new Date(a)) === ymdOf(new Date(b));
@@ -14246,6 +14271,7 @@ const spLines  = ref([]);        // the line rows
 const spLineTotal = ref({ allocated : 0, updated : 0, balance : 0 });
 const spSel    = ref('');        // the line whose dates are shown
 const spUndated = ref(0);        // made on the shown line's strips with no saved day (ERP sewing output the board holds for the bar)
+const spOutside = ref(0);        // ERP sewing of the order's PO rows that is on no strip / line row
 let   spData   = { lines : new Map(), heads : {} };   // per line: its strips' day plan / saved production; per strip: what a save writes
 const spSelLine = computed(() => spLines.value.find(l => l.key === spSel.value) || null);
 // the Strip column shows when the line's dates are not one strip's
@@ -14454,7 +14480,7 @@ async function spBuild() {
     const s = getInstance();
     const rec = spRec.value;
     const raw = eventRawOf(rec);
-    if (!s || !rec || !raw) { spRows.value = []; spHead.value = null; spLines.value = []; spData = { lines : new Map(), heads : {} }; return; }
+    if (!s || !rec || !raw) { spRows.value = []; spHead.value = null; spLines.value = []; spOutside.value = 0; spData = { lines : new Map(), heads : {} }; return; }
     spBusy.value = true;
     try {
         const evId = String(rec.id);
@@ -14491,7 +14517,8 @@ async function spBuild() {
                 color : orderColor(r.po), orderQty : Number(r.qty) || 0
             };
             strips.push({ id, ev, lid, hold, lineKey : String(lid), line : heads[id].line, floor : heads[id].floor, unit : heads[id].unit,
-                qty : Number(r.qty) || 0, made : Number(r.made) || 0, start : +ev.startDate });
+                qty : Number(r.qty) || 0, made : (Number(r.made) || 0) + (Number(r.erpAhead) || 0), start : +ev.startDate,
+                gid : findGroupId(r), sewn : Number(r.groupSewn) || 0 });
         }
         strips.sort((a, b) => a.start - b.start);
         const live = new Set(strips.map(st => st.id));
@@ -14504,6 +14531,11 @@ async function spBuild() {
         });
         spLines.value = rows;
         spLineTotal.value = total;
+        // ERP sewing of these strips' PO rows that no line row holds (sewn
+        // before the strip was planned, on a line without a strip …): named,
+        // so Updated + it = the Production Report's figure
+        const erpRows = new Map(strips.filter(st => st.gid).map(st => [st.gid, st.sewn]));
+        spOutside.value = Math.max(0, Math.round([...erpRows.values()].reduce((a, q) => a + q, 0) - total.updated));
         // per line: each strip's plan per date (dayPlanMap — a date with
         // production keeps the target it was planned with, the dates after
         // the strip's present start show the schedule of what is left) and
@@ -18195,7 +18227,7 @@ function findRowInfo(s, ev) {
         fullOrderQty : Number(raw.fullOrderQty) > 0 ? Number(raw.fullOrderQty) : (Number(raw.orderQty) || 0),
         // completed quantity of the strip: production entered on the board,
         // or the ERP's sewing output when it is higher
-        done : Math.max(Number(raw.made) || 0, Number(raw.erpMade) || 0),
+        done : Math.max(Number(raw.made) || 0, Number(raw.erpMade) || 0) + (Number(raw.erpAhead) || 0),
         pos : Array.isArray(raw.poList) && raw.poList.length ? raw.poList.map(String) : (raw.po ? [String(raw.po)] : [])
     };
 }
@@ -19913,6 +19945,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         </table>
                     </div>
                     <div v-if="spUndated > 0" class="st-hint sp-undated">ℹ এই line-এর strip-এ ERP-র sewing output আরও <b>{{ fmtQty(spUndated) }}</b> pcs আছে যার দিন production table-এ save করা নেই — উপরের Updated-এ ধরা আছে, নিচের তারিখের ঘরে নেই</div>
+                    <div v-if="spOutside > 0" class="st-hint sp-undated">ℹ এই order-এর strip-গুলোর PO-তে ERP-র আরও <b>{{ fmtQty(spOutside) }}</b> pcs sewing আছে যা কোনো line-এর strip-এ ধরা নেই (strip plan হওয়ার আগে sewn) — ERP মোট = Updated {{ fmtQty(spLineTotal.updated) }} + {{ fmtQty(spOutside) }}</div>
                     <label v-if="spHead && spSel === spHead.lineKey" class="sp-complete">
                         <input v-model="spComplete" type="checkbox">
                         Mark strip complete — Save করলে এই strip টা finished হয়ে board থেকে সরে যাবে · order-এর আর কোনো open strip না থাকলে order complete হবে, Orders list-এ completed দেখাবে

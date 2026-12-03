@@ -1837,7 +1837,7 @@ export function splitBar(scheduler, rec, { dur1 = null, qty2 = null }) {
         // 7,924-pc piece copied the parent's madeBase 6,576 and production
         // anchor, so it counted as 6,576 sewn, got cut to one day, showed
         // "remaining 1,348" and a schedule of 272 + 7,652 pcs in one day)
-        made : 0, erpMade : 0, madeBase : 0, origStart : undefined,
+        made : 0, erpMade : 0, erpAhead : 0, madeBase : 0, origStart : undefined,
         _cutStart : undefined, _cutMade : undefined, _lcBase : undefined, _prodCut : undefined,
         lcT : undefined, lcLag : undefined, fc : undefined, actDays : undefined, forecastLate : undefined,
         eventCode : strip2Code,
@@ -1919,10 +1919,12 @@ export function consolRunProduction(cg) {
     for (const m of cg?.members || []) {
         const mr = s?.eventStore?.getById?.(m.id)?.data?.raw;
         const q  = Number(mr?.qty ?? m.qty) || 0;
-        const md = Math.min(q, Math.max(0, Number(mr?.made) || 0));
+        // erpAhead: ERP output of a strip that is not due yet — shown as done
+        const ahead = Math.max(0, Number(mr?.erpAhead) || 0);
+        const md = Math.min(q, Math.max(0, Number(mr?.made) || 0) + ahead);
         plan += q; made += md; left += Math.max(0, q - md);
-        erp  += Math.min(q, Math.max(0, Number(mr?.erpMade) || 0));
-        fcLeft += mr?.fc && mr.fc.remaining != null ? Math.max(0, Number(mr.fc.remaining) || 0) : Math.max(0, q - md);
+        erp  += Math.min(q, Math.max(0, Number(mr?.erpMade) || 0) + ahead);
+        fcLeft += mr?.fc && mr.fc.remaining != null ? Math.max(0, (Number(mr.fc.remaining) || 0) - ahead) : Math.max(0, q - md);
     }
     return { plan, made, left, erp, fcLeft };
 }
@@ -3979,11 +3981,13 @@ function renderTip4(e, r, { detail, poSummary, pending = false }) {
             // consolidated run counts ALL its bars (planner, 2026-11-28: two
             // bars shown as one said "Remaining 3,994" — the first bar only)
             const run = cg?.head ? consolRunProduction(cg) : null;
-            const made = run ? run.made : (Number(r.made) || 0);
+            // erpAhead: the ERP shows sewing for a strip that is not due yet
+            const ahead = run ? 0 : Math.max(0, Number(r.erpAhead) || 0);
+            const made = run ? run.made : (Number(r.made) || 0) + ahead;
             if (!(made > 0)) return '';
             const plan = run ? run.plan : (Number(r.qty) || 0);
             const left = run ? run.left : Math.max(0, plan - made);
-            const erp  = run ? run.erp : (Number(r.erpMade) || 0);
+            const erp  = run ? run.erp : (Number(r.erpMade) || 0) + ahead;
             const pct  = plan > 0 ? Math.min(100, Math.round(made / plan * 100)) : 0;
             return R(run ? `Production · ${cg.count} bars` : 'Production',
                 `<span class="t4-prod">` +
@@ -4006,7 +4010,7 @@ function renderTip4(e, r, { detail, poSummary, pending = false }) {
             // a consolidated run: the remaining of ALL its bars (a bar with no
             // forecast still has its whole unsewn quantity to make)
             const run = cg?.head ? consolRunProduction(cg) : null;
-            const left = run ? run.fcLeft : (Number(fc.remaining) || 0);
+            const left = run ? run.fcLeft : Math.max(0, (Number(fc.remaining) || 0) - (Number(r.erpAhead) || 0));
             const cv = fc.curve;
             const curveTxt = cv ? (cv.done ? 'curve done — peak from the next day' : `curve: next day D${cv.stage + 1} = ${cv.nextPct} % (set by the output)`) : '';
             return R('Forecast',

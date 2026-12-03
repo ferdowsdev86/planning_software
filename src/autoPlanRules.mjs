@@ -150,3 +150,29 @@ export function attributeErpOutput({ erpSewn = 0, doneRemoved = 0, bars = [], no
     }
     return out;
 }
+
+// ERP sewing output NO started strip could take: the strip that carries those
+// pieces stands later on the line (the planner moved it, or sewing began before
+// the planned day) or is parked. The pieces are sewn all the same, so those
+// strips SHOW them (tooltip, Production update, Find strips) — the Production
+// Report reads the ERP and the board must read the same (planner, 2026-12-03,
+// 26WOJCP009: report 620, strip Updated 0, Find "620" on a 21-pcs row).
+// Shown only: such pieces cut, complete and lock nothing.
+// bars: [{ id, base, hand, taken, completed, parked, start }]
+//   taken = what attributeErpOutput already put on the bar
+// →  Map(id → pieces to show), line strips in planned order, then parked ones
+export function erpOutputAhead({ erpSewn = 0, doneRemoved = 0, bars = [] }) {
+    const out = new Map();
+    const num = v => Math.max(0, Number(v) || 0);
+    const list = bars.map(b => ({ ...b, base : num(b.base), held : Math.min(num(b.base), num(b.hand) + num(b.taken)) }))
+        .sort((a, b) => (!!a.parked - !!b.parked) || (new Date(a.start) - new Date(b.start)));
+    let extra = num(erpSewn) - num(doneRemoved)
+        - list.reduce((t, b) => t + (b.completed ? b.base : b.held), 0);
+    for (const b of list) {
+        if (!(extra > 0)) break;
+        if (b.completed) continue;
+        const take = Math.min(extra, b.base - b.held);
+        if (take > 0) { out.set(b.id, take); extra -= take; }
+    }
+    return out;
+}

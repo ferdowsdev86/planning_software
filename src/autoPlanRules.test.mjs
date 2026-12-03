@@ -163,3 +163,22 @@ test('planning group: the same delivery always joins; a later delivery (≤ 10 d
     // no date → no group
     assert.equal(joinsDeliveryGroup({ groupShip : null, groupQty : 1, rowShip : d('2026-12-21'), rowQty : 1 }), false);
 });
+
+test('ERP output of a strip that is not due yet is shown on it (26WOJCP009), never twice, never beyond the strip', async () => {
+    const { erpOutputAhead } = await import('./autoPlanRules.mjs');
+    // 2,253 pcs, 20 sewn before the strip (2,233) was planned, 968 sewn now, the strip stands in the future
+    const future = [{ id : 'x', base : 2233, hand : 0, taken : 0, start : d('2026-12-04') }];
+    assert.equal(erpOutputAhead({ erpSewn : 968 - 20, bars : future }).get('x'), 948);
+    // a started strip already holds the output → nothing more to show
+    assert.equal(erpOutputAhead({ erpSewn : 948, bars : [{ id : 'x', base : 2233, taken : 948, start : d('2026-12-01') }] }).size, 0);
+    // the started strip is full, the rest goes to the next line strip, then to the parked one
+    const m = erpOutputAhead({ erpSewn : 1900, bars : [
+        { id : 'p', base : 500, parked : true, start : d('2026-11-01') },
+        { id : 'b', base : 600, start : d('2026-12-10') },
+        { id : 'a', base : 1000, taken : 1000, start : d('2026-12-01') }
+    ] });
+    assert.deepEqual([m.get('a'), m.get('b'), m.get('p')], [undefined, 600, 300]);
+    // hand entries and finished strips are not counted again
+    assert.equal(erpOutputAhead({ erpSewn : 500, bars : [{ id : 'x', base : 1000, hand : 500, start : d('2026-12-04') }] }).size, 0);
+    assert.equal(erpOutputAhead({ erpSewn : 500, doneRemoved : 500, bars : future }).size, 0);
+});
