@@ -423,6 +423,9 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
         // of the order code) — the saved fullOrderQty above is what it was
         // when the bar was planned; the duplicate check takes the larger
         orderTotalQty : orderId && Number(e.order_total_qty) > 0 ? Number(e.order_total_qty) : undefined,
+        // ERP pieces of this MBM order that its GSL order's strips carry
+        // (server osTwin.mjs) — the MBM strips may not hold them as well
+        osTakenOrder : orderId && Number(e.os_taken_order) > 0 ? Number(e.os_taken_order) : undefined,
         // what the bar's PO rows hold NOW (ERP qty; every piece of a split
         // order carries the same figure) and the plan qty of its pieces that
         // left the board finished — the re-plan restores the difference

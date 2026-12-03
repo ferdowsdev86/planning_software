@@ -18,6 +18,7 @@ import { simulateAllocation, pickCurve } from './planAllocation.mjs';
 import { buildCalendar, simulateBar, prevRunKey } from './prodDayBars.mjs';
 import { lockBeat } from './boardLockRule.mjs';
 import { mrSourceOkSql, mrSourceOkRow, sqlNotIn, pickSourceWinners, osPoColorQtySql, osColorKeySql } from './orderSources.mjs';
+import { osPlannedByPo, takeFromMrRows } from './osTwin.mjs';
 
 const {
     DB_HOST = '10.135.50.27',
@@ -385,6 +386,40 @@ async function sewingOutputForRows(rows, q = pool) {
     return reconcileSewingOutput([...rows, ...lotRows], poMaster, osColor, output);
 }
 
+// The MBM rows' pieces that the GSL (OS) order's strips carry, on any board
+// (osTwin.mjs): { byRow, byOrder } in ERP pieces; rows with sewing output are
+// left alone
+async function osTakenOfMrRows(rows) {
+    const none = { byRow : new Map(), byOrder : new Map() };
+    const codes = [...new Set(rows.filter(r => /^\d+$/.test(String(r.erp_po_id || ''))).map(r => String(r.order_code || '')).filter(Boolean))];
+    if (!codes.length) return none;
+    const [all] = await pool.query(`SELECT id, order_quantity, erp_po_id, po_number, prod_unit, unit_id, shipment_date, order_code FROM planning_orders
+                                     WHERE order_code IN (?) AND erp_po_id REGEXP '^[0-9]+$' AND planning_status != 'cancelled'`, [codes]);
+    if (!all.length) return none;
+    const poIds = [...new Set(all.map(r => Number(r.erp_po_id)))];
+    const [colours] = await pool.query(`SELECT id, po_id FROM \`${OS_DB}\`.os_order_color WHERE po_id IN (?)`, [poIds]);
+    if (!colours.length) return none;
+    const poOfColour = new Map(colours.map(c => [`os-c-${c.id}`, Number(c.po_id)]));
+    const [osRows] = await pool.query(`SELECT id, erp_po_id, order_quantity FROM planning_orders WHERE erp_po_id IN (?)`, [[...poOfColour.keys()]]);
+    if (!osRows.length) return none;
+    const osRow = new Map(osRows.map(r => [Number(r.id), { po : poOfColour.get(String(r.erp_po_id)), qty : Number(r.order_quantity) || 0 }]));
+    const [events] = await pool.query(`SELECT e.planning_order_id, e.notes FROM planning_events e
+                                         JOIN planning_orders o ON o.id = e.planning_order_id
+                                        WHERE o.erp_po_id LIKE 'os-c-%' AND e.production_stage = 'sewing' AND e.event_status <> 'cancelled'`);
+    const bars = events.map(e => {
+        let n = {};
+        try { n = JSON.parse(e.notes || '{}') || {}; } catch { /* no notes */ }
+        const ids = Array.isArray(n.idList) && n.idList.length ? n.idList : [e.planning_order_id];
+        return { carried : Number(n.baseQty) || Number(n.orderQty) || 0, rows : [...new Set(ids.map(Number))].map(i => osRow.get(i)).filter(Boolean) };
+    });
+    const planned = osPlannedByPo(bars);
+    const hit = all.filter(r => planned.has(Number(r.erp_po_id)));
+    if (!hit.length) return none;
+    const sew = await sewingOutputForRows(hit);
+    return takeFromMrRows(hit.map(r => ({ id : Number(r.id), po : Number(r.erp_po_id), qty : Number(r.order_quantity) || 0, code : String(r.order_code),
+        sewn : Number(sew.get(Number(r.id))?.sewn) || 0 })), planned);
+}
+
 // A confirm bar stands for PO rows (its anchor row, or the rows of its colour
 // group in notes.idList); several bars — the pieces of a split order — share
 // one anchor. Every bar gets the quantity those rows hold NOW (group_qty, ERP
@@ -407,7 +442,7 @@ async function attachGroupTotals(events) {
     const all = [...new Set([...byAnchor.values()].flatMap(x => [...x]))];
     const ph = all.map(() => '?').join(',');
     const [[rows], [gone]] = await Promise.all([
-        pool.query(`SELECT id, order_quantity, erp_po_id, po_number, prod_unit, unit_id, shipment_date FROM planning_orders
+        pool.query(`SELECT id, order_quantity, erp_po_id, po_number, prod_unit, unit_id, shipment_date, order_code FROM planning_orders
                      WHERE id IN (${ph}) AND (erp_po_id IS NULL OR erp_po_id NOT LIKE 'proj-%')
                        AND planning_status != 'cancelled'`, all),
         pool.query(`SELECT e.planning_order_id, MAX(e.planned_quantity) AS planned_quantity, SUM(d.prod_qty) AS made
@@ -431,6 +466,13 @@ async function attachGroupTotals(events) {
     catch (e) { console.warn(`[scheduler-data] sewing output skipped: ${e.message}`); }
     const poNoOf = new Map(rows.map(r => [Number(r.id), r.po_number]));
     const shipOf = new Map(rows.map(r => [Number(r.id), r.shipment_date]));
+    const codeOf = new Map(rows.map(r => [Number(r.id), String(r.order_code || '')]));
+    // pieces of an MBM row that its GSL order's strips carry are not the MBM
+    // strips' to hold (osTwin.mjs) — the row stands for the rest here
+    let taken = { byRow : new Map(), byOrder : new Map() };
+    try { taken = await osTakenOfMrRows(rows); }
+    catch (e) { console.warn(`[scheduler-data] GSL twin pieces skipped: ${e.message}`); }
+    const osOf = i => taken.byRow.get(i) || 0;
     for (const e of events) {
         const ids = byAnchor.get(Number(e.planning_order_id));
         if (!ids) continue;
@@ -438,10 +480,11 @@ async function attachGroupTotals(events) {
         const issues = [];
         const ships = [];
         for (const i of ids) {
-            q += qtyOf.get(i) || 0; d += doneOf.get(i) || 0;
+            const mine = Math.max(0, (qtyOf.get(i) || 0) - osOf(i));
+            q += mine; d += doneOf.get(i) || 0;
             const so = sew.get(i);
             if (so) { sewn += so.sewn; days = Math.max(days, so.days || 0); if (so.issue) issues.push(`PO ${poNoOf.get(i) || i}: ${so.issue}`); }
-            if (shipOf.get(i)) ships.push({ id : i, po : poNoOf.get(i) || null, ship : shipOf.get(i), qty : qtyOf.get(i) || 0, sewn : so ? Number(so.sewn) || 0 : null, remaining : so ? Number(so.remaining) : null });
+            if (shipOf.get(i) && !(osOf(i) > 0 && !mine)) ships.push({ id : i, po : poNoOf.get(i) || null, ship : shipOf.get(i), qty : mine, sewn : so ? Number(so.sewn) || 0 : null, remaining : so ? Math.min(mine, Number(so.remaining)) : null });
         }
         // THE BAR'S DELIVERY IS THE FIRST DELIVERY OF ITS PO ROWS (planner,
         // 2026-11-19, 2620BES060: POs due 21/12 … 10/02 in one bar; the bar
@@ -459,7 +502,8 @@ async function attachGroupTotals(events) {
         if (new Set(ships.map(x => +new Date(x.ship))).size > 1) e.group_rows = ships;
         // …and every row's own quantity: the duplicate check on the board
         // (one PO row on two bars) shares a bar's quantity out by its rows
-        e.group_row_qty = [...ids].filter(i => qtyOf.has(i)).map(i => ({ id : i, qty : qtyOf.get(i) }));
+        e.group_row_qty = [...ids].filter(i => qtyOf.has(i)).map(i => ({ id : i, qty : qtyOf.get(i), ...(osOf(i) > 0 ? { os : osOf(i) } : {}) }));
+        e.os_taken_order = Math.max(0, ...[...ids].map(i => taken.byOrder.get(codeOf.get(i)) || 0)) || undefined;
         e.group_qty   = q;
         e.group_done  = d;
         e.group_sewn  = sewn;

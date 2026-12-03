@@ -65,7 +65,9 @@ export function planDedupe({ need, bars = [], factor = 1.03 } = {}) {
         // made pieces: the bar never goes below them, and never away with them
         min : Math.min(Math.max(0, Math.round(Number(b.min) || 0)), Math.max(0, Math.round(Number(b.qty) || 0))),
         start : Number(b.start) || 0,
-        rows : (Array.isArray(b.rows) ? b.rows : []).map(r => ({ id : Number(r?.id), qty : Number(r?.qty) }))
+        // cap: the ERP pieces of the row the bars may hold when it is less than
+        // the row's own quantity (pieces handed to the GSL order, osTwin.mjs)
+        rows : (Array.isArray(b.rows) ? b.rows : []).map(r => ({ id : Number(r?.id), qty : Number(r?.qty), cap : r?.cap == null ? Number(r?.qty) : Math.max(0, Number(r.cap) || 0) }))
             .filter(r => r.id > 0 && Number.isFinite(r.qty) && r.qty >= 0)
     }));
     const have = list.reduce((t, b) => t + b.qty, 0);
@@ -77,7 +79,7 @@ export function planDedupe({ need, bars = [], factor = 1.03 } = {}) {
         out.mode = 'rows';
         // the rows the bars hold, with their quantity
         const rowQty = new Map();
-        for (const b of list) for (const r of b.rows) rowQty.set(r.id, Math.max(rowQty.get(r.id) || 0, r.qty));
+        for (const b of list) for (const r of b.rows) rowQty.set(r.id, Math.min(rowQty.has(r.id) ? rowQty.get(r.id) : Infinity, r.cap));
         const shared = new Set(rowQty.keys());
         // a bar's quantity shared out over its rows by their ERP quantities
         const attr = new Map();

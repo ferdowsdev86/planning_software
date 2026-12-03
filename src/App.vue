@@ -10218,6 +10218,11 @@ function applyErpQtyUpdates(s) {
     const idx    = buildLineIndex(s);
     const groups = new Map();
     const confOnBoard = new Map();   // order code → plan qty on its confirm bars
+    const osByCode = new Map();      // order code → ERP pieces its GSL strips carry
+    for (const ev of s.eventStore.records) {
+        const r = ev.data?.raw;
+        if (Number(r?.osTakenOrder) > 0) osByCode.set(String(r.mbmOrder || '').trim(), Number(r.osTakenOrder));
+    }
     for (const ev of s.eventStore.records) {
         const raw = ev.data?.raw;
         if (!raw || raw.stage) continue;
@@ -10243,7 +10248,7 @@ function applyErpQtyUpdates(s) {
     for (const g of groups.values()) {
         if (g.skip || !(g.erpQty > 0)) continue;
         g.pieces.sort((a, b) => a.ev.startDate - b.ev.startDate);
-        const need = Math.max(0, planQtyOf(g.erpQty) - (confOnBoard.get(g.code) || 0));
+        const need = Math.max(0, planQtyOf(Math.max(0, g.erpQty - (osByCode.get(g.code) || 0))) - (confOnBoard.get(g.code) || 0));
         if (!(need > 0)) continue;             // the confirm bars carry the order: the swap / the duplicate check decide
         const have = g.pieces.reduce((t, p) => t + (Number(p.raw.qty) || 0), 0);
         if (Math.abs(need - have) <= qtyTol(need)) continue;
@@ -10380,7 +10385,9 @@ function barRowsOf(raw) {
     for (const src of [raw.rowQty, raw.poRows, raw.poDetails]) {
         for (const r of (Array.isArray(src) ? src : [])) if (r && r.id != null && Number.isFinite(Number(r.qty)) && !q.has(Number(r.id))) q.set(Number(r.id), Number(r.qty));
     }
-    const rows = ids.filter(i => q.has(i)).map(i => ({ id : i, qty : q.get(i) }));
+    // a row's pieces handed to the GSL order are not this bar's to hold (cap)
+    const os = new Map((Array.isArray(raw.rowQty) ? raw.rowQty : []).filter(r => Number(r?.os) > 0).map(r => [Number(r.id), Number(r.os)]));
+    const rows = ids.filter(i => q.has(i)).map(i => ({ id : i, qty : q.get(i), ...(os.has(i) ? { cap : Math.max(0, q.get(i) - os.get(i)) } : {}) }));
     return { ids, rows : rows.length && rows.length === ids.length ? rows : [] };
 }
 function dedupeConfirmBars(s) {
@@ -10400,7 +10407,8 @@ function dedupeConfirmBars(s) {
         const lid = lineIdOf(s, ev, idx);
         if (!lid) continue;
         let g = groups.get(code);
-        if (!g) { g = { code : String(raw.mbmOrder).trim(), total : 0, bars : [] }; groups.set(code, g); }
+        if (!g) { g = { code : String(raw.mbmOrder).trim(), total : 0, os : 0, bars : [] }; groups.set(code, g); }
+        g.os = Math.max(g.os, Number(raw.osTakenOrder) || 0);
         // the order's quantity: the confirm rows behind its bars (NOW), what a
         // projection bar's order holds in the ERP now (erpQty), what the bars
         // were planned for (fullOrderQty) — the largest, so a stale figure
@@ -10423,7 +10431,9 @@ function dedupeConfirmBars(s) {
         const conf = g.bars.filter(b => !b.proj), proj = g.bars.filter(b => b.proj);
         // a lone projection piece with no order figure: its own planned order quantity
         if (!(g.total > 0) && proj.length === 1 && !conf.length) g.total = Number(proj[0].raw.orderQty) || 0;
-        const total = g.total;
+        // …less what the order's GSL strips carry of it (26FAJCP050: 9,784,
+        // 6,552 of it on GSL-251391 — these bars may hold 3,232)
+        const total = Math.max(0, g.total - g.os);
         // the confirm bars: the rows' quantities known for every bar → row by
         // row; else the order's quantity (never without one)
         const planC = conf.length && (conf.every(b => b.rows.length) || total > 0)
@@ -10432,7 +10442,7 @@ function dedupeConfirmBars(s) {
         // confirm bars (27H1LEV043: 15,308 confirmed on bars of a 16,314-pc
         // order — the projection pieces keep 1,495, not 16,803)
         let planP = null;
-        if (proj.length && total > 0) {
+        if (proj.length && (total > 0 || g.os > 0)) {
             const confAfter = conf.reduce((t, b) => { const c = planC?.changes.find(x => String(x.key) === String(b.ev.id)); return t + (c ? c.qty : (Number(b.raw.qty) || 0)); }, 0);
             planP = planDedupe({ need : Math.max(0, planQtyOf(total) - confAfter), factor, bars : proj.map(asInput) });
         }
