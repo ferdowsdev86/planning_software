@@ -6,7 +6,7 @@ import {
     schedulerProConfig, uiHooks, colorState, searchState, stripNotesFor, noteKeyOf, stripNotesOf, setStripNotes, tipPoQuery, tipKeyOf, tipDataFromCache, warmTipCache, fetchBarHistory, barHistoryIds, invalidateBarHistory, buyerColorOf, autoBuyerColor, buyerKey, textOnColor, BUYER_PALETTE, styleColorOf, productTypeColor, PLAN_STATE_COLORS, recalcCapacity, planOrderDrop,
     pushFollowers, pullFlushFollowers, packBoardGaps, enforceSequentialLines, buildLineIndex, computeInsertStart, invalidateBarsByLine, barsOnLine, tryMergeAdjacent, keptApart, joinSideBySide, splitBarIntoPieces, mergeBars, nextStripEventCode, noteManualGap, lineIdOf, isHoldingRes, isSewingRes, isHoldId, firstHoldId, pickHoldId, floorLabelOf, setBarTooltipEnabled, removedDbEventIds, applyLearningCurves, deriveLcForPlacement, invalidateWorkDayCache,
     refreshGrandTotals, beginBoardInteraction, endBoardInteraction, isBoardInteracting, BAR_H_RATIO,
-    applyLineFormulaDuration, sopForRaw, lineCalcParams, tooltipEfficiency, simulateStrip, lcAtDone, rampDaysRun, holdCapacitySet, itemLabelOf, headerDayQty, prof
+    applyLineFormulaDuration, sopForRaw, lineCalcParams, tooltipEfficiency, simulateStrip, lcAtDone, rampDaysRun, holdCapacitySet, itemLabelOf, headerDayQty, prof, splitTargetAt, splitRunKeeping
 } from './AppConfig.js';
 import { plan as sopPlan } from './sopTimeline.mjs';
 import {
@@ -30,6 +30,7 @@ import { planQtyChange, orderShares, qtyTol } from './qtyUpdateService.mjs';
 import { planDedupe, uncoveredRows } from './dedupeService.mjs';
 import { orderLineRows, lineDayRows, prodBaseRef } from './orderLines.mjs';
 import { groupOffBoard, poolOffBoard } from './findOffBoard.mjs';
+import { splitLimits, splitAnswer } from './splitDialog.mjs';
 import { splitByDelivery, mergeSameSource } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
 import {
@@ -15972,6 +15973,45 @@ function openEqualOrder(rec = null) {
 }
 uiHooks.onEqualOrder = openEqualOrder;
 
+// Right-click → "Split strip at …" / "Specify quantity to split": FastReact's
+// "Split this strip" window (planner, 2026-12-03) — Quantity to remain /
+// remove, Maximum = the strip's (consolidated run's) quantity
+const sxDlg = ref(null);          // { mode, value, total, minRemain, maxRemain, sig, name }
+const sxInput = ref(null);
+let   sxMembers = [];
+const sxSig = list => list.map(m => `${m.id}:${m.data.raw.qty}`).join('|');
+const sxAnswer = computed(() => sxDlg.value ? splitAnswer(sxDlg.value) : null);
+function openSplitDlg(rec, date) {
+    const s = getInstance();
+    const raw = rec?.data?.raw;
+    if (!s || !raw || raw.stage) return;
+    if (uiHooks.boardFrozen) { toast('This plan is locked by another user', 'warn'); return; }
+    if (raw.status === 'completed') { toast('Completed orders cannot be split', 'warn'); return; }
+    if (carried.value) cancelCarry();
+    const t = splitTargetAt(s, rec, date);
+    const lim = splitLimits(t.members.map(m => m.data.raw));
+    if (lim.maxRemain < lim.minRemain) { toast(`${raw.po || rec.name}: nothing left to split off (${fmtQty(lim.total)} pcs, sewn ${fmtQty(lim.minRemain)})`, 'warn'); return; }
+    sxMembers = t.members;
+    const start = t.remain ?? Math.round(lim.total / 2);
+    sxDlg.value = { mode : 'remain', value : String(Math.min(lim.maxRemain, Math.max(lim.minRemain, start))), ...lim,
+        sig : sxSig(t.members), name : raw.po || rec.name };
+    // after the context menu has closed and handed the focus back
+    setTimeout(() => { sxInput.value?.focus(); sxInput.value?.select(); }, 60);
+}
+uiHooks.onOpenSplitDlg = openSplitDlg;
+function closeSplitDlg() { sxDlg.value = null; sxMembers = []; }
+function splitDlgOk() {
+    const s = getInstance();
+    const d = sxDlg.value, a = sxAnswer.value;
+    if (!s || !d || !a?.ok) return;
+    const members = sxMembers;
+    const same = members.every(m => s.eventStore.getById(m.id) === m) && sxSig(members) === d.sig;
+    closeSplitDlg();
+    if (!same) { toast('The strip changed on the board — right-click it again', 'warn'); return; }
+    const r = splitRunKeeping(s, members, a.remain);
+    if (!r.ok) toast(r.msg, 'error');
+}
+
 // Right-click → Return strip to Auto plan Holding Row (planner, 2026-11-21:
 // "an order the Auto plan had in Holding, once planned on the board, cannot
 // be sent back to the Auto plan Holding Row — the user has to park it by
@@ -20722,6 +20762,36 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
 
         <!-- Change working hours (FastReact dialog) -->
         <Teleport to="body">
+        <div v-if="sxDlg" class="cal-overlay sx-overlay" @click.self="closeSplitDlg">
+            <div class="cal-dialog sx-dialog" @keydown.enter.stop.prevent="splitDlgOk" @keydown.esc.stop.prevent="closeSplitDlg">
+                <div class="cal-title">
+                    Split this strip
+                    <span class="cal-title-btns">
+                        <span class="cal-x" @click="closeSplitDlg">✕</span>
+                    </span>
+                </div>
+                <div class="sx-body">
+                    <div class="sx-modes">
+                        <span>Quantity to</span>
+                        <label><input v-model="sxDlg.mode" type="radio" value="remain" @change="sxInput?.focus()"> remain /</label>
+                        <label><input v-model="sxDlg.mode" type="radio" value="remove" @change="sxInput?.focus()"> remove.</label>
+                    </div>
+                    <div class="sx-qty">
+                        <span>Maximum = {{ fmtQty(sxDlg.total) }}.</span>
+                        <input ref="sxInput" v-model="sxDlg.value" class="cal-in sx-in" inputmode="numeric" autocomplete="off">
+                    </div>
+                    <div class="sx-preview" :class="{ 'sx-bad' : !sxAnswer.ok }">
+                        <template v-if="sxAnswer.ok">এই strip-এ থাকবে <b>{{ fmtQty(sxAnswer.remain) }}</b> · কেটে নেওয়া হবে <b>{{ fmtQty(sxAnswer.remove) }}</b></template>
+                        <template v-else>{{ fmtQty(sxAnswer.min) }} থেকে {{ fmtQty(sxAnswer.max) }}-এর মধ্যে লিখুন<template v-if="sxDlg.minRemain > 1"> (sewn qty কাটা যায় না)</template></template>
+                    </div>
+                    <div class="sx-btns">
+                        <button type="button" class="cal-btn cal-btn-primary" :disabled="!sxAnswer.ok" @click="splitDlgOk">✔ OK</button>
+                        <button type="button" class="cal-btn" @click="closeSplitDlg">✖ Cancel</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <div v-if="chOpen" class="cal-overlay" @click.self="chOpen = false">
             <div class="cal-dialog ch-dialog">
                 <div class="cal-title">
@@ -25921,6 +25991,18 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
 /* ------------------------------------------------------------------ */
 /* Calendars dialog (FastReact style)                                  */
 /* ------------------------------------------------------------------ */
+.cal-dialog.sx-dialog { width : 320px; max-width : 94vw; }
+.sx-body { padding : 12px 14px 8px; display : flex; flex-direction : column; gap : 10px; font-size : 13px; }
+.sx-modes { display : flex; align-items : center; gap : 8px; }
+.sx-modes label { display : inline-flex; align-items : center; gap : 3px; cursor : pointer; }
+.sx-qty { display : flex; align-items : center; justify-content : space-between; gap : 10px; }
+.cal-in.sx-in { width : 90px; text-align : right; font-size : 13px; }
+.sx-preview { font-size : 12px; color : #17356b; min-height : 16px; }
+.sx-preview.sx-bad { color : #c62828; }
+.sx-btns { display : flex; justify-content : space-between; gap : 12px; }
+.sx-btns .cal-btn { width : 110px; }
+.sx-btns .cal-btn:disabled { opacity : 0.5; cursor : default; }
+
 .cal-overlay {
     position   : fixed;
     inset      : 0;

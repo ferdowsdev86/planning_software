@@ -172,6 +172,7 @@ export function sopForRaw(scheduler, raw, lineId, extra = {}) {
 }
 import { resolveDropPosition, snapToleranceDays } from './snapService.mjs';
 import { cursorSplit } from './splitRules.mjs';
+import { runCutAt } from './splitDialog.mjs';
 import { placeBarTip } from './tipPlace.mjs';
 
 // ---------------------------------------------------------------------------
@@ -2255,6 +2256,44 @@ export function cursorCut(scheduler, rec, raw, date) {
     return { rec : null, cut : null, carry : run[j], followers : run.slice(j + 1), left : sum(run.slice(0, j)), right : sum(run.slice(j)) };
 }
 
+// "Split this strip" window (FastReact): what it splits — the bar, or the run
+// of a consolidated order — and the quantity the cursor's moment would keep
+// (null: the cursor leaves nothing on one side).
+export function splitTargetAt(scheduler, rec, date) {
+    const raw = rec?.data?.raw;
+    if (!scheduler || !raw) return null;
+    if (isHoldId(lineIdOf(scheduler, rec))) return { members : [rec], remain : holdCursorQty(rec, raw, date) };
+    const cg = uiHooks.consol?.get(String(rec.id));
+    const run = cg?.head && Array.isArray(cg.members)
+        ? cg.members.map(m => scheduler.eventStore.getById(m.id)).filter(m => m?.data?.raw).sort((a, b) => a.startDate - b.startDate)
+        : [];
+    const c = cursorCut(scheduler, rec, raw, date);
+    return { members : run.length < 2 ? [rec] : run, remain : c ? c.left : null };
+}
+
+// …and the split itself: `remain` pieces stay, the rest is cut off and rides
+// on the pointer (a run is cut inside the strip that quantity reaches; on the
+// joint of two strips it is only parted).
+export function splitRunKeeping(scheduler, members, remain) {
+    const cut = runCutAt(members.map(m => m.data.raw.qty), remain);
+    if (!cut) return { ok : false, msg : 'Nothing to split at that quantity' };
+    const total = members.reduce((a, m) => a + (Number(m.data.raw.qty) || 0), 0);
+    const first = members[0].data.raw;
+    const name = first.po || members[0].name;
+    if (cut.joint !== undefined) {
+        uiHooks.onToast?.(`${name} parted into ${fmtQty(remain)} + ${fmtQty(total - remain)} pcs — click where the right part should go`, 'ok');
+        uiHooks.onCarryNew?.(members[cut.joint], members.slice(cut.joint + 1));
+        return { ok : true };
+    }
+    const rec = members[cut.index];
+    uiHooks.onBeforeEdit?.(`split ${rec.data.raw.po || rec.name}`);
+    const res = splitBar(scheduler, rec, { qty2 : cut.q2 });
+    if (!res.ok) return res;
+    uiHooks.onToast?.(`${name} split: ${fmtQty(remain)} pcs remain, ${fmtQty(total - remain)} pcs cut off — click where the new bar should go`, 'ok');
+    if (res.rec2) uiHooks.onCarryNew?.(res.rec2, members.slice(cut.index + 1));
+    return { ok : true };
+}
+
 // ---------------------------------------------------------------------------
 // Drop of an unplanned order onto the board (documents 3.2 + 11)
 // Returns { ok, errors, warnings }
@@ -2786,41 +2825,11 @@ export const schedulerProConfig = {
                 icon   : 'b-fa b-fa-scissors',
                 weight : 100,
                 onItem({ eventRecord }) {
+                    // FastReact's "Split this strip" window, opened with the
+                    // quantity the label shows (planner, 2026-12-03)
                     const rec = eventRecord || menuSplitCtx?.rec;
-                    const raw = rec?.data?.raw || rec?.raw || menuSplitCtx?.raw;
-                    if (!rec || !raw) return;
-                    const date = menuSplitCtx?.rec === rec ? menuSplitCtx.date : rec.startDate;
-                    const inst = uiHooks.instance;
-                    // Holding Row: split by the cursor's share of the bar's qty
-                    if (isHoldId(lineIdOf(inst, rec))) {
-                        uiHooks.onBeforeEdit?.(`split ${raw.po || rec.name}`);
-                        const res = splitBar(inst, rec, { qty2 : raw.qty - holdCursorQty(rec, raw, date) });
-                        uiHooks.onToast?.(
-                            res.ok
-                                ? `${raw.po} split into ${fmtQty(res.q1)} + ${fmtQty(res.q2)} pcs — click where the new bar should go`
-                                : res.msg,
-                            res.ok ? 'ok' : 'error');
-                        if (res.ok && res.rec2) uiHooks.onCarryNew?.(res.rec2);
-                        return;
-                    }
-                    // Line: the cut is the cursor's MOMENT — the part left of
-                    // it stays, ONLY the part right of it rides on the pointer
-                    const c = cursorCut(inst, rec, raw, date);
-                    if (!c) { uiHooks.onToast?.('Nothing to split at that point — right-click inside the bar', 'warn'); return; }
-                    if (!c.cut) {
-                        // on the joint of two bars of a consolidated order: no split, the run parts there
-                        uiHooks.onToast?.(`${raw.po || rec.name} parted into ${fmtQty(c.left)} + ${fmtQty(c.right)} pcs — click where the right part should go`, 'ok');
-                        uiHooks.onCarryNew?.(c.carry, c.followers);
-                        return;
-                    }
-                    uiHooks.onBeforeEdit?.(`split ${c.rec.data.raw.po || c.rec.name}`);
-                    const res = splitBar(inst, c.rec, { qty2 : c.cut.q2 });
-                    uiHooks.onToast?.(
-                        res.ok
-                            ? `${raw.po} split into ${fmtQty(c.left)} + ${fmtQty(c.right)} pcs — click where the new bar should go`
-                            : res.msg,
-                        res.ok ? 'ok' : 'error');
-                    if (res.ok && res.rec2) uiHooks.onCarryNew?.(res.rec2, c.followers);
+                    if (!rec) return;
+                    uiHooks.onOpenSplitDlg?.(rec, menuSplitCtx?.rec === rec ? menuSplitCtx.date : rec.startDate);
                 }
             },
             stripProps : {
@@ -2947,20 +2956,8 @@ export const schedulerProConfig = {
                 weight : 110,
                 onItem({ eventRecord }) {
                     const rec = eventRecord || menuSplitCtx?.rec;
-                    const raw = rec?.data?.raw || rec?.raw || menuSplitCtx?.raw;
-                    if (!rec || !raw) return;
-                    const v = window.prompt(
-                        `${raw.po}: quantity for the NEW bar (1 – ${fmtQty(raw.qty - 1)} pcs)`,
-                        String(Math.round(raw.qty / 2)));
-                    if (v === null) return;
-                    uiHooks.onBeforeEdit?.(`split ${raw.po || rec.name}`);
-                    const res = splitBar(uiHooks.instance, rec, { qty2 : Number(String(v).replace(/[^0-9]/g, '')) });
-                    uiHooks.onToast?.(
-                        res.ok
-                            ? `${raw.po} split: ${fmtQty(res.q1)} pcs kept, new bar ${fmtQty(res.q2)} pcs — click where it should go`
-                            : res.msg,
-                        res.ok ? 'ok' : 'error');
-                    if (res.ok && res.rec2) uiHooks.onCarryNew?.(res.rec2);
+                    if (!rec) return;
+                    uiHooks.onOpenSplitDlg?.(rec, menuSplitCtx?.rec === rec ? menuSplitCtx.date : rec.startDate);
                 }
             }
         },
