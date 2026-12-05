@@ -219,17 +219,28 @@ export function tooltipEfficiency(lineId, productType, fallbackEff) {
 
 // Line + bar → the numbers the capacity formula runs on. Single source for
 // both the plain duration formula and the learning-curve calculation.
+// the unit's line 1 — the first sewing line of the open board (Line 01 / MBM
+// Line 01+02 / CEIL Line 01)
+export const firstLineIdOf = scheduler => scheduler?.resourceStore?.records?.find(r => r.data?.lineRow)?.id || LINES[0]?.id || null;
+
 export function lineCalcParams(scheduler, raw, lineId) {
     const res = scheduler?.resourceStore?.getById(lineId);
-    // Holding Row with its own capacity (Setup → Line eff & hours): exactly
-    // the manpower × hours × efficiency typed there — no product profile,
-    // no plan / strip efficiency
-    if (isHoldId(lineId) && res?.data?.capSet) {
-        return {
-            manpower : Math.max(1, Number(res.data.manpower) || 1),
-            effPct   : Math.max(1, Number(res.data.eff) || 1),
-            mins     : Math.max(60, (Number(res.data.hours) || 10) * 60)
-        };
+    // RULE (planner, 2026-12-05): a strip on a Holding Row is sized EXACTLY as
+    // it would be on the unit's line 1 — line 1's manpower and hours, its
+    // product profile / buyer rule, the strip's plan and strip efficiency —
+    // so "12 days on line 1" is 12 days parked too (the row's bare 60 % made
+    // a parked strip far longer than the line). Only a board without a line
+    // falls back to the row's own figures.
+    if (isHoldId(lineId)) {
+        const l1 = firstLineIdOf(scheduler);
+        if (l1 && !isHoldId(l1)) return lineCalcParams(scheduler, raw, l1);
+        if (res?.data?.capSet) {
+            return {
+                manpower : Math.max(1, Number(res.data.manpower) || 1),
+                effPct   : Math.max(1, Number(res.data.eff) || 1),
+                mins     : Math.max(60, (Number(res.data.hours) || 10) * 60)
+            };
+        }
     }
     const manpower = Number(res?.data?.manpower ?? LINE_BY_ID[lineId]?.manpower) || 50;
     const lineEff  = Number(res?.data?.eff ?? LINE_BY_ID[lineId]?.eff) || 50;
