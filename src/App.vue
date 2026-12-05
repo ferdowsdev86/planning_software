@@ -18891,8 +18891,8 @@ const findOrderSummary = computed(() => {
 function findCriteriaText() {
     const f = findForm.value;
     const parts = [];
-    if (f.style)   parts.push(`Style = ${f.style}`);
     if (f.order)   parts.push(`Order = ${f.order}`);
+    if (f.style)   parts.push(`Style = ${f.style}`);
     if (f.product) parts.push(`Product = ${f.product}`);
     if (f.buyer)   parts.push(`Buyer = ${f.buyer}`);
     if (f.shipFrom || f.shipTo) parts.push(`Shipment ${f.shipFrom || '…'} → ${f.shipTo || '…'}`);
@@ -19264,11 +19264,12 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                 <div v-show="!findMin" class="fnd-body">
                 <div class="fnd-hint">Fields in <b>bold</b> accept a wild card find (<code>*</code> = any, <code>?</code> = one character); plain text = contains. All filled fields apply together.</div>
                 <div class="fnd-grid">
-                    <label class="fnd-b">Style</label>     <input v-model.trim="findForm.style"   class="cal-in" placeholder="00AFB or 00A*">
+                    <!-- Order first, then Style (planner, 2026-12-05); Order takes the focus on open -->
                     <label class="fnd-b">Order</label>     <input v-model.trim="findForm.order"   class="cal-in" placeholder="26H1LEV474 or PO number">
+                    <label class="fnd-b">Style</label>     <input v-model.trim="findForm.style"   class="cal-in" placeholder="00AFB or 00A*">
                     <label class="fnd-b">Product</label>   <input v-model.trim="findForm.product" class="cal-in" placeholder="style :: colour / product type">
                     <label class="fnd-b">Buyer</label>     <input v-model.trim="findForm.buyer"   class="cal-in" placeholder="LEVI*">
-                    <!-- second line: shipment window (under Style + Order), floor, unit -->
+                    <!-- second line: shipment window (under Order + Style), floor, unit -->
                     <label>Shipment</label>
                     <span class="fnd-range">
                         <input v-model="findForm.shipFrom" class="cal-in" type="date" title="Shipment from"> <span>→</span>
