@@ -117,6 +117,13 @@ const UNIT_NAMES = { 1 : 'MBM', 2 : 'CEIL', 3 : 'AQL', 4 : 'Cutting', 5 : 'Finis
 const unitLabel = id => UNIT_NAMES[Number(id)] || (id ? `Unit ${id}` : 'AQL');
 
 const asDate = v => (v ? new Date(String(v).replace(' ', 'T')) : null);
+// the server's flag for an order whose confirm quantity does not equal its
+// order quantity (groupQtyRule.mjs) — undefined when the group is complete
+const groupIncompleteOf = r => (r?.group_incomplete ? {
+    orderQty     : Number(r.group_incomplete.order_qty) || 0,
+    confirmedQty : Number(r.group_incomplete.confirmed_qty) || 0,
+    state        : r.group_incomplete.state
+} : undefined);
 
 function buildBoardResources(sewing, stages, effUnitId, effUnitName, holding = null) {
     const firstLine = sewing[0];
@@ -1082,6 +1089,8 @@ export async function loadErpAllOrders(prodUnit = null, only = '') {
         orderType    : r.order_type || 'projected',
         // false = projection still waiting for its confirm POs from ERP
         confirmArrived : r.order_type === 'confirm' ? true : !!r.has_confirm,
+        // confirm quantity ≠ order quantity: flagged, projection not replaced
+        groupIncomplete : groupIncompleteOf(r),
         orderQty     : Number(r.order_qty   ?? 0),
         qty          : Number(r.po_qty ?? r.order_qty ?? 0),
         planQty      : planQtyOf(r.po_qty ?? r.order_qty),   // +3% — what the board plans
@@ -1454,6 +1463,7 @@ export async function loadFromApi(unitId = null) {
                 // must never be auto-planned again (duplicate block)
                 replaced    : !!r.replaced,
                 linkedPoCount : r.linked_po_count || 0,
+                groupIncomplete : groupIncompleteOf(r),
                 priority    : 2,
                 suitable    : [],
                 unitId      : effUnitId,
@@ -1480,6 +1490,8 @@ export async function loadFromApi(unitId = null) {
             // confirm POs synced for this order (the feed counts them by ERP
             // order id): the planner never plans such a projection again
             if (!(Number(raw.linkedPoCount) > 0) && Number(f.linked_po_count) > 0) raw.linkedPoCount = Number(f.linked_po_count);
+            // confirm quantity not complete: this projection is not replaced
+            raw.groupIncomplete = groupIncompleteOf(f);
         }
     }
     catch { /* projected feed unavailable — board falls back to reference data only */ }

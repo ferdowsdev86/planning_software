@@ -17,6 +17,7 @@ import { resolveEffectivePcd, projectedEligibility } from './pcdService.mjs';
 import { simulateAllocation, pickCurve } from './planAllocation.mjs';
 import { buildCalendar, simulateBar, prevRunKey } from './prodDayBars.mjs';
 import { goneOrders, GONE_REASON } from './goneOrderRule.mjs';
+import { incompleteGroups, heldOrders } from './groupQtyRule.mjs';
 import { barBoardUnit, anchorUnit, rowFitsStrip, offBoardStrips, isBoardUnit, movedOffLine, OFF_BOARD_REASON } from './barUnit.mjs';
 import { findMovedStrips, parkMovedStrips, parkMovedStripsAtomic, stripRowIds } from './unitMove.mjs';
 import { lockBeat } from './boardLockRule.mjs';
@@ -918,6 +919,56 @@ app.get(`${BASE}/projects/:id/scheduler-data`, async (req, res) => {
 // --------------------------------------------------------------------------
 // Unplanned order panel (document 3.2 / 6)
 // --------------------------------------------------------------------------
+// Group quantity (groupQtyRule.mjs): the orders whose confirm quantity does
+// not equal the order quantity, and those of them whose confirm rows are held
+// off the board. A failed lookup holds nothing and flags nothing.
+// --------------------------------------------------------------------------
+async function groupQtyInfo() {
+    try {
+        const [mr] = await pool.query(
+            `SELECT oe.order_code, MAX(oe.order_qty) AS order_qty, SUM(po.po_qty) AS confirmed
+               FROM \`${ERP_DB}\`.mr_order_entry oe
+               JOIN \`${ERP_DB}\`.mr_purchase_order po ON po.mr_order_entry_order_id = oe.order_id AND po.po_qty > 0
+              WHERE oe.order_status NOT IN ('Closed','Inactive') AND oe.order_qty > 0
+                AND ${erpListOk('oe')} AND ${mrSourceOkSql('oe')}
+              GROUP BY oe.order_code
+             /* only an order whose projection the list offers (all-orders'
+                own window): otherwise held rows would have nothing to stand for them */
+             HAVING COALESCE(MIN(po.po_ex_fty), MIN(oe.order_delivery_date)) >= ?`, [ERP_CUTOFF]);
+        const [os] = await pool.query(
+            `SELECT o.os_order_code AS order_code, MAX(o.order_qty) AS order_qty, SUM(q.qty) AS confirmed
+               FROM \`${OS_DB}\`.os_orders o
+               JOIN (${osPoColorQtySql(OS_DB)}) q ON q.os_order_id = o.id AND q.qty > 0
+              WHERE o.order_status NOT IN ('Closed','Inactive') AND o.order_qty > 0 AND o.odd >= ?
+              GROUP BY o.os_order_code`, [ERP_CUTOFF]);
+        const incomplete = incompleteGroups([...mr, ...os]);
+        if (!incomplete.size) return { incomplete, held : new Set() };
+        // what stands on the boards for them: projection strips / confirm strips
+        const [strips] = await pool.query(
+            `SELECT o.order_code, e.event_code FROM planning_events e
+               LEFT JOIN planning_orders o ON o.id = e.planning_order_id
+              WHERE e.event_status <> 'cancelled' AND (e.production_stage IS NULL OR e.production_stage = 'sewing')`);
+        const projStrips = new Set(), confirmStrips = new Set();
+        for (const s of strips) {
+            const ec = String(s.event_code || '');
+            if (ec.startsWith('ev-proj:')) projStrips.add(s.order_code || ec.slice(8).replace(/-\d{1,2}$/, ''));
+            else if (s.order_code) confirmStrips.add(s.order_code);
+        }
+        return { incomplete, held : heldOrders(incomplete, { projStrips, confirmStrips }) };
+    }
+    catch (e) {
+        console.warn(`[group-qty] lookup skipped: ${e.message}`);
+        return { incomplete : new Map(), held : new Set() };
+    }
+}
+
+// the flag a list / pool row carries for an order whose group is not complete
+const groupFlag = (info, code) => {
+    const g = info.incomplete.get(String(code || '').trim());
+    return g ? { order_qty : g.orderQty, confirmed_qty : g.confirmedQty, state : g.state } : null;
+};
+
+// --------------------------------------------------------------------------
 // Build the consolidated unplanned-orders query.
 // Confirm orders (have order_code + color) are grouped by order_code+color so that
 // multiple POs of the same color appear as ONE bar. po_list / id_list carry the detail.
@@ -1070,7 +1121,10 @@ app.get(`${BASE}/unplanned-orders`, async (req, res) => {
         // not to plan either: Auto plan parked 26SSOVS131 / 26SUBOR377 on the
         // Holding Row from such rows and the board hid the bars on reload
         const doneCodes = await completedOrderCodes();
-        const enriched = rows.filter(r => !(r.order_code && doneCodes.has(r.order_code))).map(r => {
+        // …and the confirm rows of an order whose group quantity is not
+        // complete stay out: its projection is the planning row (groupQtyRule)
+        const { held } = await groupQtyInfo();
+        const enriched = rows.filter(r => !(r.order_code && (doneCodes.has(r.order_code) || held.has(r.order_code)))).map(r => {
             const poRaw  = typeof r.po_list === 'string' ? JSON.parse(r.po_list) : (r.po_list || []);
             const idRaw  = typeof r.id_list === 'string' ? JSON.parse(r.id_list) : (r.id_list || []);
             const detRaw = typeof r.po_details === 'string' ? JSON.parse(r.po_details) : (r.po_details || []);
@@ -3230,6 +3284,7 @@ app.get(`${BASE}/projected-orders`, async (req, res) => {
                AND po.erp_po_id NOT LIKE 'proj-%'`
         );
         const confirmPlanned = new Set(cpRows.map(r => r.erp_order_id));
+        const groups = await groupQtyInfo();   // incomplete groups: the projection is not replaced
 
         // OS orders (mbm_os.os_orders, e.g. os unit 20 = AQL): appended to
         // the ERP projections of their MAPPED production unit — the list
@@ -3292,6 +3347,7 @@ app.get(`${BASE}/projected-orders`, async (req, res) => {
                     pcd_status       : pcd.pcd_status,
                     replaced         : false,
                     linked_po_count  : linkedPoCount.get(r.order_code) || 0,
+                    group_incomplete : groupFlag(groups, r.order_code),
                     eligible_for_initial_board : elig.eligible,
                     eligibility_reason         : elig.reason,
                     plan_warning     : pcd.pcd_status === 'missing' ? 'Cannot auto-plan: valid PCD is missing.'
@@ -3355,8 +3411,11 @@ app.get(`${BASE}/projected-orders`, async (req, res) => {
                 effective_pcd    : pcd.effective_pcd,
                 pcd_source       : pcd.pcd_source,
                 pcd_status       : pcd.pcd_status,
-                replaced         : confirmPlanned.has(r.order_code),   // confirm POs planned — projection replaced
+                // confirm POs planned — projection replaced; never while the
+                // order's confirm rows are held (group quantity not complete)
+                replaced         : confirmPlanned.has(r.order_code) && !groups.held.has(r.order_code),
                 linked_po_count  : linked,
+                group_incomplete : groupFlag(groups, r.order_code),
                 eligible_for_initial_board : elig.eligible,
                 eligibility_reason         : elig.reason,
                 plan_warning     : pcd.pcd_status === 'missing' ? 'Cannot auto-plan: valid PCD is missing.'
@@ -3569,7 +3628,9 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
         // Status precedence: a projection whose OWN bar is live on the board
         // is PLANNED — 'replaced' only applies when the projection bar is
         // gone and a planned confirm order has taken its slot.
+        const groups = await groupQtyInfo();
         projRows.forEach(r => {
+            r.group_incomplete = groupFlag(groups, r.order_code);
             r.has_confirm      = syncedOrderCodes.has(r.order_code);
             r.prod_unit_name   = r.prod_unit ? (unitShortName.get(r.prod_unit) || null) : null;
             r.unit_short_name  = r.unit_id   ? (unitShortName.get(r.unit_id)   || null) : null;
@@ -3599,7 +3660,7 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
                 r.board_note = 'Order marked complete - removed from the board.';
                 r.start_date = null; r.end_date = null; r.resource_name = null;
             }
-            else if (plannedOrderCodes.has(r.order_code)) {
+            else if (plannedOrderCodes.has(r.order_code) && !groups.held.has(r.order_code)) {
                 r.planning_status = 'replaced';
             }
             else {
@@ -3889,6 +3950,7 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
         }
         catch (e) { console.warn(`[all-orders] sewing output skipped: ${e.message}`); }
 
+        for (const r of filteredConf) r.group_incomplete = groupFlag(groups, r.order_code);
         const allRows = [...projRows, ...filteredConf];
         // ERP garments type per order (mr_style.gmt_id → Blazer, Chino, 5 Pocket…;
         // an OS order through its MBM twin) — the list's "Product" column

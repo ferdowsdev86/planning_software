@@ -1102,7 +1102,7 @@ async function runLiveOrderPlan(s, {
         // pool, on the board, finished (sewn in full, no bar left) or synced
         // for another unit (linkedPoCount) — is replaced: the confirm rows
         // are the order now
-        if (strictDelivery && isProjRow(u) && u.mbmOrder && (confirmOrders.has(String(u.mbmOrder)) || Number(u.linkedPoCount) > 0 || Number(u.confirmQty) > 0)) { projLeft.push(u); continue; }
+        if (strictDelivery && isProjRow(u) && u.mbmOrder && !u.groupIncomplete && (confirmOrders.has(String(u.mbmOrder)) || Number(u.linkedPoCount) > 0 || Number(u.confirmQty) > 0)) { projLeft.push(u); continue; }
         if (typeFilter && !typeFilter.has(orderTypeOf(u.po, u.orderType))) continue;
         // leftovers pass: nothing is planned — rows without a bar are parked below
         if (parkLeftovers) { skippedRows.push({ u, reason : AP_NO_SPACE }); continue; }
@@ -2146,7 +2146,8 @@ function autoSyncBarLengths(s) {
 // server attachProjectionTotals): the order is done, the bar plans nothing
 const isProjRaw = r => !!r && (r.orderType === 'projection' || String(r.id || '').startsWith('proj:') || String(r.eventCode || '').startsWith('ev-proj'));
 function projectionSewnOut(r) {
-    if (!isProjRaw(r)) return false;
+    // group quantity not complete: sewn POs are only a part of the order
+    if (!isProjRaw(r) || r.groupIncomplete) return false;
     const q = Number(r.confirmQty) || 0;
     return q > 0 && (Number(r.confirmSewn) || 0) >= q;
 }
@@ -4355,6 +4356,7 @@ function blankBoardForAutoPlan(s, keepStarted, lock = null) {
         // a projection keeps what it knows of its confirm POs: with any, the
         // planner leaves it replaced instead of planning it again
         linkedPoCount : r.linkedPoCount, confirmQty : r.confirmQty, confirmSewn : r.confirmSewn,
+        groupIncomplete : r.groupIncomplete,
         // it had a bar before this run: not a newly received order (the
         // 10-Day Plan Lock hold is for rows that never had one)
         fromBoard : true
@@ -4544,7 +4546,7 @@ async function runAutoPlanV2(s, { from = null, to = null, horizonEnd = null, sta
         if (currentUnitId.value && u.unitId && u.unitId !== currentUnitId.value) continue;
         if (!String(u.buyer || '').trim()) continue;
         if (u.replaced || u.status === 'replaced') continue;
-        if (isProjRow(u) && u.mbmOrder && (confirmOrders.has(String(u.mbmOrder)) || Number(u.linkedPoCount) > 0 || Number(u.confirmQty) > 0)) continue;
+        if (isProjRow(u) && u.mbmOrder && !u.groupIncomplete && (confirmOrders.has(String(u.mbmOrder)) || Number(u.linkedPoCount) > 0 || Number(u.confirmQty) > 0)) continue;
         if (u.pcdStatus === 'missing' || u.planWarning) { skipped.push({ order : u, reason : 'no PCD' }); continue; }
         const qty = Number(u.qty ?? u.orderQty) || 0;
         if (qty <= 0) continue;
@@ -9218,24 +9220,22 @@ function odBodyLeave() {
     odTip.value = { ...odTip.value, show : false };
 }
 
-// Projection ↔ confirm quantity reconciliation: sum each order's confirm PO
-// qty — a projected row whose confirms don't add up to the order qty is a
-// PARTIAL order (some POs not issued yet / short-shipped)
-const confirmQtyByOrder = computed(() => {
-    const m = new Map();
-    for (const r of erpAllOrders.value) {
-        if (r.orderType !== 'confirm' || !r.mbmOrder) continue;
-        m.set(r.mbmOrder, (m.get(r.mbmOrder) || 0) + (Number(r.qty) || 0));
-    }
-    return m;
-});
+// GROUP QUANTITY NOT COMPLETE (server flag, groupQtyRule.mjs): the order's
+// confirm quantity does not equal its order quantity — the confirm order does
+// not replace the projection; every list row of the order carries the flag
+function groupQtyFlag(r) {
+    const g = r.groupIncomplete;
+    if (!g) return null;
+    const over = g.state === 'over';
+    return {
+        label : over ? 'PO qty over order' : 'group qty incomplete',
+        note  : `${over ? 'PO quantity is more than the order quantity' : 'Group quantity not complete'}: confirm POs ${fmtQty(g.confirmedQty)} of ${fmtQty(g.orderQty)} pcs (${fmtQty(Math.abs(g.orderQty - g.confirmedQty))} ${over ? 'more' : 'not confirmed'}) — the confirm order does not replace the projection on the board`
+    };
+}
 
 function projPartialInfo(r) {
-    if (r.orderType !== 'projected') return null;
-    if (!r.mbmOrder || !confirmQtyByOrder.value.has(r.mbmOrder)) return null;
-    const confQty  = confirmQtyByOrder.value.get(r.mbmOrder);
-    const orderQty = Number(r.orderQty) || 0;
-    if (!orderQty || confQty === orderQty) return null;
+    if (r.orderType !== 'projected' || !r.groupIncomplete) return null;
+    const { orderQty, confirmedQty : confQty } = r.groupIncomplete;
     return { confQty, orderQty, diff : orderQty - confQty };
 }
 
@@ -10888,6 +10888,14 @@ function replaceProjectionsWithConfirms(s, { complete = false, onlyComplete = fa
         }
     }
 
+    // GROUP QUANTITY NOT COMPLETE (planner, 2026-12-05): highlight the
+    // projection strip — its held confirm rows are not even in the pool
+    for (const ev of s.eventStore.records) {
+        const raw = ev.data?.raw;
+        if (!raw || raw.stage || raw.orderType !== 'projection' || !raw.groupIncomplete) continue;
+        raw.confirmMismatch = { confirmed : raw.groupIncomplete.confirmedQty, full : raw.groupIncomplete.orderQty };
+    }
+
     if (!confirmEvents.size && !confirmGroups.size) return 0;
 
     const confirms = new Map();
@@ -11038,6 +11046,8 @@ function replaceProjectionsWithConfirms(s, { complete = false, onlyComplete = fa
 
     for (const [key, pieces] of piecesByKey) {
         pieces.sort((x, y) => x.startDate - y.startDate);
+        // …and the confirm order does not replace it: every piece stays
+        if (pieces.some(ev => ev.data.raw.groupIncomplete)) continue;
         const hit = confirms.get(key);
         if (!hit) { for (const ev of pieces) delete ev.data.raw.confirmMismatch; continue; }
         const grpList = (confirmGroups.get(key) || []).filter(g => !dropUnplanned.has(String(g.id)));
@@ -14869,9 +14879,19 @@ function showOrderOnBoard(row) {
         return;
     }
     if (!row.planned) {
+        if (row.orderType === 'projected' && row.groupIncomplete) {
+            toast(`${row.mbmOrder} — ${groupQtyFlag(row).note}; double-click to plan the projected order`, 'warn');
+            return;
+        }
         if (row.orderType === 'projected') {
             // Projected unplanned: no POs yet — cannot be planned directly
             toast(`${row.mbmOrder} is a projected order with no POs yet — plan will be available once POs are confirmed`, 'warn');
+            return;
+        }
+        // confirm rows of an incomplete group are not offered for planning —
+        // unless the order's confirm strips already stand on the board
+        if (row.groupIncomplete && !unplanned.value.some(u => String(u.mbmOrder || '') === String(row.mbmOrder || '') && orderTypeOf(u.po, u.orderType) === 'confirm')) {
+            toast(`${row.mbmOrder} — ${groupQtyFlag(row).note}`, 'warn');
             return;
         }
         // Unplanned confirm PO: close orders panel, go to board, pre-filter unplanned panel to this order's POs
@@ -14976,9 +14996,11 @@ function resolveCarrySource(row) {
             ship        : row.orderDelivery || null,
             pcd         : row.pcd || null,
             matReady    : null,
-            unitId      : row.unitId ?? null
+            unitId      : row.unitId ?? null,
+            groupIncomplete : row.groupIncomplete
         };
     }
+    if (!src && isConf && row.groupIncomplete) return { err : `${row.mbmOrder} — ${groupQtyFlag(row).note}` };
     if (!src) return { err : `${row.mbmOrder || row.po} — not in the unplanned pool (try ⟳ refresh, or its POs may not be synced yet)` };
     // Nothing to plan without a quantity and an SMV — such an order never
     // reaches the board (a 0-qty bar occupies a line slot for nothing)
@@ -19420,12 +19442,12 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                         'od-row-planned'   : row.status === 'fully_planned' || row.planned,
                                         'od-row-noconfirm' : row.orderType === 'projected' && row.confirmArrived === false && !(row.replaced || row.status === 'replaced'),
                                         'od-row-replaced'  : row.replaced || row.status === 'replaced',
-                                        'od-row-partial'   : !!projPartialInfo(row),
+                                        'od-row-partial'   : !!row.groupIncomplete,
                                         'od-row-completed' : row.status === 'completed',
                                         'od-row-nosmv'     : !!row.smvMissing || !(Number(row.smv) > 0)
                                     }"
-                                    :data-note="projPartialInfo(row)
-                                        ? `Partial: confirm POs cover ${fmtQty(projPartialInfo(row).confQty)} of ${fmtQty(projPartialInfo(row).orderQty)} pcs (${fmtQty(projPartialInfo(row).diff)} not confirmed)`
+                                    :data-note="groupQtyFlag(row)
+                                        ? groupQtyFlag(row).note
                                         : (row.splitReason || row.validationNotes || row.boardNote || (row.planned ? 'Planned — click to highlight on board' : (row.orderType === 'projected' ? 'Projected - included in initial capacity planning.' : 'Confirm - visible for reconciliation but not included in the initial plan.')))"
                                     @click="odRowClick(row)"
                                     @dblclick.prevent="odRowDblClick(row)"
@@ -19463,6 +19485,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                                 title="The order quantity changed in the ERP, but the plan lock keeps the order's bar as it is — this part cannot be re-planned until the lock is over"
                                             >🔒 {{ fmtQty(rowShares(row).lock) }} locked</span>
                                             <span v-if="row.planNote" class="od-onboard" :title="`Last Auto Plan run: ${row.planNote}`">{{ row.planNote }}</span>
+                                            <span v-if="groupQtyFlag(row)" class="od-onboard od-group-flag" :title="groupQtyFlag(row).note">⚑ {{ groupQtyFlag(row).label }}</span>
                                         </template>
                                         <span v-else-if="k === 'deliveryStatus' && projPartialInfo(row)"
                                             class="od-status od-ds-partial"
@@ -22480,6 +22503,7 @@ body {
 /* Total unplanned = Holding + Unplanned: the two colours side by side */
 .od-sum-tunpl { background : linear-gradient(90deg, #fff8e1 0 50%, #ffebee 50% 100%); border-color : #e57373; }
 .od-onboard.od-onboard-lock { color : #b71c1c; }
+.od-onboard.od-group-flag { color : #fff; background : #ef6c00; border-radius : 3px; padding : 0 4px; font-weight : 600; }
 .od-sum-recent { background : #e8f5e9; border-color : #81c784; }
 .od-sum-on { outline : 2px solid #1e88e5; outline-offset : 1px; }
 .od-sum-qty b { font-size : 13px; }

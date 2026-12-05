@@ -3963,7 +3963,8 @@ function renderTip4(e, r, { detail, poSummary, pending = false }) {
             // obsolete (the board removes it on load; Auto plan never plans it)
             const q = Number(r.confirmQty) || 0, sewn = Number(r.confirmSewn) || 0;
             if (!(q > 0) || !(sewn > 0)) return '';
-            const full = sewn >= q;
+            // (not while the group quantity is incomplete: more is still to come)
+            const full = sewn >= q && !r.groupIncomplete;
             const pct  = Math.min(100, Math.round(sewn / q * 100));
             return R('ERP output',
                 `<span class="t4-prod">` +
