@@ -17,6 +17,7 @@ import { resolveEffectivePcd, projectedEligibility } from './pcdService.mjs';
 import { simulateAllocation, pickCurve } from './planAllocation.mjs';
 import { buildCalendar, simulateBar, prevRunKey } from './prodDayBars.mjs';
 import { goneOrders, GONE_REASON } from './goneOrderRule.mjs';
+import { barBoardUnit, anchorUnit, rowFitsStrip, offBoardStrips, isBoardUnit, OFF_BOARD_REASON } from './barUnit.mjs';
 import { lockBeat } from './boardLockRule.mjs';
 import { mrSourceOkSql, mrSourceOkRow, sqlNotIn, pickSourceWinners, osPoColorQtySql, osColorKeySql } from './orderSources.mjs';
 import { osPlannedByPo, takeFromMrRows } from './osTwin.mjs';
@@ -820,32 +821,45 @@ app.get(`${BASE}/projects/:id/scheduler-data`, async (req, res) => {
                 if (!evResource.has(a.event_id)) evResource.set(a.event_id, a.resource_id);
             }
             const resUnit = new Map(allRes.map(r => [r.id, r.unit_id]));
-            // A bar belongs to ONE unit's board: its order's production unit,
-            // else its projection row's, else the unit the board wrote into
-            // its notes when it was saved, else the unit of the line it sits
-            // on. A parked bar nothing knows about predates the unit boards —
-            // it is AQL's. One board's data never shows on another board.
+            // A bar belongs to ONE unit's board (barUnit.mjs): its order's
+            // production unit, else its projection row's — when that is a
+            // board unit; a unit no board has (16 = GSL) leaves the line it
+            // sits on, else the unit saved in its notes, to decide, so no
+            // live bar is left without a board. One board's data never shows
+            // on another board.
             events = events.filter(e => {
-                let u = e.order_prod_unit ?? e.proj_prod_unit ?? null;
-                if (u == null) {
-                    let n = {};
-                    try { n = JSON.parse(e.notes || '{}') || {}; } catch { /* no notes */ }
-                    if (Number(n.unit) > 0) u = Number(n.unit);
-                }
-                if (u == null && evResource.has(e.id)) u = resUnit.get(evResource.get(e.id)) ?? null;
-                if (u == null) u = 3;
-                return Number(u) === Number(effUnit);
+                let n = {};
+                try { n = JSON.parse(e.notes || '{}') || {}; } catch { /* no notes */ }
+                return barBoardUnit({
+                    rowUnit   : e.order_prod_unit ?? e.proj_prod_unit ?? null,
+                    notesUnit : n.unit,
+                    lineUnit  : evResource.has(e.id) ? resUnit.get(evResource.get(e.id)) ?? null : null
+                }) === Number(effUnit);
             });
+        }
+
+        // strips of orders produced on no board and listed nowhere: the board
+        // takes them off when it is opened (planner, 2026-12-05). They are
+        // leaving, so they take no part in the quantity figures below
+        if (!whatIf) {
+            try {
+                const off = await offBoardIds(events
+                    .filter(e => !e.production_stage || e.production_stage === 'sewing')
+                    .map(e => ({ id : e.id, code : evOrderCode(e), rowUnit : e.order_prod_unit ?? e.proj_prod_unit ?? null })));
+                for (const e of events) if (off.has(Number(e.id))) e.off_board = OFF_BOARD_REASON;
+            }
+            catch (e) { console.warn(`[scheduler-data] off-board check skipped: ${e.message}`); }
         }
 
         // the PO-row quantity behind every confirm bar (see attachGroupTotals);
         // a What-if copy shows that day's plan as it was
         if (!whatIf) {
-            try { await attachGroupTotals(events); }
+            const staying = events.filter(e => !e.off_board);
+            try { await attachGroupTotals(staying); }
             catch (e) { console.warn(`[scheduler-data] group totals skipped: ${e.message}`); }
-            try { await attachProjectionTotals(events); }
+            try { await attachProjectionTotals(staying); }
             catch (e) { console.warn(`[scheduler-data] projection totals skipped: ${e.message}`); }
-            try { await attachListCeiling(events); }
+            try { await attachListCeiling(staying); }
             catch (e) { console.warn(`[scheduler-data] list ceiling skipped: ${e.message}`); }
         }
 
@@ -1674,13 +1688,12 @@ app.get(`${BASE}/production-day-bars`, async (req, res) => {
         const ctxByUnit = {};
         for (const u of units) ctxByUnit[u] = { cal : buildCalendar(calRows, ovRows, u), profiles, curve : pickCurve(lcRows, u) };
         const projCode = ec => (String(ec || '').startsWith('ev-proj:') ? String(ec).slice(8).replace(/-\d{1,2}$/, '') : null);
-        // the bar's board: its order's production unit, else the projection
-        // row's, else the unit saved in its notes, else the line's unit
+        // the bar's board — the same rule as scheduler-data (barUnit.mjs)
         const unitOf = e => {
-            let u = e.order_prod_unit ?? e.proj_prod_unit ?? null;
-            if (u == null) { try { const n = JSON.parse(e.notes || '{}') || {}; if (Number(n.unit) > 0) u = Number(n.unit); } catch { /* no notes */ } }
-            if (u == null) u = lineById.get(Number(e.resource_id))?.unit_id ?? null;
-            return u == null ? null : Number(u);
+            let n = {};
+            try { n = JSON.parse(e.notes || '{}') || {}; } catch { /* no notes */ }
+            return barBoardUnit({ rowUnit : e.order_prod_unit ?? e.proj_prod_unit ?? null, notesUnit : n.unit,
+                lineUnit : lineById.get(Number(e.resource_id))?.unit_id ?? null });
         };
         const bars = [];
         for (const e of evRows) {
@@ -2472,6 +2485,31 @@ async function completedOrderCodes() {
     return new Set(rows.map(r => r.order_code));
 }
 
+// The strips of orders produced on no board and in no Orders list
+// (barUnit.mjs offBoardStrips). Only strips whose order row names a unit
+// without a board are looked up at all.
+async function offBoardIds(strips, q = pool) {
+    const cand = strips.filter(s => s.code && s.rowUnit != null && !isBoardUnit(s.rowUnit));
+    if (!cand.length) return new Set();
+    const codes = [...new Set(cand.map(s => String(s.code)))];
+    const [erp] = await q.query(
+        `SELECT order_code, MAX(${mrSourceOkSql('')}) AS listed FROM \`${ERP_DB}\`.mr_order_entry WHERE order_code IN (?) GROUP BY order_code`, [codes]);
+    const [os] = await q.query(
+        `SELECT os_order_code FROM \`${OS_DB}\`.os_orders WHERE status = 1 AND os_unit_id IN (?) AND os_order_code IN (?)`, [OS_UNIT_IDS, codes]);
+    const [[any]] = await q.query(`SELECT COUNT(*) AS n FROM \`${OS_DB}\`.os_orders WHERE status = 1`);
+    return offBoardStrips(cand, {
+        erp     : new Map(erp.map(r => [String(r.order_code), !!Number(r.listed)])),
+        os      : new Set(os.map(r => String(r.os_order_code))),
+        osTotal : Number(any.n) || 0
+    });
+}
+
+// the unit saved with a strip (notes.unit), or null
+function savedUnitOf(e) {
+    try { return Number(JSON.parse(e.notes || '{}')?.unit) || null; }
+    catch { return null; }
+}
+
 // --------------------------------------------------------------------------
 // RULE: the DB keeps no live bar that the board does not show.
 // The board hides a bar when its order was marked complete, is unknown to
@@ -2576,6 +2614,23 @@ async function findHiddenEvents(conn) {
     }
     const unitRuleOn = u => (own.get(u) || 0) > (foreign.get(u) || 0);
 
+    // orders produced on no board and listed nowhere (barUnit.mjs). A
+    // projection strip without an order link takes its row's unit the way
+    // scheduler-data picks it (projection row first)
+    let offBoard = new Set();
+    try {
+        const projUnit = new Map();
+        if (projCodes.length) {
+            const [pr] = await conn.query(
+                `SELECT order_code, COALESCE(prod_unit, unit_id) AS pu FROM planning_orders
+                  WHERE order_code IN (?) ORDER BY (erp_po_id LIKE 'proj-%') DESC, id`, [projCodes]);
+            for (const r of pr) if (!projUnit.has(r.order_code)) projUnit.set(r.order_code, r.pu);
+        }
+        offBoard = await offBoardIds(events.map(e => ({ id : e.id, code : codeOf(e),
+            rowUnit : e.o_id != null ? e.order_unit : (e.planning_order_id == null ? projUnit.get(codeOf(e)) ?? null : null) })), conn);
+    }
+    catch (e) { console.warn(`[board-hygiene] off-board lookup skipped: ${e.message}`); }
+
     const hidden = [];
     for (const e of events) {
         const code = codeOf(e);
@@ -2598,7 +2653,11 @@ async function findHiddenEvents(conn) {
         // a colour of it): the board takes its strips off when it is opened
         const goneWhy = (code && gone.get(code)) || null;
         if (!reason && goneWhy) reason = GONE_REASON[goneWhy];
-        if (reason) hidden.push({ ...e, order_code : code, reason, gone : goneWhy });
+        // …and why a strip of an order produced on no board is flagged (it
+        // names the cause, not the stale row the sync no longer refreshes)
+        const off = offBoard.has(Number(e.id));
+        if (off && (!reason || /^(PO \/ colour no longer|order moved to production unit)/.test(reason))) reason = OFF_BOARD_REASON;
+        if (reason) hidden.push({ ...e, order_code : code, reason, gone : goneWhy, offBoard : off });
     }
     return hidden;
 }
@@ -2712,7 +2771,8 @@ app.post(`${BASE}/order-status/reconcile`, async (req, res) => {
 // (os_orders: os_order_code ↔ mr_order_code) is moved to the twin's
 // projection row instead of being retired — the bar stays on the board under
 // the other number. Returns the twin row id or null.
-async function projTwinRowFor(conn, eventCode, lineUnit = null) {
+// home: the unit the strip may be re-anchored within (barUnit.mjs anchorUnit)
+async function projTwinRowFor(conn, eventCode, home = null) {
     const code = String(eventCode || '').startsWith('ev-proj:') ? String(eventCode).slice(8).replace(/-\d{1,2}$/, '') : null;
     if (!code) return null;
     try {
@@ -2727,17 +2787,16 @@ async function projTwinRowFor(conn, eventCode, lineUnit = null) {
               WHERE os_order_code = ? OR mr_order_code = ? LIMIT 4`, [code, code]);
         for (const o of os) { if (o.os_order_code) codes.add(String(o.os_order_code)); if (o.mr_order_code) codes.add(String(o.mr_order_code)); }
         const list = [...codes];
-        const [rows] = await conn.query(
+        const [all] = await conn.query(
             `SELECT id, order_code, erp_po_id, COALESCE(prod_unit, unit_id) AS pu FROM planning_orders
               WHERE order_code IN (${list.map(() => '?').join(',')})
                 AND planning_status NOT IN ('completed', 'cancelled')`, list);
+        // never a row of another unit than the strip's, nor of a unit no board has
+        const rows = all.filter(r => rowFitsStrip(r.pu, home));
         if (!rows.length) return null;
-        const score = r => (lineUnit != null && Number(r.pu) === Number(lineUnit) ? 4 : 0)
-            + (String(r.order_code) === code ? 2 : 0)
+        const score = r => (String(r.order_code) === code ? 2 : 0)
             + (String(r.erp_po_id || '').startsWith('proj-') ? 1 : 0);
         rows.sort((a, b) => (score(b) - score(a)) || (Number(a.id) - Number(b.id)));
-        // never a row of another unit when the line's unit is known
-        if (lineUnit != null && Number(rows[0].pu) !== Number(lineUnit)) return null;
         return Number(rows[0].id);
     }
     catch (e) { console.warn(`[board-hygiene] twin lookup skipped: ${e.message}`); }
@@ -2758,19 +2817,19 @@ async function confirmRowFor(conn, e) {
     const code = (n.os && n.os.code) || savedOrderCodeOf(e);
     if (!code) return null;
     try {
-        const [rows] = await conn.query(
+        const [all] = await conn.query(
             `SELECT id, po_number, color, COALESCE(prod_unit, unit_id) AS pu, order_quantity, planning_status FROM planning_orders
               WHERE order_code = ? AND (erp_po_id IS NULL OR erp_po_id NOT LIKE 'proj-%')
                 AND planning_status NOT IN ('completed', 'cancelled')`, [code]);
+        const home = anchorUnit({ lineUnit : e.line_unit, notesUnit : n.unit });
+        const rows = all.filter(r => rowFitsStrip(r.pu, home));
         if (!rows.length) return null;
         const po = n.os && n.os.po ? String(n.os.po) : '', color = n.os && n.os.color ? String(n.os.color).toUpperCase() : '';
-        const score = r => (e.line_unit != null && Number(r.pu) === Number(e.line_unit) ? 8 : 0)
-            + (po && String(r.po_number) === po ? 4 : 0)
+        const score = r => (po && String(r.po_number) === po ? 4 : 0)
             + (color && String(r.color || '').toUpperCase() === color ? 2 : 0)
             + (r.planning_status === 'unplanned' ? 1 : 0);
         rows.sort((a, b) => (score(b) - score(a)) || (Number(a.id) - Number(b.id)));
         const best = rows[0];
-        if (e.line_unit != null && Number(best.pu) !== Number(e.line_unit)) return null;
         // the bar's PO / colour must match when the snapshot names them —
         // another colour's row is another bar's row; a bar saved before the
         // snapshot (no PO known) is re-linked only when the order has ONE row
@@ -2812,7 +2871,7 @@ async function retireHiddenEvents(conn, tag = 'sync', { only = null, list = null
             if (hit) { await relinkConfirmBar(conn, tag, e, hit); continue; }
         }
         if (e.reason === 'order row no longer exists' || e.reason === 'order unknown to ERP') {
-            const twinId = await projTwinRowFor(conn, e.event_code, e.line_unit);
+            const twinId = await projTwinRowFor(conn, e.event_code, anchorUnit({ lineUnit : e.line_unit, notesUnit : savedUnitOf(e) }));
             if (twinId) {
                 await conn.query('UPDATE planning_events SET planning_order_id = ?, updated_at = NOW() WHERE id = ?', [twinId, e.id]);
                 await conn.query(
@@ -2868,7 +2927,7 @@ async function flagHiddenEvents(conn, tag = 'sync') {
             if (hit) { await relinkConfirmBar(conn, tag, e, hit); moved++; continue; }
         }
         if (e.reason === 'order row no longer exists' || e.reason === 'order unknown to ERP') {
-            const twinId = await projTwinRowFor(conn, e.event_code, e.line_unit);
+            const twinId = await projTwinRowFor(conn, e.event_code, anchorUnit({ lineUnit : e.line_unit, notesUnit : savedUnitOf(e) }));
             if (twinId) {
                 await conn.query('UPDATE planning_events SET planning_order_id = ?, updated_at = NOW() WHERE id = ?', [twinId, e.id]);
                 await conn.query(
@@ -2914,6 +2973,17 @@ async function flagHiddenEvents(conn, tag = 'sync') {
 // member of a consolidated bar's PO group (notes.idList), or — for a
 // projection row — an ev-proj bar of its order code. Such a row is never
 // touched by the sync (planner rule, 2026-11-18).
+// the live strips anchored on a planning row, each with its line's unit
+async function stripsOnRow(conn, rowId) {
+    const [rows] = await conn.query(
+        `SELECT e.id, e.notes, r.unit_id AS line_unit
+           FROM planning_events e
+           LEFT JOIN planning_assignments a ON a.event_id = e.id
+           LEFT JOIN planning_resources r ON r.id = a.resource_id
+          WHERE e.planning_order_id = ? AND e.event_status != 'cancelled'`, [rowId]);
+    return [...new Map(rows.map(r => [r.id, r])).values()];
+}
+
 async function rowHasLiveBar(conn, row) {
     const id = Number(row.id);
     const [[a]] = await conn.query(
@@ -3041,7 +3111,7 @@ app.get(`${BASE}/board-hygiene`, async (req, res) => {
             hidden : hidden.map(e => ({ id : e.id, order : e.order_code, eventCode : e.event_code, line : e.resource_name,
                 start : e.start_date, end : e.end_date, qty : Number(e.planned_quantity) || 0, reason : e.reason,
                 // 'dropped' | 'unknown' — the order is in no Orders list (goneOrderRule.mjs)
-                gone : e.gone || null })) });
+                gone : e.gone || null, offBoard : !!e.offBoard })) });
     }
     catch (e) { res.status(500).json({ success : false, error : e.message }); }
 });
@@ -4491,7 +4561,7 @@ async function runAutoSync() {
             [...OS_UNIT_IDS]);
         for (const r of liveOs) liveOrdKeys.add(`proj-os-${r.id}`);
         const [projRows] = await conn.query(
-            `SELECT id, erp_po_id FROM planning_orders
+            `SELECT id, erp_po_id, COALESCE(prod_unit, unit_id) AS pu FROM planning_orders
              WHERE erp_po_id LIKE 'proj-%'
                AND planning_status NOT IN ('completed', 'cancelled')
                AND (shipment_date IS NULL OR shipment_date >= ?)`,
@@ -4522,18 +4592,24 @@ async function runAutoSync() {
             const twinKeys = [...new Set(twinKey.values())];
             const twinRow = new Map();
             if (twinKeys.length) {
-                const [rows] = await conn.query(`SELECT id, erp_po_id FROM planning_orders WHERE erp_po_id IN (${twinKeys.map(() => '?').join(',')})`, twinKeys);
-                for (const r of rows) if (liveOrdKeys.has(String(r.erp_po_id))) twinRow.set(String(r.erp_po_id), Number(r.id));
+                const [rows] = await conn.query(`SELECT id, erp_po_id, COALESCE(prod_unit, unit_id) AS pu FROM planning_orders WHERE erp_po_id IN (${twinKeys.map(() => '?').join(',')})`, twinKeys);
+                for (const r of rows) if (liveOrdKeys.has(String(r.erp_po_id))) twinRow.set(String(r.erp_po_id), { id : Number(r.id), pu : r.pu });
             }
             // RULE (planner, 2026-11-18): the sync DELETES NOTHING. A projection
             // row whose order left the ERP is kept and marked 'cancelled' (out
             // of the pool) — unless a live bar still stands on it: then the row
             // and the bar stay exactly as they are (the hygiene flags the bar)
             for (const row of deadProj) {
-                const twinId = twinRow.get(twinKey.get(String(row.erp_po_id)) || '');
-                if (twinId && twinId !== Number(row.id)) {
-                    const [u] = await conn.query('UPDATE planning_events SET planning_order_id = ?, updated_at = NOW() WHERE planning_order_id = ?', [twinId, row.id]);
-                    projMoved += u.affectedRows || 0;
+                const twin = twinRow.get(twinKey.get(String(row.erp_po_id)) || '');
+                if (twin && twin.id !== Number(row.id)) {
+                    // only the strips whose own unit the twin row has move
+                    const evs = await stripsOnRow(conn, row.id);
+                    const ids = evs.filter(ev => rowFitsStrip(twin.pu, anchorUnit({ lineUnit : ev.line_unit, rowUnit : row.pu, notesUnit : savedUnitOf(ev) })))
+                        .map(ev => ev.id);
+                    if (ids.length) {
+                        const [u] = await conn.query('UPDATE planning_events SET planning_order_id = ?, updated_at = NOW() WHERE id IN (?)', [twin.id, ids]);
+                        projMoved += u.affectedRows || 0;
+                    }
                 }
                 if (await rowHasLiveBar(conn, row)) continue;
                 const [u] = await conn.query(
@@ -4572,7 +4648,7 @@ async function runAutoSync() {
             [...OS_UNIT_IDS, ERP_CUTOFF]);
         for (const r of liveOsc) liveIds.add(`os-c-${r.id}`);
         const [ploRows] = await conn.query(
-            `SELECT id, erp_po_id, order_code, po_number, color, order_quantity
+            `SELECT id, erp_po_id, order_code, po_number, color, order_quantity, COALESCE(prod_unit, unit_id) AS pu
              FROM planning_orders
              WHERE erp_po_id IS NOT NULL AND erp_po_id != ''
                AND erp_po_id NOT LIKE 'proj-%'
@@ -4591,19 +4667,21 @@ async function runAutoSync() {
         // same PO number AND the same order code — or, across sources, the
         // same colour and quantity; a PO number alone is shared by orders.
         const twinCache = new Map();
-        const twinRowsFor = async (po, color, orderCode, qty) => {
-            const key = `${po}|${color || ''}|${orderCode || ''}|${qty || ''}`;
+        const twinRowsFor = async (po, color, orderCode, qty, home) => {
+            const key = `${po}|${color || ''}|${orderCode || ''}|${qty || ''}|${home ?? ''}`;
             if (twinCache.has(key)) return twinCache.get(key);
             let rows = [];
             if (po) {
                 const [all] = await conn.query(
-                    `SELECT id, order_code, color, order_quantity FROM planning_orders
+                    `SELECT id, order_code, color, order_quantity, COALESCE(prod_unit, unit_id) AS pu FROM planning_orders
                       WHERE po_number = ? AND erp_po_id NOT LIKE 'proj-%'
                         AND (shipment_date IS NULL OR shipment_date >= ?)
                         AND planning_status NOT IN ('completed', 'cancelled')
                       ORDER BY id`, [String(po), ERP_CUTOFF]);
                 const norm = v => String(v || '').trim().toLowerCase();
-                const alive = all.filter(r => !deadIds.has(Number(r.id)));
+                // (a row of another unit than the strip's, or of a unit no board
+                // has, is no twin: the strip would leave its board with it)
+                const alive = all.filter(r => !deadIds.has(Number(r.id)) && rowFitsStrip(r.pu, home));
                 // the twin is the same PO–COLOUR row: same order code and colour
                 // (same quantity first), else the other source's row with the
                 // same colour and quantity — never another colour of the order
@@ -4627,15 +4705,15 @@ async function runAutoSync() {
         let removed = 0, reanchored = 0, kept = 0;
         for (const row of dead) {
             const rowId = Number(row.id);
-            const [evs] = await conn.query(
-                "SELECT id, notes FROM planning_events WHERE planning_order_id = ? AND event_status != 'cancelled'", [rowId]);
+            const evs = await stripsOnRow(conn, rowId);
             for (const ev of evs) {
                 let ng = {};
                 try { ng = JSON.parse(ev.notes || '{}'); } catch { /* keep {} */ }
                 const ids = Array.isArray(ng.idList) ? ng.idList.map(Number) : [];
                 const idx = ids.indexOf(rowId);
                 const po = (Array.isArray(ng.poList) && ng.poList.length === ids.length && idx >= 0) ? ng.poList[idx] : row.po_number;
-                const twins = (await twinRowsFor(po, row.color, row.order_code, row.order_quantity)).filter(t => !ids.includes(Number(t.id)));
+                const home = anchorUnit({ lineUnit : ev.line_unit, rowUnit : row.pu, notesUnit : ng.unit });
+                const twins = (await twinRowsFor(po, row.color, row.order_code, row.order_quantity, home)).filter(t => !ids.includes(Number(t.id)));
                 if (!twins.length) continue;
                 const twinId = Number(twins[0].id);
                 if (idx >= 0) ids[idx] = twinId;

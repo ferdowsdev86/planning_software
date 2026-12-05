@@ -417,7 +417,10 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
         holdReason   : noteGroup.holdReason ? String(noteGroup.holdReason) : undefined,
         // the ERP sync's finding about this bar (order dropped / unknown / row
         // gone / other unit) — shown on the bar, never acted on by the sync
-        erpFlag      : noteGroup.erpFlag ? String(noteGroup.erpFlag) : undefined,
+        erpFlag      : e.off_board ? String(e.off_board) : noteGroup.erpFlag ? String(noteGroup.erpFlag) : undefined,
+        // a strip of an order produced on no board and in no Orders list
+        // (server barUnit.mjs): the board takes it off when it is opened
+        offBoard     : !!e.off_board,
         dbId     : orderId,
         // the whole order's quantity in planning_orders NOW (every confirm PO
         // of the order code) — the saved fullOrderQty above is what it was

@@ -1050,7 +1050,7 @@ export function pickHoldId(scheduler, start, end, { prefer = null, exclude = nul
     const counts = rows.map(r => ({
         id : r.id,
         // bars parked by hand sit in the row's lower lane — they do not crowd the upper one
-        n  : barsOnLine(scheduler, r.id).filter(ev => ev !== exclude && ev.data?.raw && !ev.data.raw.stage && !ev.data.raw.holdManual && +ev.startDate < e0 && +ev.endDate > s0).length
+        n  : barsOnLine(scheduler, r.id).filter(ev => ev !== exclude && ev.data?.raw && !ev.data.raw.stage && !ev.data.raw.holdManual && !ev.data.raw.offBoard && +ev.startDate < e0 && +ev.endDate > s0).length
     }));
     const min = Math.min(...counts.map(c => c.n));
     if (freeOnly && min > 0) return null;

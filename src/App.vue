@@ -373,6 +373,7 @@ function collectPendingChanges(s) {
         swapChanges.push({
             eventId  : id,
             type     : d.gone ? 'gone-removed' : d.removed ? 'dup-removed' : 'dup-cut',
+            why      : d.gone,
             po       : now?.po || d.po,
             name     : now?.name || d.name,
             fromLine : d.lineName,
@@ -472,6 +473,7 @@ function formatSaveConfirm(changes) {
         if (ch.type === 'replaced') return `• ${label}: confirm order replaced its projection on ${ch.toLine}`;
         if (ch.type === 'repaired') return `• ${label}: position adjusted (overlap repair) on ${ch.toLine}`;
         if (ch.type === 'dup-removed') return `• ${label}: duplicate of the order (its PO rows were on another bar) removed from ${ch.fromLine}`;
+        if (ch.type === 'gone-removed' && ch.why === 'offboard') return `• ${label}: the order is produced outside MBM / CEIL / AQL (GSL, in no Orders list) — strip removed from ${ch.fromLine}`;
         if (ch.type === 'gone-removed') return `• ${label}: the order is in no Orders list any more (ERP qty 0 / deleted) — strip removed from ${ch.fromLine}`;
         if (ch.type === 'dup-cut') return `• ${label}: duplicate part cut — ${fmtQty(ch.qty)} pcs left on ${ch.toLine}`;
         if (ch.type === 'retuned') return `• ${label}: efficiency changed on ${ch.toLine}`;
@@ -10247,7 +10249,7 @@ function applyErpQtyUpdates(s) {
     }
     for (const ev of s.eventStore.records) {
         const raw = ev.data?.raw;
-        if (!raw || raw.stage) continue;
+        if (!raw || raw.stage || raw.offBoard) continue;
         delete raw.qtyLock;
         if (raw.status === 'completed') continue;
         const pid  = String(raw.id || '');
@@ -10424,7 +10426,7 @@ function dedupeConfirmBars(s) {
     const groups = new Map();
     for (const ev of s.eventStore.records) {
         const raw = ev.data?.raw;
-        if (!raw || raw.stage) continue;
+        if (!raw || raw.stage || raw.offBoard) continue;
         const typ = orderTypeOf(raw.po, raw.orderType);
         if (typ !== 'confirm' && typ !== 'projection') continue;
         const code = String(raw.mbmOrder || '').trim().toLowerCase();
@@ -10599,6 +10601,12 @@ function scheduleQtyUpdates(s) {
         // a board this user cannot change: the pass only names what the lock
         // keeps unplanned; it runs again the moment the lock is ours
         qtyUpdateAfterLock = boardFrozenNow();
+        // strips of orders produced on no board leave first: no pass below
+        // may re-plan, cut or grow a strip that is leaving
+        if (!qtyUpdateAfterLock) {
+            try { removeOffBoardBars(sb); }
+            catch (e) { console.warn('[off-board strips] skipped:', e); }
+        }
         let r = null;
         try { r = applyErpQtyUpdates(sb); }
         catch (e) { console.warn('[qty update] not applied:', e); return; }
@@ -10688,39 +10696,78 @@ async function removeGoneOrderBars(s) {
             if (out.kept.length) toast(`${out.kept.length} strip(s) of orders that are in no Orders list any more have sewing output and stay on the board (red dashed) — close them yourself: ${[...new Set(out.kept.map(k => k.order))].slice(0, 4).join(', ')}`, 'warn');
             return out;
         }
-        pushUndo(s, 'strips of orders that are in no Orders list');
-        const idx = buildLineIndex(s);
-        const touched = new Set();
-        const byOrder = new Map();
-        for (const { ev, raw, h } of drop) {
-            const sid = String(ev.id);
-            const lid = lineIdOf(s, ev, idx);
-            if (lid) touched.add(lid);
-            const order = String(h.order || raw.mbmOrder || '').trim() || ev.name;
-            const rec = byOrder.get(order) || { order, why : h.gone, strips : 0, qty : 0, lines : new Set() };
-            rec.strips++; rec.qty += Number(raw.qty) || 0; rec.lines.add(lid ? lineLabel(s, lid) : '—');
-            byOrder.set(order, rec);
-            pendingDedupe.set(sid, { removed : true, gone : h.gone, po : raw.po || '', name : ev.name, lineName : lid ? lineLabel(s, lid) : '—', qty : 0 });
-            removedDbEventIds.add(Number(h.id));
-            const asgn = s.assignmentStore?.records?.filter(a => String(a.eventId ?? a.event?.id) === sid) || [];
-            if (asgn.length) s.assignmentStore.remove(asgn);
-            out.removed++; out.qty += Number(raw.qty) || 0;
-        }
-        s.eventStore.remove(drop.map(d => d.ev));
-        if (boardDbState) for (const { ev } of drop) delete boardDbState[String(ev.id)];
-        out.orders = [...byOrder.values()].map(r => ({ ...r, lines : [...r.lines] }));
-        invalidateBarsByLine();
-        try { applyLearningCurves(s, { lineIds : [...touched].filter(l => !isHoldId(l)) }); } catch { /* annotation only */ }
-        recalcCapacity(s);
-        markBoardDirty();
-        touchBoardCache(s);
-        s.refreshRows?.();
-        syncOrdersListFromBoard();
+        takeStripsOff(s, drop.map(({ ev, raw, h }) => ({ ev, raw, dbId : Number(h.id), why : h.gone, order : h.order || raw.mbmOrder })),
+            'strips of orders that are in no Orders list', out);
         toast(`${out.removed} strip(s) of ${out.orders.length} order(s) that are in no Orders list any more (ERP qty 0 / deleted) were taken off the board — ${fmtQty(out.qty)} pcs: ${out.orders.slice(0, 5).map(o => o.order).join(', ')}${out.orders.length > 5 ? ` … +${out.orders.length - 5} more` : ''}. Undo takes it back; Save keeps it`, 'ok');
         if (out.kept.length) toast(`${out.kept.length} strip(s) of such orders have sewing output and stay on the board (red dashed) — close them yourself: ${[...new Set(out.kept.map(k => k.order))].slice(0, 4).join(', ')}`, 'warn');
         return out;
     }
     finally { goneOrdersBusy = false; }
+}
+
+// The removal both rules share: the board's own edit — one Undo step, listed
+// in the Save dialog, cancelled in the DB only by the planner's Save.
+// drop: [{ ev, raw, dbId, why, order }]; out collects what left
+function takeStripsOff(s, drop, undoLabel, out) {
+    pushUndo(s, undoLabel);
+    const idx = buildLineIndex(s);
+    const touched = new Set();
+    const byOrder = new Map();
+    for (const { ev, raw, dbId, why, order : code } of drop) {
+        const sid = String(ev.id);
+        const lid = lineIdOf(s, ev, idx);
+        if (lid) touched.add(lid);
+        const order = String(code || '').trim() || ev.name;
+        const rec = byOrder.get(order) || { order, why, strips : 0, qty : 0, lines : new Set() };
+        rec.strips++; rec.qty += Number(raw.qty) || 0; rec.lines.add(lid ? lineLabel(s, lid) : '—');
+        byOrder.set(order, rec);
+        pendingDedupe.set(sid, { removed : true, gone : why, po : raw.po || '', name : ev.name, lineName : lid ? lineLabel(s, lid) : '—', qty : 0 });
+        removedDbEventIds.add(dbId);
+        const asgn = s.assignmentStore?.records?.filter(a => String(a.eventId ?? a.event?.id) === sid) || [];
+        if (asgn.length) s.assignmentStore.remove(asgn);
+        out.removed++; out.qty += Number(raw.qty) || 0;
+    }
+    s.eventStore.remove(drop.map(d => d.ev));
+    if (boardDbState) for (const { ev } of drop) delete boardDbState[String(ev.id)];
+    out.orders = [...byOrder.values()].map(r => ({ ...r, lines : [...r.lines] }));
+    invalidateBarsByLine();
+    try { applyLearningCurves(s, { lineIds : [...touched].filter(l => !isHoldId(l)) }); } catch { /* annotation only */ }
+    recalcCapacity(s);
+    markBoardDirty();
+    touchBoardCache(s);
+    s.refreshRows?.();
+    syncOrdersListFromBoard();
+}
+
+// ---------------------------------------------------------------------------
+// A STRIP OF AN ORDER PRODUCED ON NO BOARD DOES NOT STAY (planner, 2026-12-05:
+// MBM orders handed to GSL — order row on production unit 16, in no Orders
+// list — whose strips no board showed). The server marks them on the load
+// (server/barUnit.mjs → raw.offBoard); they leave when the board is opened,
+// the same way as the strips of gone orders. A strip with sewing output stays
+// (red dashed) — the planner closes it.
+// ---------------------------------------------------------------------------
+let lastOffBoard = { removed : 0, qty : 0, orders : [], kept : [] };
+function removeOffBoardBars(s) {
+    const out = { removed : 0, qty : 0, orders : [], kept : [] };
+    if (!s || whatIfActive.value || boardFrozenNow() || apBusy.value) return out;
+    lastOffBoard = out;
+    const drop = [];
+    for (const ev of s.eventStore.records) {
+        const raw = ev.data?.raw;
+        if (!raw?.offBoard || raw.stage) continue;
+        const dbId = Number(String(ev.id).slice(3));
+        if (!String(ev.id).startsWith('db-') || !(dbId > 0)) continue;
+        const made = memberMade(raw);
+        if (made > 0) out.kept.push({ id : String(ev.id), order : raw.mbmOrder || ev.name, made });
+        else drop.push({ ev, raw, dbId, why : 'offboard', order : raw.mbmOrder });
+    }
+    if (drop.length) {
+        takeStripsOff(s, drop, 'strips of orders produced outside MBM / CEIL / AQL', out);
+        toast(`${out.removed} strip(s) of ${out.orders.length} order(s) produced outside MBM / CEIL / AQL (GSL, in no Orders list) were taken off the board — ${fmtQty(out.qty)} pcs: ${out.orders.slice(0, 5).map(o => o.order).join(', ')}${out.orders.length > 5 ? ` … +${out.orders.length - 5} more` : ''}. Undo takes it back; Save keeps it`, 'ok');
+    }
+    if (out.kept.length) toast(`${out.kept.length} strip(s) of such orders have sewing output and stay on the board (red dashed) — close them yourself: ${[...new Set(out.kept.map(k => k.order))].slice(0, 4).join(', ')}`, 'warn');
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -17121,7 +17168,7 @@ function spreadHoldRows(s) {
     let moved = 0;
     for (const row of rows) {
         // (a bar the planner parked by hand stays on the row they chose — lower lane)
-        const bars = barsOnLine(s, row.id).filter(ev => ev.data?.raw && !ev.data.raw.stage && !ev.data.raw.holdManual)
+        const bars = barsOnLine(s, row.id).filter(ev => ev.data?.raw && !ev.data.raw.stage && !ev.data.raw.holdManual && !ev.data.raw.offBoard)
             .sort((a, b) => (a.startDate - b.startDate) || String(a.id).localeCompare(String(b.id)));
         for (const ev of bars) {
             const to = pickHoldId(s, ev.startDate, ev.endDate, { exclude : ev, current : row.id });
@@ -17439,7 +17486,7 @@ onMounted(() => {
     };
 
     // Dev-console access for diagnostics
-    window.__mbm = { prof, syncOpts, autoPlan : autoPlanUnitBoard, save : () => saveToDb(), apiBase : () => API_BASE, settle : scheduleBoardSettle, pendingChanges : () => collectPendingChanges(getInstance()), boardState : () => snapshotBoardState(getInstance()), pickUp, placeCarried, cancelCarry, carried, uiHooks, carryDurOnLine, computeCarryPreview, runPlan : (o = {}) => runLiveOrderPlan(getInstance(), o), barDayQty, showDayPlanChips, clearDayPlanChips, resizeBars, snapSelectedToDayStart, boardReadOnly, boardLockHolder, syncBoardLock, groupMembersOf, consolidate, whatIfView, whatIfActive, applyLineHourRanges, apLockWindow, apGuard : () => apLockGuard, apReview : () => apReview.value, apPlanNotes : () => apPlanNotes.value, loadDiff : () => loadDiffFromDb(getInstance()), saveCheck : () => verifySavedPlan(getInstance()), applyStored : rows => applyStoredPositions(getInstance(), rows), apHorizon, confirmCompletion : () => lastConfirmCompletion, replaceProjections : (o = {}) => replaceProjectionsWithConfirms(getInstance(), o), dedupe : { run : () => dedupeConfirmBars(getInstance()), last : () => lastDedupe }, goneOrders : { run : () => removeGoneOrderBars(getInstance()), last : () => lastGoneOrders }, shortGroups : () => shortConfirmGroups(getInstance()), qtyUpdates : { run : () => applyErpQtyUpdates(getInstance()), last : () => lastQtyUpdate, schedule : () => scheduleQtyUpdates(getInstance()) }, newOrderPlan : { run : () => autoPlanNewOrders(getInstance()), last : () => lastNewOrderPlan }, ordersSummary : () => ordersSummary.value, ordersTile, tileAction, listRows : () => filteredErpOrders.value, rowShares, forecast : { feed : () => sewingFeed, refresh : () => loadSewingActualsForBoard(getInstance()), of : id => getInstance()?.eventStore.getById(id)?.data?.raw?.fc || null, window : FORECAST_WINDOW_DAYS },
+    window.__mbm = { prof, syncOpts, autoPlan : autoPlanUnitBoard, save : () => saveToDb(), apiBase : () => API_BASE, settle : scheduleBoardSettle, pendingChanges : () => collectPendingChanges(getInstance()), boardState : () => snapshotBoardState(getInstance()), pickUp, placeCarried, cancelCarry, carried, uiHooks, carryDurOnLine, computeCarryPreview, runPlan : (o = {}) => runLiveOrderPlan(getInstance(), o), barDayQty, showDayPlanChips, clearDayPlanChips, resizeBars, snapSelectedToDayStart, boardReadOnly, boardLockHolder, syncBoardLock, groupMembersOf, consolidate, whatIfView, whatIfActive, applyLineHourRanges, apLockWindow, apGuard : () => apLockGuard, apReview : () => apReview.value, apPlanNotes : () => apPlanNotes.value, loadDiff : () => loadDiffFromDb(getInstance()), saveCheck : () => verifySavedPlan(getInstance()), applyStored : rows => applyStoredPositions(getInstance(), rows), apHorizon, confirmCompletion : () => lastConfirmCompletion, replaceProjections : (o = {}) => replaceProjectionsWithConfirms(getInstance(), o), dedupe : { run : () => dedupeConfirmBars(getInstance()), last : () => lastDedupe }, goneOrders : { run : () => removeGoneOrderBars(getInstance()), last : () => lastGoneOrders }, offBoard : { run : () => removeOffBoardBars(getInstance()), last : () => lastOffBoard }, shortGroups : () => shortConfirmGroups(getInstance()), qtyUpdates : { run : () => applyErpQtyUpdates(getInstance()), last : () => lastQtyUpdate, schedule : () => scheduleQtyUpdates(getInstance()) }, newOrderPlan : { run : () => autoPlanNewOrders(getInstance()), last : () => lastNewOrderPlan }, ordersSummary : () => ordersSummary.value, ordersTile, tileAction, listRows : () => filteredErpOrders.value, rowShares, forecast : { feed : () => sewingFeed, refresh : () => loadSewingActualsForBoard(getInstance()), of : id => getInstance()?.eventStore.getById(id)?.data?.raw?.fc || null, window : FORECAST_WINDOW_DAYS },
         api : { saveProdUpdatesDb, syncToApi, addStripNoteDb, loadProdUpdatesDb },
         unplanned, orderKeysOf, orderBoardKeys, erpOrderInfo, currentUnitId, enforceSewStartFloor, retireSewnProjections,
         ap  : { open : openAutoPlanAvail, run : runAutoPlanAvail, from : apFrom, to : apTo, lock : apApplyLock, keepStarted : apKeepStarted, busy : apBusy, last : () => apLastRun },
