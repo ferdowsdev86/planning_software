@@ -474,6 +474,7 @@ function formatSaveConfirm(changes) {
         if (ch.type === 'repaired') return `• ${label}: position adjusted (overlap repair) on ${ch.toLine}`;
         if (ch.type === 'dup-removed') return `• ${label}: duplicate of the order (its PO rows were on another bar) removed from ${ch.fromLine}`;
         if (ch.type === 'gone-removed' && ch.why === 'offboard') return `• ${label}: the order is produced outside MBM / CEIL / AQL (GSL, in no Orders list) — strip removed from ${ch.fromLine}`;
+        if (ch.type === 'gone-removed' && ch.why === 'type') return `• ${label}: the order is not a bulk or replenishment order (in no Orders list) — strip removed from ${ch.fromLine}`;
         if (ch.type === 'gone-removed') return `• ${label}: the order is in no Orders list any more (ERP qty 0 / deleted) — strip removed from ${ch.fromLine}`;
         if (ch.type === 'dup-cut') return `• ${label}: duplicate part cut — ${fmtQty(ch.qty)} pcs left on ${ch.toLine}`;
         if (ch.type === 'retuned') return `• ${label}: efficiency changed on ${ch.toLine}`;
@@ -10700,7 +10701,7 @@ async function removeGoneOrderBars(s) {
         }
         takeStripsOff(s, drop.map(({ ev, raw, h }) => ({ ev, raw, dbId : Number(h.id), why : h.gone, order : h.order || raw.mbmOrder })),
             'strips of orders that are in no Orders list', out);
-        toast(`${out.removed} strip(s) of ${out.orders.length} order(s) that are in no Orders list any more (ERP qty 0 / deleted) were taken off the board — ${fmtQty(out.qty)} pcs: ${out.orders.slice(0, 5).map(o => o.order).join(', ')}${out.orders.length > 5 ? ` … +${out.orders.length - 5} more` : ''}. Undo takes it back; Save keeps it`, 'ok');
+        toast(`${out.removed} strip(s) of ${out.orders.length} order(s) that are in no Orders list any more (ERP qty 0 / deleted / not bulk or replenishment) were taken off the board — ${fmtQty(out.qty)} pcs: ${out.orders.slice(0, 5).map(o => o.order).join(', ')}${out.orders.length > 5 ? ` … +${out.orders.length - 5} more` : ''}. Undo takes it back; Save keeps it`, 'ok');
         if (out.kept.length) toast(`${out.kept.length} strip(s) of such orders have sewing output and stay on the board (red dashed) — close them yourself: ${[...new Set(out.kept.map(k => k.order))].slice(0, 4).join(', ')}`, 'warn');
         return out;
     }

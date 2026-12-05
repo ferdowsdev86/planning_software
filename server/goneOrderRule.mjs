@@ -10,7 +10,10 @@
 //     order any more: order quantity 0, or a sample / sample courier / 2nd
 //     quality order (erpOrderOk — the Orders list's own test);
 //   · 'unknown' — the order code is neither in the ERP nor in the OS system
-//     (a deleted GSL order, an order entered again under a new number).
+//     (a deleted GSL order, an order entered again under a new number);
+//   · 'type' — the order is not a bulk or replenishment order (a GSL order:
+//     its MBM order's type), so the list does not show it (orderSources.mjs,
+//     planner, 2026-12-05: "from the board as well").
 // NOT gone: an order whose PO or colour left the ERP while the order itself
 // is still there (the planner decides — the strip stays flagged), an order
 // the OS system still holds under either of its codes, and anything a failed
@@ -29,9 +32,11 @@
  *        mr_order_code of its active orders); null = the lookup failed
  * @param {number} o.osTotal  active orders in the OS system (0 = the table is
  *        being re-loaded: nothing is "unknown" then)
- * @returns {Map<string,'dropped'|'unknown'>}
+ * @param {Map<string,boolean>|null} o.types  order code (MBM or GSL) → its type
+ *        is one the Orders list shows; a code not in the map is not judged
+ * @returns {Map<string,'dropped'|'unknown'|'type'>}
  */
-export function goneOrders(codes, { erp = null, os = null, osTotal = 0 } = {}) {
+export function goneOrders(codes, { erp = null, os = null, osTotal = 0, types = null } = {}) {
     const out = new Map();
     // an ERP lookup that failed or found NONE of the board's orders proves nothing
     if (!(erp instanceof Map) || !erp.size) return out;
@@ -39,14 +44,16 @@ export function goneOrders(codes, { erp = null, os = null, osTotal = 0 } = {}) {
     for (const raw of codes || []) {
         const c = String(raw || '').trim();
         if (!c || out.has(c)) continue;
-        if (os instanceof Set && os.has(c)) continue;          // the OS system holds it
-        if (erp.has(c)) { if (!erp.get(c) && os instanceof Set) out.set(c, 'dropped'); continue; }
-        if (osOk) out.set(c, 'unknown');
+        const held = os instanceof Set && os.has(c);           // the OS system holds it
+        if (!held && os instanceof Set && erp.has(c) && !erp.get(c)) out.set(c, 'dropped');
+        else if (types instanceof Map && types.get(c) === false) out.set(c, 'type');
+        else if (!held && !erp.has(c) && osOk) out.set(c, 'unknown');
     }
     return out;
 }
 
 export const GONE_REASON = {
     dropped : 'order dropped in ERP (qty 0) or sample / 2nd quality',
-    unknown : 'order no longer in ERP / OS (deleted or entered under a new number)'
+    unknown : 'order no longer in ERP / OS (deleted or entered under a new number)',
+    type    : 'order type is not bulk / replenishment — it is in no Orders list'
 };

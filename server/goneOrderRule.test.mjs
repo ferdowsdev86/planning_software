@@ -36,3 +36,18 @@ test('blank codes are never judged, a code is judged once', () => {
     const g = goneOrders(['', null, ' 27H1LEV201 ', '27H1LEV201'], { erp, os, osTotal : 5 });
     assert.deepEqual([...g], [['27H1LEV201', 'dropped']]);
 });
+
+test('an order that is not bulk or replenishment is gone — MBM or GSL, held by OS or not', () => {
+    const erp = new Map([['27H1LEV350', true], ['26SPJCP104', true], ['MBM-OS', true], ['ZERO', false]]);
+    const os = new Set(['MBM-OS', 'GSL-1', 'GSL-2']);
+    const types = new Map([['27H1LEV350', false], ['26SPJCP104', true], ['MBM-OS', false], ['GSL-1', false], ['GSL-2', true], ['ZERO', false]]);
+    const g = goneOrders(['27H1LEV350', '26SPJCP104', 'MBM-OS', 'GSL-1', 'GSL-2', 'ZERO'], { erp, os, osTotal : 9, types });
+    assert.deepEqual([...g], [['27H1LEV350', 'type'], ['MBM-OS', 'type'], ['GSL-1', 'type'], ['ZERO', 'dropped']]);
+});
+
+test('no type lookup, or a code it does not know, removes nothing', () => {
+    const erp = new Map([['A', true]]);
+    assert.equal(goneOrders(['A'], { erp, os : new Set(), osTotal : 1 }).size, 0);
+    assert.equal(goneOrders(['A'], { erp, os : new Set(), osTotal : 1, types : new Map() }).size, 0);
+    assert.equal(goneOrders(['A'], { erp : null, os : new Set(), osTotal : 1, types : new Map([['A', false]]) }).size, 0);
+});

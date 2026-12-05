@@ -2630,13 +2630,13 @@ async function findHiddenEvents(conn) {
     // to the OS system, produced outside MBM / CEIL / AQL, or lost to their
     // twin in the other source) — their bars go as well
     const notSource = new Set();
-    // order code → 'dropped' | 'unknown': the ORDER is in no Orders list
+    // order code → 'dropped' | 'unknown' | 'type': the ORDER is in no Orders list
     let gone = new Map();
     if (allCodes.length) {
         try {
             const ph = allCodes.map(() => '?').join(',');
             const [erp] = await conn.query(
-                `SELECT order_code, MAX(${erpOrderOk('')}) AS ok, MAX(${mrSourceOkSql('')}) AS src_ok FROM \`${ERP_DB}\`.mr_order_entry WHERE order_code IN (${ph}) GROUP BY order_code`, allCodes);
+                `SELECT order_code, MAX(${erpOrderOk('')}) AS ok, MAX(${mrSourceOkSql('')}) AS src_ok, MAX(${listTypeOkSql('')}) AS type_ok FROM \`${ERP_DB}\`.mr_order_entry WHERE order_code IN (${ph}) GROUP BY order_code`, allCodes);
             for (const r of erp) {
                 if (!Number(r.ok)) notProd.add(r.order_code);
                 else if (ORDER_SOURCE_RETIRE && !Number(r.src_ok)) notSource.add(r.order_code);
@@ -2655,7 +2655,13 @@ async function findHiddenEvents(conn) {
                       WHERE status = 1 AND (os_order_code IN (${ph}) OR mr_order_code IN (${ph}))`, [...allCodes, ...allCodes]);
                 const [[osAny]] = await conn.query(`SELECT COUNT(*) AS n FROM \`${OS_DB}\`.os_orders WHERE status = 1`);
                 const osSet = new Set(osHit.flatMap(r => [r.os_order_code, r.mr_order_code]).filter(Boolean).map(String));
-                gone = goneOrders(allCodes, { erp : new Map(erp.map(r => [String(r.order_code), !!Number(r.ok)])), os : osSet, osTotal : Number(osAny.n) || 0 });
+                // a GSL order has the type of its MBM order (orderSources.mjs)
+                const [osType] = await conn.query(
+                    `SELECT o.os_order_code AS order_code, MAX(${listTypeOkSql('m')}) AS type_ok FROM \`${OS_DB}\`.os_orders o
+                       JOIN \`${ERP_DB}\`.mr_order_entry m ON m.order_id = o.mr_order_id AND m.order_code = o.mr_order_code
+                      WHERE o.status = 1 AND o.os_order_code IN (${ph}) GROUP BY o.os_order_code`, allCodes);
+                gone = goneOrders(allCodes, { erp : new Map(erp.map(r => [String(r.order_code), !!Number(r.ok)])), os : osSet, osTotal : Number(osAny.n) || 0,
+                    types : new Map([...osType, ...erp].map(r => [String(r.order_code), !!Number(r.type_ok)])) });
             }
             catch (e) { console.warn(`[board-hygiene] gone-order lookup skipped: ${e.message}`); }
             if (projCodes.length) {
