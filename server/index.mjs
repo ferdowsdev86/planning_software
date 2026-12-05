@@ -16,11 +16,12 @@ import { buildBarHistory } from './barHistory.mjs';
 import { resolveEffectivePcd, projectedEligibility } from './pcdService.mjs';
 import { simulateAllocation, pickCurve } from './planAllocation.mjs';
 import { buildCalendar, simulateBar, prevRunKey } from './prodDayBars.mjs';
+import { goneOrders, GONE_REASON } from './goneOrderRule.mjs';
 import { lockBeat } from './boardLockRule.mjs';
 import { mrSourceOkSql, mrSourceOkRow, sqlNotIn, pickSourceWinners, osPoColorQtySql, osColorKeySql } from './orderSources.mjs';
 import { osPlannedByPo, takeFromMrRows } from './osTwin.mjs';
-
 import { listCeilingOf, isGslCode } from './listCeiling.mjs';
+
 const {
     DB_HOST = '10.135.50.27',
     DB_PORT = '3336',
@@ -421,7 +422,6 @@ async function osTakenOfMrRows(rows) {
         sewn : Number(sew.get(Number(r.id))?.sewn) || 0 })), planned);
 }
 
-// A confirm bar stands for PO rows (its anchor row, or the rows of its colour
 // What the Orders list holds of every bar's order (listCeiling.mjs): sets
 // e.list_qty / e.list_gsl, and e.os_dead on a bar that still holds rows of a
 // GSL order gone from the OS system (such bars give first)
@@ -480,6 +480,7 @@ async function attachListCeiling(events) {
     }
 }
 
+// A confirm bar stands for PO rows (its anchor row, or the rows of its colour
 // group in notes.idList); several bars — the pieces of a split order — share
 // one anchor. Every bar gets the quantity those rows hold NOW (group_qty, ERP
 // qty) and the plan quantity of pieces that left the board with production on
@@ -844,9 +845,9 @@ app.get(`${BASE}/projects/:id/scheduler-data`, async (req, res) => {
             catch (e) { console.warn(`[scheduler-data] group totals skipped: ${e.message}`); }
             try { await attachProjectionTotals(events); }
             catch (e) { console.warn(`[scheduler-data] projection totals skipped: ${e.message}`); }
-        }
             try { await attachListCeiling(events); }
             catch (e) { console.warn(`[scheduler-data] list ceiling skipped: ${e.message}`); }
+        }
 
         // ERP labels for the bars on this board (Item / Buyer colour modes)
         const [erpByOrder, buyerShort] = whatIf?.frozen
@@ -915,6 +916,18 @@ function unplannedQuery(unitId, limit, offset, loserCodes = []) {
     const sf   = `AND ${planningRowSourceOkSql('planning_orders')}
               AND NOT EXISTS (SELECT 1 FROM \`${ERP_DB}\`.mr_order_entry noe
                                WHERE noe.order_code = planning_orders.order_code AND NOT (${erpOrderOk('noe')}))`
+        // …nor a row of an order that is in NEITHER the ERP nor the OS system
+        // any more (goneOrderRule.mjs 'unknown': a deleted GSL order — the
+        // sync keeps its rows, never deletes). The board takes such an order's
+        // strips off; offered here, its rows were planned again at once
+        // (sandbox 2026-12-05: GSL-251330 back on the Holding Row after Save).
+        // An empty OS table (a re-load in progress) proves nothing.
+        + `
+              AND (planning_orders.order_code IS NULL OR planning_orders.order_code = ''
+                   OR EXISTS (SELECT 1 FROM \`${ERP_DB}\`.mr_order_entry koe WHERE koe.order_code = planning_orders.order_code)
+                   OR EXISTS (SELECT 1 FROM \`${OS_DB}\`.os_orders kos WHERE kos.status = 1
+                               AND (kos.os_order_code = planning_orders.order_code OR kos.mr_order_code = planning_orders.order_code))
+                   OR NOT EXISTS (SELECT 1 FROM \`${OS_DB}\`.os_orders kz WHERE kz.status = 1))`
         + (codes.length ? ` AND (order_code IS NULL OR order_code NOT IN (${codes.map(c => pool.escape(c)).join(',')}))` : '');
     const uf   = (unitId ? 'AND COALESCE(prod_unit, unit_id) = ?' : '') + `\n              ${sf}`;
     const base = unitId ? [unitId] : [];
@@ -2513,6 +2526,8 @@ async function findHiddenEvents(conn) {
     // to the OS system, produced outside MBM / CEIL / AQL, or lost to their
     // twin in the other source) — their bars go as well
     const notSource = new Set();
+    // order code → 'dropped' | 'unknown': the ORDER is in no Orders list
+    let gone = new Map();
     if (allCodes.length) {
         try {
             const ph = allCodes.map(() => '?').join(',');
@@ -2527,6 +2542,18 @@ async function findHiddenEvents(conn) {
                 for (const c of [...losers.mrCodes, ...losers.osCodes]) notSource.add(c);
             }
             const erpSet = new Set(erp.map(r => r.order_code));
+            // …and the orders that are in NO Orders list any more (goneOrderRule.mjs):
+            // dropped in the ERP, or in neither the ERP nor the OS system —
+            // their strips leave the board when it is opened (planner, 2026-12-05)
+            try {
+                const [osHit] = await conn.query(
+                    `SELECT os_order_code, mr_order_code FROM \`${OS_DB}\`.os_orders
+                      WHERE status = 1 AND (os_order_code IN (${ph}) OR mr_order_code IN (${ph}))`, [...allCodes, ...allCodes]);
+                const [[osAny]] = await conn.query(`SELECT COUNT(*) AS n FROM \`${OS_DB}\`.os_orders WHERE status = 1`);
+                const osSet = new Set(osHit.flatMap(r => [r.os_order_code, r.mr_order_code]).filter(Boolean).map(String));
+                gone = goneOrders(allCodes, { erp : new Map(erp.map(r => [String(r.order_code), !!Number(r.ok)])), os : osSet, osTotal : Number(osAny.n) || 0 });
+            }
+            catch (e) { console.warn(`[board-hygiene] gone-order lookup skipped: ${e.message}`); }
             if (projCodes.length) {
                 const ph2 = projCodes.map(() => '?').join(',');
                 const [os] = await conn.query(
@@ -2560,13 +2587,18 @@ async function findHiddenEvents(conn) {
         else if (code && notProd.has(code)) reason = 'order dropped in ERP (qty 0) or sample / 2nd quality';
         else if (code && notSource.has(code)) reason = 'order source no longer qualifies (handed to OS, outside MBM / CEIL / AQL, or kept from its other source)';
         else if (e.planning_order_id != null && e.o_id == null) reason = 'order row no longer exists';
+        else if (e.o_id != null && code && gone.get(code) === 'unknown') reason = GONE_REASON.unknown;
         else if (e.o_id != null && (e.o_status === 'cancelled' || Number(e.o_stale))) reason = 'PO / colour no longer in ERP — row kept, bar stays until you remove it';
         else if (e.planning_order_id == null && code && known && !known.has(code)) reason = 'order unknown to ERP';
         else if (e.o_id != null && e.line_unit != null && e.order_unit != null
             && Number(e.order_unit) !== Number(e.line_unit) && unitRuleOn(e.line_unit)) {
             reason = `order moved to production unit ${e.order_unit} (line belongs to unit ${e.line_unit})`;
         }
-        if (reason) hidden.push({ ...e, order_code : code, reason });
+        // the ORDER itself is gone from every Orders list (not merely a PO or
+        // a colour of it): the board takes its strips off when it is opened
+        const goneWhy = (code && gone.get(code)) || null;
+        if (!reason && goneWhy) reason = GONE_REASON[goneWhy];
+        if (reason) hidden.push({ ...e, order_code : code, reason, gone : goneWhy });
     }
     return hidden;
 }
@@ -3007,7 +3039,9 @@ app.get(`${BASE}/board-hygiene`, async (req, res) => {
         const hidden = await findHiddenEvents(pool);
         res.json({ success : true, count : hidden.length,
             hidden : hidden.map(e => ({ id : e.id, order : e.order_code, eventCode : e.event_code, line : e.resource_name,
-                start : e.start_date, end : e.end_date, qty : Number(e.planned_quantity) || 0, reason : e.reason })) });
+                start : e.start_date, end : e.end_date, qty : Number(e.planned_quantity) || 0, reason : e.reason,
+                // 'dropped' | 'unknown' — the order is in no Orders list (goneOrderRule.mjs)
+                gone : e.gone || null })) });
     }
     catch (e) { res.status(500).json({ success : false, error : e.message }); }
 });
