@@ -131,17 +131,24 @@ function buildBoardResources(sewing, stages, effUnitId, effUnitName, holding = n
     const firstLine = sewing[0];
     const unit = firstLine?.unit || effUnitName || unitLabel(effUnitId) || 'AQL';
     const floor = firstLine?.floor || 'F1';
-    // Holding Row capacity set in Setup → Line eff & hours (else the row
-    // shows the sum of the lines)
-    const hMp  = Number(holding?.manpower) || 0;
-    const hEff = Number(holding?.eff) || 0;
-    const hHrs = Number(holding?.hours) || 0;
+    // RULE (planner, 2026-12-05): every Holding Row has the capacity of the
+    // unit's LINE 1 (its first sewing line — Line 01 / MBM Line 01+02 / CEIL
+    // Line 01: manpower, efficiency, hours), so a parked strip is as long as it
+    // would be on a line. The hidden HOLD-<unit> row (Setup → Line eff & hours
+    // used to set its own figure — MBM's held 1,317 manpower, the sum of its
+    // lines) only counts when the board has no line at all.
+    const l1 = firstLine && Number(firstLine.manpower) > 0 ? firstLine : null;
+    const hMp  = l1 ? Number(l1.manpower) || 0 : Number(holding?.manpower) || 0;
+    const hEff = l1 ? Number(l1.eff) || 0 : Number(holding?.eff) || 0;
+    const hHrs = l1 ? Number(l1.hours) || 10 : Number(holding?.hours) || 0;
+    const hMc  = l1 ? Number(l1.machines) || 0 : Number(holding?.machines) || 0;
     const holdRow = (id, name, fl, holdFloor) => ({
         id, name,
         unit, floor : fl, holdFloor,
-        manpower : hMp, machines : Number(holding?.machines) || 0, eff : hEff, hours : hHrs || undefined,
+        manpower : hMp, machines : hMc, eff : hEff, hours : hHrs || undefined,
         availMin : Math.round(hMp * hHrs * 60 * hEff / 100),
-        capSet   : !!holding,
+        capSet   : !!(l1 || holding),
+        capFrom  : l1 ? (l1.name || 'Line 1') : null,     // the line the capacity follows
         holdingRow : true, cls : 'mb-hold-row'
     });
     // One Holding Row per floor, at the start of that floor's lines (a

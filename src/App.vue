@@ -8371,14 +8371,16 @@ function openLineEffForm() {
         toast('Open a planning board first — lines load from the board', 'warn');
         return;
     }
-    // Holding Row: its saved capacity, or the line totals as a starting point
+    // Holding Row: the capacity of the unit's line 1 (planner, 2026-12-05) —
+    // shown, not edited; it follows the first line's figures below
     const hold = s.resourceStore.records.find(r => r.data?.holdingRow);
     const hd = hold?.data || {};
     holdEffRow.value = hold ? {
         name     : hd.name || 'Holding Row',
-        manpower : hd.capSet ? Number(hd.manpower) || 0 : rows.reduce((a, r) => a + r.manpower, 0),
-        eff      : hd.capSet ? Number(hd.eff) || 0 : Math.round(rows.reduce((a, r) => a + r.eff, 0) / rows.length),
-        hours    : hd.capSet ? Number(hd.hours) || 10 : Math.max(...rows.map(r => r.hours))
+        from     : hd.capFrom || rows[0]?.name || 'Line 1',
+        manpower : Number(hd.manpower) || rows[0]?.manpower || 0,
+        eff      : Number(hd.eff) || rows[0]?.eff || 0,
+        hours    : Number(hd.hours) || rows[0]?.hours || 10
     } : null;
     lineEffRows.value = rows;
     lineEffOpen.value = true;
@@ -8393,24 +8395,20 @@ async function saveLineEffForm() {
         row.manpower = Math.max(1, Math.min(1000, Number(row.manpower) || 1));
         updates.push({ resourceId : row.dbId, eff : row.eff, hours : row.hours, manpower : row.manpower });
     }
-    const h = holdEffRow.value;
-    if (h) {
-        h.eff      = Math.max(1, Math.min(200, Number(h.eff) || 0));
-        h.hours    = Math.max(1, Math.min(24, Number(h.hours) || 10));
-        h.manpower = Math.max(0, Math.min(5000, Number(h.manpower) || 0));
-    }
     lineEffSaving.value = true;
     try {
         await saveLineEfficiencyDb(updates);
-        if (h) {
-            await saveHoldingCapacityDb(currentUnitId.value || currentBoard.value?.unitId || 3, h);
-            // the unit's Holding Row capacity applies to every floor's row
+        // every Holding Row of the unit follows LINE 1's capacity (planner,
+        // 2026-12-05) — the first line's figures as just saved
+        const l1 = lineEffRows.value[0];
+        if (l1) {
             for (const hold of (s?.resourceStore.records || []).filter(r => r.data?.holdingRow)) {
                 hold.set({
-                    manpower : h.manpower, eff : h.eff, hours : h.hours, capSet : true,
-                    availMin : Math.round(h.manpower * h.hours * 60 * h.eff / 100)
+                    manpower : l1.manpower, eff : l1.eff, hours : l1.hours, capSet : true, capFrom : l1.name,
+                    availMin : Math.round(l1.manpower * l1.hours * 60 * l1.eff / 100)
                 });
             }
+            if (holdEffRow.value) Object.assign(holdEffRow.value, { from : l1.name, manpower : l1.manpower, eff : l1.eff, hours : l1.hours });
         }
         // Apply to the live board, fallback line table and profile _Default
         for (const row of lineEffRows.value) {
@@ -8444,7 +8442,7 @@ async function saveLineEffForm() {
         recalcCapacity(s);
         s?.refreshWithTransition?.();
         s?.refreshRows?.();
-        toast(`Line efficiency & hours saved for ${updates.length} line(s)${h ? ' + Holding Row capacity' : ''}`, 'ok');
+        toast(`Line efficiency & hours saved for ${updates.length} line(s)${lineEffRows.value[0] ? ` — the Holding Rows follow ${lineEffRows.value[0].name}` : ''}`, 'ok');
         lineEffOpen.value = false;
     }
     catch (e) {
@@ -20886,11 +20884,11 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             </tr>
                         </thead>
                         <tbody>
-                            <tr v-if="holdEffRow" class="ef-hold-row" title="Holding Row capacity — its own manpower, efficiency and hours (not a sewing line)">
-                                <td><b>{{ holdEffRow.name }}</b></td>
-                                <td><input v-model.number="holdEffRow.manpower" type="number" min="0" max="5000" class="cal-in ef-in"></td>
-                                <td><input v-model.number="holdEffRow.eff" type="number" min="1" max="200" class="cal-in ef-in"></td>
-                                <td><input v-model.number="holdEffRow.hours" type="number" min="1" max="24" step="0.5" class="cal-in ef-in"></td>
+                            <tr v-if="holdEffRow" class="ef-hold-row" :title="`Holding Row capacity = ${holdEffRow.from} (line 1 of this unit): its manpower, efficiency and hours — change them on that line below`">
+                                <td><b>{{ holdEffRow.name }}</b> <span class="ls-dim">= {{ holdEffRow.from }}</span></td>
+                                <td><input :value="holdEffRow.manpower" type="number" class="cal-in ef-in" disabled></td>
+                                <td><input :value="holdEffRow.eff" type="number" class="cal-in ef-in" disabled></td>
+                                <td><input :value="holdEffRow.hours" type="number" class="cal-in ef-in" disabled></td>
                                 <td class="od-num"><b>{{ Math.round(holdEffRow.manpower * (holdEffRow.hours || 0) * 60 * (holdEffRow.eff || 0) / 100).toLocaleString() }}</b></td>
                             </tr>
                             <tr v-for="row in lineEffRows" :key="row.dbId">
