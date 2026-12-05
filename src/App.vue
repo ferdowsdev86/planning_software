@@ -21261,7 +21261,8 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             :class="{ 'cal-sel' : lcDlgSel === c.id }"
                             @click="lcDlgSel = c.id"
                         >
-                            📈 {{ c.name }} <span class="lcd-pcts">{{ c.pct.join('% → ') }}%</span>
+                            <span class="lcd-name">📈 {{ c.name }}</span>
+                            <span class="lcd-pcts">{{ c.pct.join('% → ') }}%</span>
                         </div>
                     </div>
                     <div class="st-actions">
@@ -24999,9 +25000,19 @@ body.mb-dq-header .mb-hdr-dq.mb-hdr-dq-off { color : #888; font-weight : normal;
 .ch-sw-less { background : #ffd9d9; }
 
 /* Build up curve dialog (per-bar) */
-.lcd-dialog { width : 480px; max-width : 95vw; }
-.lcd-list div { padding : 7px 10px; cursor : pointer; }
-.lcd-list div:hover { background : #eaf1fb; }
+/* two-class selectors: the generic .cal-dialog / .cal-list / .cal-btn rules are declared later */
+.cal-dialog.lcd-dialog { width : 380px; max-width : 95vw; border-radius : 8px; overflow : hidden; }
+.lcd-dialog .st-body { padding : 10px 12px; }
+.cal-list.lcd-list { height : auto; max-height : 50vh; margin : 6px 0 0; border : 1px solid #c9c5b8; border-radius : 5px; }
+.cal-list.lcd-list div { display : flex; align-items : baseline; gap : 8px; padding : 5px 10px; cursor : pointer; border-bottom : 1px solid #eeece4; }
+.cal-list.lcd-list div:last-child { border-bottom : none; }
+.cal-list.lcd-list div:hover:not(.cal-sel) { background : #eaf1fb; }
+.cal-list.lcd-list .cal-sel .lcd-pcts { color : #dbe6fb; }
+.lcd-name { flex : none; min-width : 74px; white-space : nowrap; }
+.lcd-dialog .st-actions { justify-content : flex-end; gap : 8px; margin-top : 10px; }
+.lcd-dialog .cal-btn.st-btn { width : auto; min-width : 96px; margin : 0; padding : 5px 14px; border : 1px solid #b9b5a8; border-radius : 5px; }
+.lcd-dialog .cal-btn.cal-btn-primary { background : #1b52ad; border-color : #1b52ad; color : #fff; }
+.lcd-dialog .st-hint { line-height : 1.45; }
 
 /* Responsive two-tier date header: never let adjacent labels overlap */
 .fr-sched .b-sch-header-time-axis-cell {
@@ -25234,7 +25245,7 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
     border-radius : 4px; padding : 3px 10px; cursor : pointer; font : inherit; font-size : 12px;
 }
 .ls-kill:hover { background : #c0392b; color : #fff; }
-.lcd-pcts { color : #777; font-size : 11px; margin-left : 8px; }
+.lcd-pcts { color : #777; font-size : 11px; }
 
 /* Planned-schedule rows on learning-curve days */
 .pl-lc td { background : #fff8e8; }
@@ -26380,7 +26391,10 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
     border-bottom : 1px solid #c9c5b8;
 }
 
-.cal-title-btns { margin-left : auto; }
+.cal-title-btns { margin-left : auto; cursor : default; }
+
+/* every popup window is moved over the board by its title bar (dragWindows.mjs) */
+.cal-dialog > .cal-title { cursor : move; user-select : none; }
 
 .cal-x {
     cursor  : pointer;
