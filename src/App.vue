@@ -27,7 +27,7 @@ import { orderErpOpen } from './orderCompleteRule.mjs';
 import { balanceSplits } from './equalOrderService.mjs';
 import { curveLag, consumePlan } from './learningCurveService.mjs';
 import { planQtyChange, orderShares, qtyTol } from './qtyUpdateService.mjs';
-import { planDedupe, uncoveredRows } from './dedupeService.mjs';
+import { planDedupe, uncoveredRows, applyCeiling } from './dedupeService.mjs';
 import { orderLineRows, lineDayRows, prodBaseRef } from './orderLines.mjs';
 import { groupOffBoard, poolOffBoard } from './findOffBoard.mjs';
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
@@ -10139,8 +10139,26 @@ function rememberReplaced(raw, confirm) {
 // A shortfall is quantity an earlier auto-plan run left out — the next Auto
 // plan restores it (blankBoardForAutoPlan); the board says so when it loads.
 function shortConfirmGroups(s) {
+// order code → plan pieces its strips may hold at most (Orders list ceiling)
+function listRoomByCode(s) {
+    const out = new Map();
+    for (const ev of s?.eventStore?.records || []) {
+        const r = ev.data?.raw;
+        if (!r || r.stage || r.listQty == null) continue;
+        out.set(String(r.mbmOrder || '').trim(), planQtyOf(Math.max(0, Number(r.listQty) - (Number(r.listGsl) || 0))));
+    }
+    return out;
+}
+
     const by = new Map();
     for (const ev of s?.eventStore?.records || []) {
+    // what an order with a list ceiling may still take
+    const room = listRoomByCode(s);
+    for (const ev of s?.eventStore?.records || []) {
+        const r = ev.data?.raw;
+        const code = String(r?.mbmOrder || '').trim();
+        if (r && !r.stage && room.has(code)) room.set(code, room.get(code) - (Number(r.qty) || 0));
+    }
         const r = ev.data?.raw;
         if (!r || r.stage || !(Number(r.groupQty) > 0) || r.orderType === 'projection' || String(r.eventCode || '').startsWith('ev-proj')) continue;
         const id = String(r.id || '');
@@ -10152,7 +10170,9 @@ function shortConfirmGroups(s) {
     }
     const out = [];
     for (const g of by.values()) {
-        const missing = planQtyOf(g.rows) - g.done - g.onBoard;
+        let missing = planQtyOf(g.rows) - g.done - g.onBoard;
+        const free = room.get(String(g.order).trim());
+        if (free != null) missing = Math.min(missing, free);
         if (missing > Math.max(10, planQtyOf(g.rows) * 0.01)) out.push({ ...g, missing });
     }
     return out.sort((a, b) => b.missing - a.missing);
@@ -10220,6 +10240,7 @@ function applyErpQtyUpdates(s) {
     const confOnBoard = new Map();   // order code → plan qty on its confirm bars
     const osByCode = new Map();      // order code → ERP pieces its GSL strips carry
     for (const ev of s.eventStore.records) {
+    const listRoom = listRoomByCode(s);
         const r = ev.data?.raw;
         if (Number(r?.osTakenOrder) > 0) osByCode.set(String(r.mbmOrder || '').trim(), Number(r.osTakenOrder));
     }
@@ -10248,7 +10269,10 @@ function applyErpQtyUpdates(s) {
     for (const g of groups.values()) {
         if (g.skip || !(g.erpQty > 0)) continue;
         g.pieces.sort((a, b) => a.ev.startDate - b.ev.startDate);
-        const need = Math.max(0, planQtyOf(Math.max(0, g.erpQty - (osByCode.get(g.code) || 0))) - (confOnBoard.get(g.code) || 0));
+        let need = Math.max(0, planQtyOf(Math.max(0, g.erpQty - (osByCode.get(g.code) || 0))) - (confOnBoard.get(g.code) || 0));
+        // …nor past what the Orders list shows of the order
+        const room = listRoom.get(g.code);
+        if (room != null) need = Math.min(need, Math.max(0, room - (confOnBoard.get(g.code) || 0)));
         if (!(need > 0)) continue;             // the confirm bars carry the order: the swap / the duplicate check decide
         const have = g.pieces.reduce((t, p) => t + (Number(p.raw.qty) || 0), 0);
         if (Math.abs(need - have) <= qtyTol(need)) continue;
@@ -10407,9 +10431,10 @@ function dedupeConfirmBars(s) {
         const lid = lineIdOf(s, ev, idx);
         if (!lid) continue;
         let g = groups.get(code);
-        if (!g) { g = { code : String(raw.mbmOrder).trim(), total : 0, os : 0, bars : [] }; groups.set(code, g); }
+        if (!g) { g = { code : String(raw.mbmOrder).trim(), total : 0, os : 0, list : null, listGsl : 0, bars : [] }; groups.set(code, g); }
         g.os = Math.max(g.os, Number(raw.osTakenOrder) || 0);
         // the order's quantity: the confirm rows behind its bars (NOW), what a
+        if (raw.listQty != null) { g.list = Math.max(g.list ?? 0, Number(raw.listQty) || 0); g.listGsl = Math.max(g.listGsl, Number(raw.listGsl) || 0); }
         // projection bar's order holds in the ERP now (erpQty), what the bars
         // were planned for (fullOrderQty) — the largest, so a stale figure
         // never cuts a bar that is right
@@ -10426,7 +10451,7 @@ function dedupeConfirmBars(s) {
     }
     const factor = planQtyOf(1000) / 1000;
     const todo = [];
-    const asInput = b => ({ key : String(b.ev.id), qty : Number(b.raw.qty) || 0, hold : b.hold, fixed : b.fixed, past : b.past, min : b.min, start : +b.ev.startDate, rows : b.proj ? [] : b.rows });
+    const asInput = b => ({ key : String(b.ev.id), qty : Number(b.raw.qty) || 0, hold : b.hold, fixed : b.fixed, past : b.past, stale : !!b.raw.osDead, min : b.min, start : +b.ev.startDate, rows : b.proj ? [] : b.rows });
     for (const g of groups.values()) {
         const conf = g.bars.filter(b => !b.proj), proj = g.bars.filter(b => b.proj);
         // a lone projection piece with no order figure: its own planned order quantity
@@ -10446,9 +10471,17 @@ function dedupeConfirmBars(s) {
             const confAfter = conf.reduce((t, b) => { const c = planC?.changes.find(x => String(x.key) === String(b.ev.id)); return t + (c ? c.qty : (Number(b.raw.qty) || 0)); }, 0);
             planP = planDedupe({ need : Math.max(0, planQtyOf(total) - confAfter), factor, bars : proj.map(asInput) });
         }
-        const changes = [...(planC?.changes || []), ...(planP?.changes || [])];
-        const left = (planC?.left || 0) + (planP?.left || 0);
-        const excess = (planC?.excess || 0) + (planP?.excess || 0);
+        let changes = [...(planC?.changes || []), ...(planP?.changes || [])];
+        let left = (planC?.left || 0) + (planP?.left || 0);
+        let excess = (planC?.excess || 0) + (planP?.excess || 0);
+        // …and never more than the Orders list shows of the order (planner,
+        // 2026-12-05, 26FAJCP050: list 6,552, board 9,784)
+        if (g.list != null) {
+            const cap = applyCeiling({ need : planQtyOf(Math.max(0, g.list - g.listGsl)), factor, bars : g.bars.map(asInput), changes });
+            changes = cap.changes;
+            excess += cap.excess;
+            left = cap.left;
+        }
         if (excess > 0 || left > 0) {
             (out.detail ||= []).push({ order : g.code, mode : [planC?.mode, planP?.mode].filter(Boolean).join('+'), total, have : g.bars.reduce((t, b) => t + (Number(b.raw.qty) || 0), 0), excess, left,
                 bars : g.bars.map(b => ({ id : String(b.ev.id), typ : b.proj ? 'proj' : 'conf', qty : Number(b.raw.qty) || 0, hold : b.hold, fixed : b.fixed, made : Number(b.raw.made) || 0, progress : Number(b.raw.progress) || 0, status : b.raw.status, rows : b.rows.length, ids : b.ids.length })),

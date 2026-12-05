@@ -40,7 +40,7 @@ export const dupTol = need => Math.max(10, Math.round((Number(need) || 0) * 0.01
 // from 10/11 with 12 pcs made stood beside the rest the Auto plan planned
 // again; the planner merged the two into 1,774 for 867), then the Holding Row
 // bars, then the line bars from the latest start backwards
-const byPriority = (a, b) => (Number(b.past) - Number(a.past)) || (Number(b.hold) - Number(a.hold)) || (b.start - a.start) || String(b.key).localeCompare(String(a.key));
+const byPriority = (a, b) => (Number(!!b.stale) - Number(!!a.stale)) || (Number(b.past) - Number(a.past)) || (Number(b.hold) - Number(a.hold)) || (b.start - a.start) || String(b.key).localeCompare(String(a.key));
 
 /**
  * @param {number} need — plan quantity the whole order may have on the board
@@ -60,7 +60,7 @@ const byPriority = (a, b) => (Number(b.past) - Number(a.past)) || (Number(b.hold
  */
 export function planDedupe({ need, bars = [], factor = 1.03 } = {}) {
     const list = (bars || []).map(b => ({
-        key : b.key, hold : !!b.hold, fixed : !!b.fixed, past : !!b.past && !b.hold,
+        key : b.key, hold : !!b.hold, fixed : !!b.fixed, past : !!b.past && !b.hold, stale : !!b.stale,
         qty : Math.max(0, Math.round(Number(b.qty) || 0)),
         // made pieces: the bar never goes below them, and never away with them
         min : Math.min(Math.max(0, Math.round(Number(b.min) || 0)), Math.max(0, Math.round(Number(b.qty) || 0))),
@@ -155,6 +155,28 @@ export function planDedupe({ need, bars = [], factor = 1.03 } = {}) {
     }
     out.left = cut > out.tol ? cut : 0;
     return out;
+}
+
+/**
+ * The order's strips never hold more than the Orders list shows of it
+ * (listCeiling.mjs): what the duplicate check left over the ceiling comes off
+ * as well, same priority (a deleted GSL order's strips first), never below
+ * what a bar has made.
+ * @param {number} need — plan pieces these bars may hold together
+ * @param {Array} bars — as planDedupe's
+ * @param {Array<{key, qty, rows?}>} changes — the duplicate check's changes
+ * @returns {{changes:Array, excess:number, left:number}}
+ */
+export function applyCeiling({ need = 0, bars = [], changes = [], factor = 1.03 } = {}) {
+    const first = new Map((changes || []).map(c => [String(c.key), c]));
+    const after = (bars || []).map(b => ({ ...b, rows : [], qty : first.has(String(b.key)) ? first.get(String(b.key)).qty : b.qty }))
+        .filter(b => Number(b.qty) > 0);
+    const p = planDedupe({ need, bars : after, factor });
+    for (const c of p.changes) {
+        const prev = first.get(String(c.key));
+        first.set(String(c.key), { key : c.key, qty : c.qty, ...(c.qty && prev?.rows ? { rows : prev.rows } : {}) });
+    }
+    return { changes : [...first.values()], excess : p.excess, left : p.left };
 }
 
 /**

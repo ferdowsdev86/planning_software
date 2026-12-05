@@ -20,6 +20,7 @@ import { lockBeat } from './boardLockRule.mjs';
 import { mrSourceOkSql, mrSourceOkRow, sqlNotIn, pickSourceWinners, osPoColorQtySql, osColorKeySql } from './orderSources.mjs';
 import { osPlannedByPo, takeFromMrRows } from './osTwin.mjs';
 
+import { listCeilingOf, isGslCode } from './listCeiling.mjs';
 const {
     DB_HOST = '10.135.50.27',
     DB_PORT = '3336',
@@ -421,6 +422,64 @@ async function osTakenOfMrRows(rows) {
 }
 
 // A confirm bar stands for PO rows (its anchor row, or the rows of its colour
+// What the Orders list holds of every bar's order (listCeiling.mjs): sets
+// e.list_qty / e.list_gsl, and e.os_dead on a bar that still holds rows of a
+// GSL order gone from the OS system (such bars give first)
+async function attachListCeiling(events) {
+    const noteOf = e => { try { return JSON.parse(e.notes || '{}') || {}; } catch { return {}; } };
+    const codeOf = e => String(e.order_code || (String(e.event_code || '').startsWith('ev-proj:') ? String(e.event_code).slice(8).replace(/-\d{1,2}$/, '') : '')).trim();
+    const codes = [...new Set(events.map(codeOf).filter(Boolean))];
+    if (!codes.length) return;
+    const idsOf = e => { const n = noteOf(e); return [...new Set([e.planning_order_id, ...(Array.isArray(n.idList) ? n.idList : [])].map(Number).filter(i => i > 0))]; };
+    const allIds = [...new Set(events.flatMap(idsOf))];
+    const [osList] = await pool.query(`SELECT os_order_code, mr_order_code, order_qty FROM \`${OS_DB}\`.os_orders
+                                        WHERE status = 1 AND (os_order_code IN (?) OR mr_order_code IN (?))`, [codes, codes]);
+    // an empty OS table (a re-load in progress) must not read as "all deleted"
+    const [[any]] = await pool.query(`SELECT COUNT(*) AS n FROM \`${OS_DB}\`.os_orders WHERE status = 1`);
+    if (!Number(any.n)) return;
+    const osOrders = new Map(osList.map(o => [String(o.os_order_code), { mr : String(o.mr_order_code || ''), qty : Number(o.order_qty) || 0 }]));
+    const [mrList] = await pool.query(`SELECT order_code, MAX(os_status) AS os_status FROM \`${ERP_DB}\`.mr_order_entry WHERE order_code IN (?) GROUP BY order_code`, [codes]);
+    const mrStatus = new Map(mrList.map(m => [String(m.order_code), Number(m.os_status) || 0]));
+    // rows of deleted GSL orders the bars still hold
+    const [osRows] = allIds.length
+        ? await pool.query(`SELECT id, order_code FROM planning_orders WHERE id IN (?) AND erp_po_id LIKE 'os-c-%'`, [allIds])
+        : [[]];
+    const rowCodes = [...new Set(osRows.map(r => String(r.order_code)).filter(isGslCode))];
+    const [aliveList] = rowCodes.length
+        ? await pool.query(`SELECT os_order_code FROM \`${OS_DB}\`.os_orders WHERE status = 1 AND os_order_code IN (?)`, [rowCodes])
+        : [[]];
+    const alive = new Set(aliveList.map(o => String(o.os_order_code)));
+    const deadRows = new Set(osRows.filter(r => isGslCode(r.order_code) && !alive.has(String(r.order_code))).map(r => Number(r.id)));
+    const returnedCodes = [...new Set(events.filter(e => !isGslCode(codeOf(e)) && idsOf(e).some(i => deadRows.has(i))).map(codeOf).filter(Boolean))];
+    const [mrQty] = returnedCodes.length
+        ? await pool.query(`SELECT order_code, SUM(order_quantity) AS qty FROM planning_orders
+                             WHERE order_code IN (?) AND erp_po_id REGEXP '^[0-9]+$' AND planning_status != 'cancelled' GROUP BY order_code`, [returnedCodes])
+        : [[]];
+    const returned = new Map(mrQty.map(r => [String(r.order_code), Number(r.qty) || 0]));
+    // ERP pieces standing on the strips of the MBM orders' GSL orders, any board
+    const twinCodes = [...new Set([...osOrders].filter(([, o]) => codes.includes(o.mr)).map(([g]) => g))];
+    const carried = new Map();
+    if (twinCodes.length) {
+        const [bars] = await pool.query(`SELECT o.order_code, e.notes, e.planned_quantity FROM planning_events e
+                                           JOIN planning_orders o ON o.id = e.planning_order_id
+                                          WHERE o.order_code IN (?) AND e.production_stage = 'sewing' AND e.event_status <> 'cancelled'`, [twinCodes]);
+        for (const b of bars) {
+            const n = noteOf(b);
+            const q = Number(n.baseQty) || Number(n.orderQty) || (Number(b.planned_quantity) || 0) / 1.03;
+            carried.set(String(b.order_code), (carried.get(String(b.order_code)) || 0) + q);
+        }
+    }
+    const memo = new Map();
+    for (const e of events) {
+        const code = codeOf(e);
+        if (!code) continue;
+        if (!memo.has(code)) memo.set(code, listCeilingOf(code, { osOrders, mrStatus, carried, returned }));
+        const cap = memo.get(code);
+        if (cap) { e.list_qty = Math.round(cap.qty); e.list_gsl = Math.round(cap.gsl); }
+        if (idsOf(e).some(i => deadRows.has(i))) e.os_dead = true;
+    }
+}
+
 // group in notes.idList); several bars — the pieces of a split order — share
 // one anchor. Every bar gets the quantity those rows hold NOW (group_qty, ERP
 // qty) and the plan quantity of pieces that left the board with production on
@@ -786,6 +845,8 @@ app.get(`${BASE}/projects/:id/scheduler-data`, async (req, res) => {
             try { await attachProjectionTotals(events); }
             catch (e) { console.warn(`[scheduler-data] projection totals skipped: ${e.message}`); }
         }
+            try { await attachListCeiling(events); }
+            catch (e) { console.warn(`[scheduler-data] list ceiling skipped: ${e.message}`); }
 
         // ERP labels for the bars on this board (Item / Buyer colour modes)
         const [erpByOrder, buyerShort] = whatIf?.frozen

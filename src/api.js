@@ -426,6 +426,12 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
         // ERP pieces of this MBM order that its GSL order's strips carry
         // (server osTwin.mjs) — the MBM strips may not hold them as well
         osTakenOrder : orderId && Number(e.os_taken_order) > 0 ? Number(e.os_taken_order) : undefined,
+        // what the Orders list holds of this order (0 = nothing) and the part
+        // of it on GSL strips — the board never holds more (listCeiling.mjs)
+        listQty : e.list_qty != null ? Number(e.list_qty) : undefined,
+        listGsl : e.list_qty != null ? Number(e.list_gsl) || 0 : undefined,
+        // the bar still holds rows of a GSL order deleted in the OS system
+        osDead  : !!e.os_dead,
         // what the bar's PO rows hold NOW (ERP qty; every piece of a split
         // order carries the same figure) and the plan qty of its pieces that
         // left the board finished — the re-plan restores the difference
