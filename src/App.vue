@@ -30,7 +30,7 @@ import { curveLag, consumePlan } from './learningCurveService.mjs';
 import { planQtyChange, orderShares, qtyTol } from './qtyUpdateService.mjs';
 import { planDedupe, uncoveredRows, applyCeiling } from './dedupeService.mjs';
 import { orderLineRows, lineDayRows, prodBaseRef } from './orderLines.mjs';
-import { groupOffBoard, poolOffBoard } from './findOffBoard.mjs';
+import { groupOffBoard, poolOffBoard, capToList } from './findOffBoard.mjs';
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
 import { splitByDelivery, mergeSameSource } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
@@ -18605,7 +18605,7 @@ function findRowInfo(s, ev) {
     const code = mbmOrderNo(raw.po, raw.mbmOrder);
     const tw = orderTwinOf(code);
     return {
-        id : String(ev.id), rec : ev,
+        id : String(ev.id), rec : ev, code : String(code || '').trim(),
         // MBM order first, the GSL number beside it — the same face as the bar
         order : tw.twin ? `${tw.twin} / ${code}` : code, po : raw.po || '',
         style : tw.twinStyle && tw.twinStyle !== String(raw.style || '') ? `${tw.twinStyle} / ${raw.style || '—'}` : (raw.style || '—'), color : raw.color || '',
@@ -18639,18 +18639,19 @@ function findRowInfo(s, ev) {
 //     rest "Unplanned"
 // These rows stand after the strips, have no line / dates, and Next / Prev
 // walk the strips only.
-const FIND_OFF_LABEL = { complete : '✔ Complete', part : 'Part sewn', off : 'Not on board', unplanned : 'Unplanned' };
+const FIND_OFF_LABEL = { complete : '✔ Complete', part : 'Part sewn', off : 'Not on board', unplanned : 'Unplanned', sewn : 'ERP sewn' };
 const FIND_OFF_NOTE  = {
     complete  : 'Not on the board any more — sewn (the ERP\'s sewing output covers it). Complete = the output no strip on the board counts',
     part      : 'Not on the board — part of it is sewn (ERP), the rest stands on no strip',
     off       : 'Not on the board and nothing sewn of it — the next Auto plan restores it, or the plan lock keeps it off',
-    unplanned : 'Not planned on the board yet'
+    unplanned : 'Not planned on the board yet',
+    sewn      : 'Sewing output of the order (ERP) that no strip counts — no quantity: the order list holds no more than the strips'
 };
 const findGroupId = raw => (Number(raw.groupQty) > 0 && raw.id && raw.orderType !== 'projection' && !String(raw.eventCode || '').startsWith('ev-proj') ? String(raw.id) : '');
 function findOffRow(id, tpl, qty, done, status) {
     return {
         id, rec : null, off : true, offStatus : status, note : FIND_OFF_NOTE[status] || '',
-        order : tpl.order, po : tpl.po || '', style : tpl.style, color : tpl.color, buyer : tpl.buyer,
+        code : tpl.code || '', order : tpl.order, po : tpl.po || '', style : tpl.style, color : tpl.color, buyer : tpl.buyer,
         qty, line : FIND_OFF_LABEL[status] || 'Not on board', floor : '—', unit : tpl.unit,
         start : null, end : null, ship : tpl.ship || null, completed : false, hold : false,
         orderQty : Number(tpl.orderQty) || 0, fullOrderQty : Number(tpl.fullOrderQty) || 0, done, pos : []
@@ -18698,10 +18699,16 @@ function runFind() {
     }
     const rows = [];
     const groups = new Map();              // confirm group → what its PO rows hold, EVERY strip of it on the board, a matching strip
+    const orders = new Map();              // order code → plan pieces on EVERY strip of it, and what the Orders list holds
     for (const ev of s.eventStore.records) {
         const raw = ev.data?.raw;
         if (!raw || raw.stage) continue;
         const info = findRowInfo(s, ev);
+        const held = orders.get(info.code) || { onBoard : 0, list : null, total : 0 };
+        held.onBoard += info.qty;
+        if (raw.listQty != null) held.list = planQtyOf(Math.max(0, Number(raw.listQty) - (Number(raw.listGsl) || 0)));
+        held.total = Math.max(held.total, Number(raw.orderTotalQty) || 0);
+        orders.set(info.code, held);
         const gid = findGroupId(raw);
         let grp = null;
         if (gid) {
@@ -18759,7 +18766,7 @@ function runFind() {
             if (f.unit && String(unit).toUpperCase() !== String(f.unit).toUpperCase()) continue;
             const p = poolOffBoard({ orderQty : u.orderQty, remaining : u.baseQty, sewn : u.sewn, planQty : planQtyOf });
             const tpl = {
-                order : tw.twin ? `${tw.twin} / ${code}` : code, po : u.po || '',
+                code : String(code || '').trim(), order : tw.twin ? `${tw.twin} / ${code}` : code, po : u.po || '',
                 style : tw.twinStyle && tw.twinStyle !== String(u.style || '') ? `${tw.twinStyle} / ${u.style || '—'}` : (u.style || '—'), color : u.color || '',
                 buyer : tw.twinBuyer && tw.twinBuyer.toUpperCase() !== String(u.buyer || '').toUpperCase() ? `${u.buyer || '—'} / ${tw.twinBuyer}` : (u.buyer || '—'),
                 unit, ship, orderQty : Number(u.orderQty) || 0, fullOrderQty : Number(u.orderQty) || 0
@@ -18767,7 +18774,17 @@ function runFind() {
             if (p.complete)  off.push(findOffRow(`off:${u.id}:c`, tpl, p.complete.qty, p.complete.done, 'complete'));
             if (p.unplanned) off.push(findOffRow(`off:${u.id}:u`, tpl, p.unplanned.qty, 0, 'unplanned'));
         }
-        const rank = { complete : 0, part : 1, off : 2, unplanned : 3 };
+        // never more of an order than the Orders list shows (capToList)
+        const byCode = new Map();
+        for (const r of off) byCode.set(r.code, [...(byCode.get(r.code) || []), r]);
+        off.length = 0;
+        for (const [code, list] of byCode) {
+            const held = orders.get(code);
+            const listPlanQty = held ? (held.list ?? (held.total > 0 ? planQtyOf(held.total) : null)) : null;
+            const kept = capToList({ parts : list.map(r => ({ ...r, status : r.offStatus })), listPlanQty, onBoard : held?.onBoard || 0 });
+            for (const { status, ...r } of kept) off.push({ ...r, offStatus : status, note : FIND_OFF_NOTE[status] || '', line : FIND_OFF_LABEL[status] || 'Not on board' });
+        }
+        const rank = { complete : 0, part : 1, off : 2, unplanned : 3, sewn : 4 };
         off.sort((a, b) => String(a.order).localeCompare(String(b.order), undefined, { numeric : true }) || (rank[a.offStatus] - rank[b.offStatus]) || String(a.color).localeCompare(String(b.color)));
     }
     // the strips first (Next / Prev walk them), the parts off the board after them
@@ -18841,7 +18858,7 @@ function findDragStart(e) {
 }
 const findPanelStyle = computed(() => (findPos.value ? { left : `${findPos.value.x}px`, top : `${findPos.value.y}px`, right : 'auto' } : {}));
 const findLiveCount = computed(() => findResults.value.filter(r => !r.off).length);
-const findOffCount  = computed(() => findResults.value.length - findLiveCount.value);
+const findOffCount  = computed(() => findResults.value.filter(r => r.off && r.offStatus !== 'sewn').length);
 const findTotalQty = computed(() => findResults.value.reduce((a, r) => a + (Number(r.qty) || 0), 0));
 const findTotalDone = computed(() => findResults.value.reduce((a, r) => a + (Number(r.done) || 0), 0));
 // Plan summary (what the matching strips occupy) and order summary (which
@@ -18853,7 +18870,7 @@ const findPlanSummary = computed(() => {
     const lines = new Set(onLine.map(r => r.line));
     const starts = rows.map(r => +r.start).filter(Boolean), ends = rows.map(r => +r.end).filter(Boolean);
     const sum = (list, k = 'qty') => list.reduce((a, r) => a + (Number(r[k]) || 0), 0);
-    const offDone = off.filter(r => r.offStatus === 'complete'), offOpen = off.filter(r => r.offStatus !== 'complete');
+    const offDone = off.filter(r => r.offStatus === 'complete'), offOpen = off.filter(r => r.offStatus !== 'complete' && r.offStatus !== 'sewn');
     return {
         strips : onLine.length + hold.length, qty : findTotalQty.value,
         onLine : onLine.length, onLineQty : onLine.reduce((a, r) => a + r.qty, 0),
@@ -18913,7 +18930,7 @@ function findReportHtml() {
     const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const rows = findResults.value.map((r, i) => `<tr>
 <td style="text-align:right">${i + 1}</td><td>${esc(r.order)}</td><td>${esc(r.po)}</td><td>${esc(r.style)}${r.color ? ' : ' + esc(r.color) : ''}</td>
-<td>${esc(r.buyer)}</td><td style="text-align:right">${fmtQty(r.qty)}</td><td style="text-align:right">${r.done ? fmtQty(r.done) : '—'}</td><td>${r.off ? '—' : esc(r.line)}</td><td>${esc(r.floor)}</td><td>${esc(r.unit)}</td>
+<td>${esc(r.buyer)}</td><td style="text-align:right">${r.offStatus === 'sewn' ? '—' : fmtQty(r.qty)}</td><td style="text-align:right">${r.done ? fmtQty(r.done) : '—'}</td><td>${r.off ? '—' : esc(r.line)}</td><td>${esc(r.floor)}</td><td>${esc(r.unit)}</td>
 <td>${r.off ? '—' : esc(fmtDate(r.start))}</td><td>${r.off ? '—' : esc(fmtDate(r.rec?.endDate))}</td><td>${r.ship ? esc(fmtDate(r.ship)) : '—'}</td><td>${esc(findStatusText(r))}</td></tr>`).join('');
     return `<h2 style="margin:0 0 4px">Find strips — ${esc(currentBoard.value?.name || currentBoard.value?.unitName || 'board')}</h2>
 <div style="margin:0 0 8px;font-size:9pt">${esc(findCriteriaText())} · <b>${findLiveCount.value}</b> strip(s)${findOffCount.value ? ` + <b>${findOffCount.value}</b> row(s) not on the board` : ''} · Plan qty <b>${fmtQty(findTotalQty.value)}</b> · ${esc(new Date().toLocaleString())}</div>
@@ -19313,7 +19330,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                 <td><b>{{ r.order }}</b><span v-if="r.po && r.po !== r.order" class="fnd-po">{{ r.po }}</span></td>
                                 <td>{{ r.style }}<template v-if="r.color"> : {{ r.color }}</template></td>
                                 <td>{{ r.buyer }}</td>
-                                <td class="fnd-num">{{ fmtQty(r.qty) }}</td>
+                                <td class="fnd-num">{{ r.offStatus === 'sewn' ? '—' : fmtQty(r.qty) }}</td>
                                 <td class="fnd-num" :class="{ 'fnd-cq' : r.done > 0 }">{{ r.done ? fmtQty(r.done) : '—' }}</td>
                                 <td v-if="r.off" colspan="3"><span class="fnd-st" :class="`fnd-st-${r.offStatus}`">{{ FIND_OFF_LABEL[r.offStatus] }}</span><span v-if="r.offStatus === 'complete'" class="fnd-st-note">not on board</span></td>
                                 <template v-else>
@@ -23428,6 +23445,7 @@ body {
 .fnd-st-part      { background : #fff3d6; color : #8a5a00; border-color : #e8c97a; }
 .fnd-st-off       { background : #fde8e8; color : #a12626; border-color : #efb0b0; }
 .fnd-st-unplanned { background : #eef1f5; color : #44505e; border-color : #c3ccd6; }
+.fnd-st-sewn      { background : #eef1f5; color : #1b6e3c; border-color : #c3ccd6; }
 .fnd-st-note { margin-left : 5px; font-size : 10.5px; color : #6b7683; }
 .fnd-num { text-align : right; }
 .fnd-po { display : block; font-size : 10px; color : #5b6673; }

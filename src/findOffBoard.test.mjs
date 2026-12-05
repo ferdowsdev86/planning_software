@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { groupOffBoard, poolOffBoard } from './findOffBoard.mjs';
+import { groupOffBoard, poolOffBoard, capToList } from './findOffBoard.mjs';
 
 const planQty = q => (q > 0 ? q + Math.round(q * 0.03) : 0);
 
@@ -46,4 +46,20 @@ test('a pool row: sewn in full → complete, partly sewn → complete + unplanne
     // the rest of a group whose other rows are on a bar: remaining below the quantity, output not known per row
     assert.deepEqual(poolOffBoard({ orderQty : 800, remaining : 300, sewn : 0, planQty }), { complete : { qty : 515, done : 500 }, unplanned : { qty : 309 } });
     assert.deepEqual(poolOffBoard({ orderQty : 0, planQty }), { complete : null, unplanned : null });
+});
+
+test('26SPJCP104: the strips hold the whole list quantity — no further quantity, the output no strip counts stays', () => {
+    // list 10,421 → 10,734 plan pcs, all on two strips; the strips still name 6,321 pcs of a deleted GSL order
+    const g = groupOffBoard({ groupQty : 16742, groupSewn : 3485, strips : [{ qty : 2334, done : 0 }, { qty : 8400, done : 965 }], planQty });
+    assert.deepEqual([g.qty, g.done, g.status], [6510, 2520, 'part']);
+    const out = capToList({ parts : [g], listPlanQty : planQty(10421), onBoard : 10734 });
+    assert.deepEqual(out.map(p => [p.qty, p.done, p.status]), [[0, 2520, 'sewn']]);
+});
+
+test('capToList: a part inside the list stays, one beyond it is cut or goes; unknown list quantity cuts nothing', () => {
+    const parts = [{ qty : 300, done : 300, status : 'complete' }, { qty : 500, done : 0, status : 'unplanned' }, { qty : 200, done : 0, status : 'off' }];
+    assert.deepEqual(capToList({ parts, listPlanQty : 2000, onBoard : 1000 }), parts);
+    assert.deepEqual(capToList({ parts, listPlanQty : 1600, onBoard : 1000 }).map(p => [p.qty, p.status]), [[300, 'complete'], [300, 'unplanned']]);
+    assert.deepEqual(capToList({ parts, listPlanQty : 1003, onBoard : 1000 }).map(p => [p.qty, p.status]), [[0, 'sewn']]);
+    assert.equal(capToList({ parts, listPlanQty : null, onBoard : 1000 }), parts);
 });

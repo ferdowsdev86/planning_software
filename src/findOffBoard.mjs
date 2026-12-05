@@ -82,3 +82,30 @@ export function poolOffBoard({ orderQty, remaining, sewn = 0, planQty } = {}) {
         unplanned : restPlan > 0 ? { qty : restPlan } : null
     };
 }
+
+/**
+ * THE FIND NEVER LISTS MORE OF AN ORDER THAN THE ORDERS LIST SHOWS (planner,
+ * 2026-12-05, 26SPJCP104: Order Qty 10,421, the two strips held all 10,734
+ * plan pieces, yet the find added a 6,510 "Part sewn" row — rows of a deleted
+ * GSL order that the strips still name). The parts off the board of ONE order
+ * are cut to what its strips on the board leave of the list quantity. Sewing
+ * output of a part that goes stays in the find (qty 0, status 'sewn'), so
+ * "Completed" still adds up to the ERP.
+ * @param {object} o
+ * @param {Array<{qty:number, done?:number, status:string}>} o.parts  the order's parts off the board
+ * @param {number|null} o.listPlanQty  plan pieces the list holds of the order (null = not known: no cut)
+ * @param {number} o.onBoard           plan pieces of EVERY strip of the order on the board
+ * @param {number} [o.minQty]          a rest smaller than this is rounding
+ */
+export function capToList({ parts = [], listPlanQty = null, onBoard = 0, minQty = 5 } = {}) {
+    if (listPlanQty == null || !Number.isFinite(Number(listPlanQty))) return parts;
+    let room = Math.max(0, Math.round(num(listPlanQty) - num(onBoard)));
+    const out = [];
+    for (const p of parts) {
+        const take = Math.min(num(p.qty), room);
+        if (take >= num(p.qty)) { out.push(p); room -= take; continue; }
+        if (take >= minQty) { out.push({ ...p, qty : take }); room -= take; continue; }
+        if (num(p.done) > 0) out.push({ ...p, qty : 0, status : 'sewn' });
+    }
+    return out;
+}
