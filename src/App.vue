@@ -16060,6 +16060,9 @@ function boardSnapshotFull(s) {
     return s.eventStore.records.map(ev => ({
         id : ev.id, name : ev.name,
         startDate : new Date(ev.startDate), endDate : new Date(ev.endDate), duration : ev.duration,
+        durationUnit : ev.durationUnit || 'day',
+        // what a bar that has to be added again would otherwise lose
+        percentDone : ev.percentDone ?? 0, draggable : ev.draggable !== false, resizable : ev.resizable,
         resourceId : lineIdOf(s, ev),
         cls : String(ev.data.cls || '').replace(/\bmb-carried-away\b|\bmb-multi-sel\b/g, '').trim(),
         dbId : ev.data.dbId ?? null,
@@ -16092,10 +16095,16 @@ function restoreUndoSnapshot(s, snap) {
         for (const x of snap) {
             let ev = s.eventStore.getById(x.id);
             if (!ev) {
-                // a bar that was removed since (merged / completed on the board)
+                // a bar that was removed since (merged / completed on the board).
+                // manuallyScheduled keeps the span as it was: without it the
+                // engine re-ends the bar from start + duration on the project
+                // calendar (one day later per Friday — an Undo then listed the
+                // strip as rescheduled and Save wrote the moved position)
                 ev = s.eventStore.add({
                     id : x.id, name : x.name, startDate : x.startDate, endDate : x.endDate,
-                    duration : x.duration, cls : x.cls, dbId : x.dbId, raw : cloneData(x.raw)
+                    duration : x.duration, durationUnit : x.durationUnit, manuallyScheduled : true,
+                    percentDone : x.percentDone, draggable : x.draggable, resizable : x.resizable,
+                    cls : x.cls, dbId : x.dbId, raw : cloneData(x.raw)
                 })?.[0];
                 if (ev) assignEventToLine(s, ev, x.resourceId);
                 continue;
