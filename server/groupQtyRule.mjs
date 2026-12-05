@@ -12,9 +12,12 @@
 //     confirm rows are HELD — they are not offered for planning, so nothing
 //     (Auto plan, the new-order pass, a drag from the list) can put them in
 //     the projection's place.
-//   · An order whose confirm strips ALREADY took the projection's place (no
-//     projection strip left) is not undone: its further PO rows are planned
-//     as before — held, they would have nowhere to stand.
+//   · Confirm strips that ALREADY took the projection's place give it back
+//     (planner, 2026-12-05: "bring the projection back"): the board turns
+//     them into projection strips on open (src/projectionRestore.mjs).
+//   · Not an order that is being sewn, or whose strips stand on more than one
+//     unit's board: its confirm strips stay, and its further PO rows are
+//     planned as before — held, they would have nowhere to stand.
 //
 // Pure — the server supplies the quantities and the strips; node-tested.
 // ---------------------------------------------------------------------------
@@ -44,15 +47,21 @@ export function incompleteGroups(rows) {
 
 /**
  * Which incomplete orders keep their confirm rows off the board.
- * @param {Map} incomplete      — incompleteGroups()
- * @param {Set<string>} projStrips    — order codes with a live projection strip
- * @param {Set<string>} confirmStrips — order codes with a live confirm strip
+ * @param {Map} incomplete — incompleteGroups()
+ * @param {Set<string>} projStrips — order codes with a live projection strip
+ * @param {Set<string>} keep — order codes whose confirm strips must stay (sewing
+ *        output, or strips on more than one unit's board)
  * @returns {Set<string>}
  */
-export function heldOrders(incomplete, { projStrips = new Set(), confirmStrips = new Set() } = {}) {
+export function heldOrders(incomplete, { projStrips = new Set(), keep = new Set() } = {}) {
     const out = new Set();
     for (const code of incomplete?.keys() || []) {
-        if (projStrips.has(code) || !confirmStrips.has(code)) out.add(code);
+        if (projStrips.has(code) || !keep.has(code)) out.add(code);
     }
     return out;
+}
+
+/** held orders whose confirm strips become projection strips again */
+export function restoreOrders(held, { confirmStrips = new Set(), keep = new Set() } = {}) {
+    return new Set([...(held || [])].filter(code => confirmStrips.has(code) && !keep.has(code)));
 }

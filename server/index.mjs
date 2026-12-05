@@ -17,9 +17,9 @@ import { resolveEffectivePcd, projectedEligibility } from './pcdService.mjs';
 import { simulateAllocation, pickCurve } from './planAllocation.mjs';
 import { buildCalendar, simulateBar, prevRunKey } from './prodDayBars.mjs';
 import { goneOrders, GONE_REASON } from './goneOrderRule.mjs';
-import { incompleteGroups, heldOrders } from './groupQtyRule.mjs';
+import { incompleteGroups, heldOrders, restoreOrders } from './groupQtyRule.mjs';
 import { barBoardUnit, anchorUnit, rowFitsStrip, offBoardStrips, isBoardUnit, movedOffLine, OFF_BOARD_REASON } from './barUnit.mjs';
-import { findMovedStrips, parkMovedStrips, parkMovedStripsAtomic, stripRowIds } from './unitMove.mjs';
+import { findMovedStrips, parkMovedStrips, parkMovedStripsAtomic, stripRowIds, hasRecordedOutput } from './unitMove.mjs';
 import { lockBeat } from './boardLockRule.mjs';
 import { mrSourceOkSql, mrSourceOkRow, LIST_ORDER_TYPES, listTypeOk, listTypeOkSql, listTypePoolSql, sqlNotIn, pickSourceWinners, osPoColorQtySql, osColorKeySql } from './orderSources.mjs';
 import { osPlannedByPo, takeFromMrRows } from './osTwin.mjs';
@@ -942,30 +942,63 @@ async function groupQtyInfo() {
               WHERE o.order_status NOT IN ('Closed','Inactive') AND o.order_qty > 0 AND o.odd >= ?
               GROUP BY o.os_order_code`, [ERP_CUTOFF]);
         const incomplete = incompleteGroups([...mr, ...os]);
-        if (!incomplete.size) return { incomplete, held : new Set() };
+        if (!incomplete.size) return { incomplete, held : new Set(), restore : new Set() };
         // what stands on the boards for them: projection strips / confirm strips
+        // (a strip swapped in place keeps its 'ev-proj:' code — its anchor, a
+        // PO row, makes it a confirm strip)
         const [strips] = await pool.query(
-            `SELECT o.order_code, e.event_code FROM planning_events e
+            `SELECT e.id, e.event_code, e.planning_order_id, e.notes, e.percent_done, e.event_status,
+                    o.order_code, o.erp_po_id, r.unit_id AS line_unit,
+                    (SELECT SUM(d.prod_qty) FROM day_production_update_plan d WHERE d.event_id = e.id) AS recorded
+               FROM planning_events e
                LEFT JOIN planning_orders o ON o.id = e.planning_order_id
+               LEFT JOIN planning_assignments a ON a.event_id = e.id
+               LEFT JOIN planning_resources r ON r.id = a.resource_id AND r.resource_code NOT LIKE 'HOLD-%'
               WHERE e.event_status <> 'cancelled' AND (e.production_stage IS NULL OR e.production_stage = 'sewing')`);
-        const projStrips = new Set(), confirmStrips = new Set();
+        const projStrips = new Set(), confirmStrips = new Set(), keep = new Set(), units = new Map();
         for (const s of strips) {
             const ec = String(s.event_code || '');
-            if (ec.startsWith('ev-proj:')) projStrips.add(s.order_code || ec.slice(8).replace(/-\d{1,2}$/, ''));
-            else if (s.order_code) confirmStrips.add(s.order_code);
+            const proj = ec.startsWith('ev-proj:') && (!s.planning_order_id || String(s.erp_po_id || '').startsWith('proj-'));
+            const code = s.order_code || (ec.startsWith('ev-proj:') ? ec.slice(8).replace(/-\d{1,2}$/, '') : null);
+            if (!code || !incomplete.has(code)) continue;
+            if (proj) { projStrips.add(code); continue; }
+            confirmStrips.add(code);
+            if (hasRecordedOutput(s)) keep.add(code);
+            let unit = s.line_unit;
+            if (unit == null) { try { unit = JSON.parse(s.notes || '{}')?.unit; } catch { /* legacy notes */ } }
+            if (Number(unit) > 0) (units.get(code) || units.set(code, new Set()).get(code)).add(Number(unit));
         }
-        return { incomplete, held : heldOrders(incomplete, { projStrips, confirmStrips }) };
+        for (const [code, set] of units) if (set.size > 1) keep.add(code);
+        // …and what the ERP shows as sewn of them; a lookup that fails proves
+        // nothing, so those strips stay as they are
+        const ask = [...confirmStrips].filter(c => !keep.has(c));
+        if (ask.length) {
+            try {
+                const [rows] = await pool.query(
+                    `SELECT id, order_code, order_quantity, erp_po_id, prod_unit, unit_id, shipment_date FROM planning_orders
+                      WHERE order_code IN (?) AND (erp_po_id IS NULL OR erp_po_id NOT LIKE 'proj-%')`, [ask]);
+                const sew = await sewingOutputForRows(rows);
+                for (const r of rows) if (Number(sew.get(Number(r.id))?.sewn) > 0) keep.add(r.order_code);
+            }
+            catch (e) {
+                console.warn(`[group-qty] sewing output lookup failed — confirm strips left as they are: ${e.message}`);
+                for (const c of ask) keep.add(c);
+            }
+        }
+        const held = heldOrders(incomplete, { projStrips, keep });
+        return { incomplete, held, restore : restoreOrders(held, { confirmStrips, keep }) };
     }
     catch (e) {
         console.warn(`[group-qty] lookup skipped: ${e.message}`);
-        return { incomplete : new Map(), held : new Set() };
+        return { incomplete : new Map(), held : new Set(), restore : new Set() };
     }
 }
 
 // the flag a list / pool row carries for an order whose group is not complete
 const groupFlag = (info, code) => {
     const g = info.incomplete.get(String(code || '').trim());
-    return g ? { order_qty : g.orderQty, confirmed_qty : g.confirmedQty, state : g.state } : null;
+    return g ? { order_qty : g.orderQty, confirmed_qty : g.confirmedQty, state : g.state,
+        restore : info.restore.has(String(code || '').trim()) || undefined } : null;
 };
 
 // --------------------------------------------------------------------------
@@ -1265,7 +1298,8 @@ async function upsertPlanningEvent(conn, projectId, ev) {
          VALUES (?, ?, ?, ?, 'production', 'sewing', ?, ?, ?, 'day', ?, 0, TRUE, ?, 1, NOW())
          ON DUPLICATE KEY UPDATE
             id = LAST_INSERT_ID(id),
-            planning_order_id = COALESCE(VALUES(planning_order_id), planning_order_id),
+            planning_order_id = IF(VALUES(planning_order_id) IS NULL AND VALUES(event_code) LIKE 'ev-proj:%'
+                                   AND event_status = 'cancelled', NULL, COALESCE(VALUES(planning_order_id), planning_order_id)),
             start_date = COALESCE(VALUES(start_date), start_date),
             end_date = COALESCE(VALUES(end_date), end_date),
             duration = COALESCE(VALUES(duration), duration),

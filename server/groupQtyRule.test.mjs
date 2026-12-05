@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { groupQtyState, incompleteGroups, heldOrders } from './groupQtyRule.mjs';
+import { groupQtyState, incompleteGroups, heldOrders, restoreOrders } from './groupQtyRule.mjs';
 
 test('complete only when the confirm quantity equals the order quantity', () => {
     assert.equal(groupQtyState(1758, 1758), 'complete');
@@ -25,13 +25,17 @@ test('only the incomplete orders are returned, with their quantities', () => {
     ]);
 });
 
-test('confirm rows are held until the group is complete — unless they already took the projection\'s place', () => {
-    const inc = incompleteGroups(['UNPLANNED', 'PROJ', 'BOTH', 'REPLACED'].map(c => ({ order_code : c, order_qty : 100, confirmed : 60 })));
-    const held = heldOrders(inc, { projStrips : new Set(['PROJ', 'BOTH']), confirmStrips : new Set(['BOTH', 'REPLACED', 'COMPLETE']) });
-    assert.deepEqual([...held].sort(), ['BOTH', 'PROJ', 'UNPLANNED']);
+test('confirm rows are held until the group is complete; confirm strips already placed give the projection back', () => {
+    const inc = incompleteGroups(['UNPLANNED', 'PROJ', 'BOTH', 'REPLACED', 'SEWN', 'SEWNBOTH'].map(c => ({ order_code : c, order_qty : 100, confirmed : 60 })));
+    const confirmStrips = new Set(['BOTH', 'REPLACED', 'SEWN', 'SEWNBOTH', 'COMPLETE']);
+    const keep = new Set(['SEWN', 'SEWNBOTH']);
+    const held = heldOrders(inc, { projStrips : new Set(['PROJ', 'BOTH', 'SEWNBOTH']), keep });
+    assert.deepEqual([...held].sort(), ['BOTH', 'PROJ', 'REPLACED', 'SEWNBOTH', 'UNPLANNED']);
+    assert.deepEqual([...restoreOrders(held, { confirmStrips, keep })].sort(), ['BOTH', 'REPLACED']);
 });
 
-test('nothing incomplete holds nothing', () => {
+test('nothing incomplete holds or restores nothing', () => {
     assert.equal(heldOrders(new Map()).size, 0);
     assert.equal(heldOrders(null).size, 0);
+    assert.equal(restoreOrders(null).size, 0);
 });

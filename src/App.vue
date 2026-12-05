@@ -22,6 +22,7 @@ import { deliveryMonthColor, lineOverrideOf, isLineOffDay, clampIntoLineWorkWind
 import { AP_LOCK_DAYS, AP_LOCK_CHOICES, AP_HOLD_SPACE, AP_GROUP_DELIVERY_WINDOW_DAYS, joinsDeliveryGroup, lockWindow, lockHoldReason, overlapsLock, holdReason, remainingToPlan, attributeErpOutput, erpOutputAhead } from './autoPlanRules.mjs';
 import { planAutoV2, AP2_NO_SPACE, scheduleMetrics } from './autoPlanV2.mjs';
 import { boardProduction, lastWorkingDayBefore } from './prodDayRules.mjs';
+import { planRestore, projectionCodes } from './projectionRestore.mjs';
 import { mergeReportRows, poTotals, poKeyOf } from './prodReportRows.mjs';
 import { orderErpOpen } from './orderCompleteRule.mjs';
 import { balanceSplits } from './equalOrderService.mjs';
@@ -473,6 +474,7 @@ function formatSaveConfirm(changes) {
         if (ch.type === 'replaced') return `• ${label}: confirm order replaced its projection on ${ch.toLine}`;
         if (ch.type === 'repaired') return `• ${label}: position adjusted (overlap repair) on ${ch.toLine}`;
         if (ch.type === 'dup-removed') return `• ${label}: duplicate of the order (its PO rows were on another bar) removed from ${ch.fromLine}`;
+        if (ch.type === 'gone-removed' && ch.why === 'restore') return `• ${label}: group quantity not complete — the confirm strip on ${ch.fromLine} gives its place back to the projected order`;
         if (ch.type === 'gone-removed' && ch.why === 'offboard') return `• ${label}: the order is produced outside MBM / CEIL / AQL (GSL, in no Orders list) — strip removed from ${ch.fromLine}`;
         if (ch.type === 'gone-removed' && ch.why === 'type') return `• ${label}: the order is not a bulk or replenishment order (in no Orders list) — strip removed from ${ch.fromLine}`;
         if (ch.type === 'gone-removed') return `• ${label}: the order is in no Orders list any more (ERP qty 0 / deleted) — strip removed from ${ch.fromLine}`;
@@ -10610,6 +10612,12 @@ function scheduleQtyUpdates(s) {
             try { removeOffBoardBars(sb); }
             catch (e) { console.warn('[off-board strips] skipped:', e); }
         }
+        // …and the projections of orders whose group quantity is not complete
+        // return before anything re-sizes or swaps strips
+        if (!qtyUpdateAfterLock) {
+            try { restoreIncompleteProjections(sb); }
+            catch (e) { console.warn('[projection restore] skipped:', e); }
+        }
         let r = null;
         try { r = applyErpQtyUpdates(sb); }
         catch (e) { console.warn('[qty update] not applied:', e); return; }
@@ -10774,6 +10782,137 @@ function removeOffBoardBars(s) {
 }
 
 // ---------------------------------------------------------------------------
+// THE PROJECTION COMES BACK (planner, 2026-12-05): confirm strips stand in
+// the place of an order whose group quantity is not complete — the server
+// marks the order (groupQtyRule.mjs, groupIncomplete.restore: nothing of it
+// sewn, one unit's board). They become projection strips again, in place
+// (src/projectionRestore.mjs); what is not on a line goes to the Holding Row.
+// The board's own edit: one Undo step, listed in the Save dialog, the DB
+// changes only on the planner's Save.
+// ---------------------------------------------------------------------------
+let lastRestore = { orders : [], strips : 0, holdQty : 0 };
+function restoreIncompleteProjections(s) {
+    const out = { orders : [], strips : 0, holdQty : 0 };
+    lastRestore = out;
+    if (!s || whatIfActive.value || boardFrozenNow() || apBusy.value) return out;
+    const idx = buildLineIndex(s);
+    const confirm = new Map(), proj = new Map();
+    for (const ev of s.eventStore.records) {
+        const raw = ev.data?.raw;
+        if (!raw || raw.stage || raw.offBoard) continue;
+        const pid  = String(raw.id || '');
+        const code = String(raw.mbmOrder || '').trim() || (pid.startsWith('proj:') ? pid.slice(5).replace(/-\d{1,2}$/, '') : '');
+        const lid  = lineIdOf(s, ev, idx);
+        if (!code || !lid) continue;
+        const by = orderTypeOf(raw.po, raw.orderType) === 'confirm' ? confirm : proj;
+        (by.get(code) || by.set(code, []).get(code)).push({ ev, raw, lid, hold : isHoldId(lid) });
+    }
+    const todo = [];
+    for (const [code, strips] of confirm) {
+        const pieces = proj.get(code) || [];
+        // the projection the strips return to: its strip on the board, or its
+        // row in the unplanned panel
+        const poolRow = unplanned.value.find(u => u.id === `proj:${code}`);
+        const tpl = pieces.map(p => p.raw).find(r => r.groupIncomplete?.restore) || (poolRow?.groupIncomplete?.restore ? poolRow : null);
+        if (!tpl) continue;
+        if (strips.some(p => memberMade(p.raw) > 0 || p.raw.status === 'completed' || !(Number(String(p.ev.id).slice(3)) > 0))) continue;
+        const smv = Number(tpl.smv) > 0 ? Number(tpl.smv) : Number(strips[0].raw.smv);
+        const orderQty = Number(tpl.groupIncomplete.orderQty) || 0;
+        if (!(smv > 0) || !(orderQty > 0)) continue;
+        todo.push({ code, strips, pieces, tpl, smv, orderQty, poolRow });
+    }
+    if (!todo.length) return out;
+
+    // what each order gets, worked out before anything moves
+    const gone = new Set(todo.flatMap(t => t.strips.map(p => String(p.ev.id))));
+    for (const t of todo) {
+        t.plan = planRestore({
+            strips  : t.strips.map(p => ({ key : String(p.ev.id), line : p.lid, hold : p.hold, start : +p.ev.startDate, end : +p.ev.endDate, qty : Number(p.raw.qty) || 0 })),
+            planQty : planQtyOf(t.orderQty),
+            projQty : t.pieces.reduce((a, p) => a + (Number(p.raw.qty) || 0), 0),
+            between : (lid, from, to) => barsOnLine(s, lid).some(ev => !gone.has(String(ev.id)) && +ev.startDate < to && +ev.endDate > from)
+        });
+    }
+    const used = new Set(s.eventStore.records.map(ev => String(ev.data?.raw?.eventCode || '')));
+    const left = {};
+    takeStripsOff(s, todo.flatMap(t => t.strips.map(p => ({ ev : p.ev, raw : p.raw, dbId : Number(String(p.ev.id).slice(3)), why : 'restore', order : t.code }))),
+        'projected orders brought back', left);
+    const factor = planQtyOf(1000) / 1000;
+    const touched = new Set();
+    for (const { code, strips, pieces, tpl, smv, orderQty, plan, poolRow } of todo) {
+        const news = [...plan.blocks, ...(plan.holdQty > 0 ? [{ line : null, qty : plan.holdQty, keys : [] }] : [])];
+        const codes = projectionCodes(code, used, news.length);
+        const added = [];
+        news.forEach((b, i) => {
+            const eventCode = codes[i];
+            if (!eventCode) return;
+            used.add(eventCode);
+            const src = strips.find(p => String(p.ev.id) === b.keys[0])?.raw;
+            let start, end, dur;
+            if (b.line) {
+                start = new Date(b.start);
+                end   = new Date(b.end);
+                dur   = b.keys.reduce((a, k) => a + (Number(strips.find(p => String(p.ev.id) === k)?.raw.dur) || 0), 0) || elapsedDays(start, end);
+            }
+            else {
+                const ref = strips.find(p => !p.hold) || strips[0];
+                start = clampIntoWorkWindow(new Date(ref.ev.startDate));
+                let days = 5;
+                try { days = Math.max(1, Math.ceil(b.qty / Math.max(1, simulateStrip(s, { ...ref.raw, lc : undefined }, ref.lid, start).dailyTarget))); } catch { /* a nominal span */ }
+                end = endOfWork(start, days);
+                dur = days;
+            }
+            const raw = {
+                id : `proj:${code}`, eventCode, orderType : 'projection', mbmOrder : code, po : '',
+                buyer : tpl.buyer, style : tpl.style, productType : tpl.productType, smv, smvMissing : !!tpl.smvMissing,
+                ship : tpl.ship || null, pcd : tpl.pcd || null, matReady : tpl.matReady || null,
+                unitId : tpl.unitId ?? currentUnitId.value, unitName : tpl.unitName,
+                groupIncomplete : tpl.groupIncomplete, linkedPoCount : tpl.linkedPoCount, erpQty : orderQty,
+                confirmMismatch : { confirmed : tpl.groupIncomplete.confirmedQty, full : orderQty },
+                stripEff : src?.stripEff, planEff : src?.planEff,
+                qty : b.qty, reqMin : Math.round(b.qty * smv), dur, start, end,
+                progress : 0, status : 'draft', parked : !b.line, userPinned : true,
+                holdReason : b.line ? undefined : 'Group quantity not complete — the projected order is back',
+                risk : { score : 0, level : 'low', label : 'On track', reasons : [] }
+            };
+            const evId = `ev-proj:${code}${i || pieces.length ? `-r${i + 1}` : ''}`;
+            const [rec] = s.eventStore.add({ id : s.eventStore.getById(evId) ? `${evId}-${Date.now() % 100000}` : evId,
+                startDate : start, endDate : end, duration : elapsedDays(start, end), durationUnit : 'day', manuallyScheduled : true,
+                name : `${tpl.buyer || ''} | ${code}`, percentDone : 0, draggable : true, resizable : false, raw });
+            if (!rec) return;
+            if (b.line) { assignEventToLine(s, rec, b.line); touched.add(b.line); }
+            else { parkOnHoldRow(s, rec); out.holdQty += b.qty; }
+            added.push({ rec, raw : rec.data.raw });
+        });
+        // every piece carries its share of the order (the shares add up to it)
+        const all = [...pieces.map(p => p.raw), ...added.map(a => a.raw)];
+        let rest = orderQty;
+        all.forEach((r, i) => {
+            const share = i === all.length - 1 ? Math.max(0, rest) : Math.min(rest, Math.round((Number(r.qty) || 0) / factor));
+            rest -= share;
+            r.orderQty = share;
+            r.baseQty  = share;
+            if (all.length > 1) {
+                r.fullOrderQty = orderQty;
+                r.split = { of : `proj:${code}`, part : i + 1, parts : all.length };
+            }
+        });
+        if (poolRow) unplanned.value = unplanned.value.filter(u => u !== poolRow);
+        out.orders.push(code);
+        out.strips += added.length;
+    }
+    invalidateBarsByLine();
+    try { applyLearningCurves(s, { lineIds : [...touched].filter(l => !isHoldId(l)) }); } catch { /* annotation only */ }
+    recalcCapacity(s);
+    markBoardDirty();
+    touchBoardCache(s);
+    s.refreshRows?.();
+    syncOrdersListFromBoard();
+    toast(`${out.orders.length} order(s) whose group quantity is not complete are projected orders again — ${out.strips} strip(s)${out.holdQty ? `, ${fmtQty(out.holdQty)} pcs on the Holding Row` : ''}: ${out.orders.slice(0, 5).join(', ')}${out.orders.length > 5 ? ` … +${out.orders.length - 5} more` : ''}. Undo takes it back; Save keeps it`, 'ok');
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // NEW ORDERS ARE PLANNED BY THE BOARD ITSELF (planner, 2026-11-19: "switch
 // 'Not planned yet' off and Auto plan on — planned by the planning rules,
 // behind the lock when there is one, or to the Holding Row").
@@ -10800,13 +10939,14 @@ async function autoPlanNewOrders(s) {
     if (apLockGuard && apLockGuard.unitId === currentUnitId.value) return out;
     const unit = currentUnitId.value;
     const isProj = x => String(x.id || '').startsWith('proj:') || orderTypeOf(x.po, x.orderType) === 'projection';
-    const onBoard = new Set(), projStill = new Set();
+    const onBoard = new Set(), projStill = new Set(), confStill = new Set();
     for (const ev of s.eventStore.records) {
         const raw = ev.data?.raw;
         if (!raw || raw.stage) continue;
         for (const k of orderBoardKeys(raw, ev.id)) onBoard.add(k);
         if (Array.isArray(raw.idList)) for (const i of raw.idList) onBoard.add(`dbo-${i}`);
         if (isProj(raw) && raw.mbmOrder) projStill.add(String(raw.mbmOrder).trim());
+        else if (raw.mbmOrder) confStill.add(String(raw.mbmOrder).trim());
     }
     const keysOf = u => (u.balance ? [String(u.id)] : [u.id != null ? String(u.id) : null, u.dbId ? `dbo-${u.dbId}` : null, ...(Array.isArray(u.idList) ? u.idList.map(i => `dbo-${i}`) : [])].filter(Boolean));
     const eligible = u => {
@@ -10816,6 +10956,8 @@ async function autoPlanNewOrders(s) {
         if (keysOf(u).some(k => onBoard.has(k))) return false;
         // the order's projection bar is still on the board: the swap decides
         if (!isProj(u) && u.mbmOrder && projStill.has(String(u.mbmOrder).trim())) return false;
+        // …and a projection never beside confirm strips still standing
+        if (isProj(u) && u.groupIncomplete && confStill.has(String(u.mbmOrder || '').trim())) return false;
         return true;
     };
     const rows = unplanned.value.filter(eligible);
@@ -17511,7 +17653,7 @@ onMounted(() => {
     };
 
     // Dev-console access for diagnostics
-    window.__mbm = { prof, syncOpts, autoPlan : autoPlanUnitBoard, save : () => saveToDb(), apiBase : () => API_BASE, settle : scheduleBoardSettle, pendingChanges : () => collectPendingChanges(getInstance()), boardState : () => snapshotBoardState(getInstance()), pickUp, placeCarried, cancelCarry, carried, uiHooks, carryDurOnLine, computeCarryPreview, runPlan : (o = {}) => runLiveOrderPlan(getInstance(), o), barDayQty, showDayPlanChips, clearDayPlanChips, resizeBars, snapSelectedToDayStart, boardReadOnly, boardLockHolder, syncBoardLock, groupMembersOf, consolidate, whatIfView, whatIfActive, applyLineHourRanges, apLockWindow, apGuard : () => apLockGuard, apReview : () => apReview.value, apPlanNotes : () => apPlanNotes.value, loadDiff : () => loadDiffFromDb(getInstance()), saveCheck : () => verifySavedPlan(getInstance()), applyStored : rows => applyStoredPositions(getInstance(), rows), apHorizon, confirmCompletion : () => lastConfirmCompletion, replaceProjections : (o = {}) => replaceProjectionsWithConfirms(getInstance(), o), dedupe : { run : () => dedupeConfirmBars(getInstance()), last : () => lastDedupe }, goneOrders : { run : () => removeGoneOrderBars(getInstance()), last : () => lastGoneOrders }, offBoard : { run : () => removeOffBoardBars(getInstance()), last : () => lastOffBoard }, shortGroups : () => shortConfirmGroups(getInstance()), qtyUpdates : { run : () => applyErpQtyUpdates(getInstance()), last : () => lastQtyUpdate, schedule : () => scheduleQtyUpdates(getInstance()) }, newOrderPlan : { run : () => autoPlanNewOrders(getInstance()), last : () => lastNewOrderPlan }, ordersSummary : () => ordersSummary.value, ordersTile, tileAction, listRows : () => filteredErpOrders.value, rowShares, forecast : { feed : () => sewingFeed, refresh : () => loadSewingActualsForBoard(getInstance()), of : id => getInstance()?.eventStore.getById(id)?.data?.raw?.fc || null, window : FORECAST_WINDOW_DAYS },
+    window.__mbm = { prof, syncOpts, autoPlan : autoPlanUnitBoard, save : () => saveToDb(), apiBase : () => API_BASE, settle : scheduleBoardSettle, pendingChanges : () => collectPendingChanges(getInstance()), boardState : () => snapshotBoardState(getInstance()), pickUp, placeCarried, cancelCarry, carried, uiHooks, carryDurOnLine, computeCarryPreview, runPlan : (o = {}) => runLiveOrderPlan(getInstance(), o), barDayQty, showDayPlanChips, clearDayPlanChips, resizeBars, snapSelectedToDayStart, boardReadOnly, boardLockHolder, syncBoardLock, groupMembersOf, consolidate, whatIfView, whatIfActive, applyLineHourRanges, apLockWindow, apGuard : () => apLockGuard, apReview : () => apReview.value, apPlanNotes : () => apPlanNotes.value, loadDiff : () => loadDiffFromDb(getInstance()), saveCheck : () => verifySavedPlan(getInstance()), applyStored : rows => applyStoredPositions(getInstance(), rows), apHorizon, confirmCompletion : () => lastConfirmCompletion, replaceProjections : (o = {}) => replaceProjectionsWithConfirms(getInstance(), o), dedupe : { run : () => dedupeConfirmBars(getInstance()), last : () => lastDedupe }, goneOrders : { run : () => removeGoneOrderBars(getInstance()), last : () => lastGoneOrders }, offBoard : { run : () => removeOffBoardBars(getInstance()), last : () => lastOffBoard }, projectionRestore : { run : () => restoreIncompleteProjections(getInstance()), last : () => lastRestore }, shortGroups : () => shortConfirmGroups(getInstance()), qtyUpdates : { run : () => applyErpQtyUpdates(getInstance()), last : () => lastQtyUpdate, schedule : () => scheduleQtyUpdates(getInstance()) }, newOrderPlan : { run : () => autoPlanNewOrders(getInstance()), last : () => lastNewOrderPlan }, ordersSummary : () => ordersSummary.value, ordersTile, tileAction, listRows : () => filteredErpOrders.value, rowShares, forecast : { feed : () => sewingFeed, refresh : () => loadSewingActualsForBoard(getInstance()), of : id => getInstance()?.eventStore.getById(id)?.data?.raw?.fc || null, window : FORECAST_WINDOW_DAYS },
         api : { saveProdUpdatesDb, syncToApi, addStripNoteDb, loadProdUpdatesDb },
         unplanned, orderKeysOf, orderBoardKeys, erpOrderInfo, currentUnitId, enforceSewStartFloor, retireSewnProjections,
         ap  : { open : openAutoPlanAvail, run : runAutoPlanAvail, from : apFrom, to : apTo, lock : apApplyLock, keepStarted : apKeepStarted, busy : apBusy, last : () => apLastRun },

@@ -122,7 +122,9 @@ const asDate = v => (v ? new Date(String(v).replace(' ', 'T')) : null);
 const groupIncompleteOf = r => (r?.group_incomplete ? {
     orderQty     : Number(r.group_incomplete.order_qty) || 0,
     confirmedQty : Number(r.group_incomplete.confirmed_qty) || 0,
-    state        : r.group_incomplete.state
+    state        : r.group_incomplete.state,
+    // confirm strips stand in the projection's place: the board turns them back
+    restore      : !!r.group_incomplete.restore
 } : undefined);
 
 function buildBoardResources(sewing, stages, effUnitId, effUnitName, holding = null) {
