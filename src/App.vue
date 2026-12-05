@@ -4281,7 +4281,7 @@ function blankBoardForAutoPlan(s, keepStarted, lock = null) {
         if (!isPoGroup(r) || !r.id) continue;
         const id = rowKey(r);
         let g = groups.get(id);
-        if (!g) { g = { rows : Number(r.groupQty), sewn : Number(r.groupSewn) || 0, sewnDays : 0, done : Number(r.groupDone) || 0, issue : r.groupIssue || null, bars : [], ratioW : 0, ratioN : 0 }; groups.set(id, g); }
+        if (!g) { g = { rows : Number(r.groupQty), sewn : Number(r.groupSewn) || 0, sewnDays : 0, done : Number(r.groupDone) || 0, other : Number(r.groupOtherBoard) || 0, issue : r.groupIssue || null, bars : [], ratioW : 0, ratioN : 0 }; groups.set(id, g); }
         g.sewnDays = Math.max(g.sewnDays, Number(r.groupSewnDays) || 0);
         // the order's actual performance (daily progress forecast): the
         // bars' adjustment ratios weighted by their finalized-day samples —
@@ -4305,6 +4305,8 @@ function blankBoardForAutoPlan(s, keepStarted, lock = null) {
             rowsQty : g.rows, erpSewn : g.sewn, doneRemoved : Math.round(g.done / (planQtyOf(1000) / 1000)),
             bars : g.bars.map(ev => { const r = ev.data.raw; return { base : baseOf(r), made : Number(r.made) || 0, completed : r.status === 'completed', kept : keptSet.has(ev), start : ev.startDate, end : ev.endDate }; })
         });
+        // what stands on another unit's board is covered there
+        if (g.other) p.toPlan = Math.max(0, p.toPlan - Math.round(g.other / (planQtyOf(1000) / 1000)));
         plan.set(id, { ...p, rows : g.rows, sewnDays : g.sewnDays, issue : g.issue || null,
             perfRatio : g.ratioN > 0 ? Math.round(g.ratioW / g.ratioN * 1000) / 1000 : 0,
             curveStage : g.curveStage ?? -1 });
@@ -6298,7 +6300,7 @@ async function rsRestore() {
     try {
         const r = await restoreBoardSnapshot(b.id, authUser.value?.username || currentUser.value?.username || null);
         bsOpen.value = false;
-        toast(`♻ Board restored to ${b.snapshot_date}: ${r.restored + r.recreated} bar(s) restored${r.recreated ? ` (${r.recreated} re-created)` : ''}, ${r.cancelled} removed${r.missing?.length ? `, ${r.missing.length} could not be restored` : ''} — reloading…`, r.missing?.length ? 'warn' : 'ok');
+        toast(`♻ Board restored to ${b.snapshot_date}: ${r.restored + r.recreated} bar(s) restored${r.recreated ? ` (${r.recreated} re-created)` : ''}, ${r.cancelled} removed${r.missing?.length ? `, ${r.missing.length} could not be restored` : ''}${r.unitParked?.length ? `, ${r.unitParked.length} on the Holding Row (their order moved to another unit)` : ''} — reloading…`, r.missing?.length ? 'warn' : 'ok');
         if (r.missing?.length) console.warn('[restore] not restorable:', r.missing);
         skipAutoBarSync = true;                // show the plan exactly as backed up
         await reloadBoardForUnit(currentBoard.value, { force : true });
@@ -10166,14 +10168,14 @@ function shortConfirmGroups(s) {
         if (!r || r.stage || !(Number(r.groupQty) > 0) || r.orderType === 'projection' || String(r.eventCode || '').startsWith('ev-proj')) continue;
         const id = String(r.id || '');
         if (!id) continue;
-        const g = by.get(id) || { order : r.mbmOrder || '', color : r.color || '', rows : Math.max(0, Number(r.groupQty) - (Number(r.groupSewn) || 0)), done : Number(r.groupDone) || 0, onBoard : 0, bars : 0 };
+        const g = by.get(id) || { order : r.mbmOrder || '', color : r.color || '', rows : Math.max(0, Number(r.groupQty) - (Number(r.groupSewn) || 0)), done : Number(r.groupDone) || 0, other : Number(r.groupOtherBoard) || 0, onBoard : 0, bars : 0 };
         g.onBoard += Number(r.qty) || 0;
         g.bars++;
         by.set(id, g);
     }
     const out = [];
     for (const g of by.values()) {
-        let missing = planQtyOf(g.rows) - g.done - g.onBoard;
+        let missing = planQtyOf(g.rows) - g.done - g.other - g.onBoard;
         const free = room.get(String(g.order).trim());
         if (free != null) missing = Math.min(missing, free);
         if (missing > Math.max(10, planQtyOf(g.rows) * 0.01)) out.push({ ...g, missing });
@@ -17769,6 +17771,11 @@ async function saveToDbInner(s) {
             // 2026-11-28: "the board never loads or reloads by itself"): it is
             // REPORTED, never reloaded — the planner opens the board again
             // from the Planning menu when they want the saved plan on screen
+            // the order left this unit in the ERP: the server kept those strips
+            // on the Holding Row of its new unit, not on the line shown here
+            if (res.unitParked?.length) {
+                toast(`⚠ ${res.unitParked.length} strip(s) were saved on the Holding Row, not on the line — the ERP moved their order to another unit: ${[...new Set(res.unitParked.map(p => `${p.order} → ${p.unit}`))].slice(0, 4).join(', ')}. Open the board again from the Planning menu to see the saved plan`, 'warn');
+            }
             const chk = await verifySavedPlan(s);
             if (chk.error) toast(`⚠ Saved, but the read-back check could not run: ${chk.error}`, 'warn');
             else if (chk.missing.length || chk.extra.length) {

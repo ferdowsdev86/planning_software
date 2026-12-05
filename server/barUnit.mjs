@@ -12,6 +12,8 @@
 //     permanent; a strip with sewing output stays — the board checks that).
 //   · The ERP sync never moves a strip onto a row of another board's unit, or
 //     of a unit no board has.
+//   · An order moved to another board unit takes its strips to that board; a
+//     strip with sewing output stays with its line (unitMove.mjs).
 //
 // Pure — the server supplies the rows and lookups; node-tested.
 // ---------------------------------------------------------------------------
@@ -30,8 +32,11 @@ const firstBoardUnit = (...units) => {
  * @param {number|null} o.rowUnit    production unit of its order row (or projection row)
  * @param {number|null} o.notesUnit  the unit the board saved with the strip
  * @param {number|null} o.lineUnit   unit of the line it stands on (null = Holding Row)
+ * @param {boolean}     o.sewn       sewing output is on record for the strip
  */
-export function barBoardUnit({ rowUnit = null, notesUnit = null, lineUnit = null } = {}) {
+export function barBoardUnit({ rowUnit = null, notesUnit = null, lineUnit = null, sewn = false } = {}) {
+    // what was sewn on a line stays that line's, wherever the order went
+    if (sewn && movedOffLine({ rowUnit, lineUnit })) return Number(lineUnit);
     if (rowUnit != null) {
         if (isBoardUnit(rowUnit)) return Number(rowUnit);
         return firstBoardUnit(lineUnit, notesUnit) ?? 3;
@@ -41,6 +46,10 @@ export function barBoardUnit({ rowUnit = null, notesUnit = null, lineUnit = null
     if (Number(notesUnit) > 0) return Number(notesUnit);
     return lineUnit != null ? Number(lineUnit) : 3;
 }
+
+// the order is produced in one board unit, the strip stands on a line of another
+export const movedOffLine = ({ rowUnit = null, lineUnit = null } = {}) =>
+    isBoardUnit(rowUnit) && isBoardUnit(lineUnit) && Number(rowUnit) !== Number(lineUnit);
 
 // The unit a strip may be re-anchored within: the line it stands on, else the
 // row it is on now, else the unit saved with it (null = nothing says)

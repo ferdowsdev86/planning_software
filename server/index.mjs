@@ -17,7 +17,8 @@ import { resolveEffectivePcd, projectedEligibility } from './pcdService.mjs';
 import { simulateAllocation, pickCurve } from './planAllocation.mjs';
 import { buildCalendar, simulateBar, prevRunKey } from './prodDayBars.mjs';
 import { goneOrders, GONE_REASON } from './goneOrderRule.mjs';
-import { barBoardUnit, anchorUnit, rowFitsStrip, offBoardStrips, isBoardUnit, OFF_BOARD_REASON } from './barUnit.mjs';
+import { barBoardUnit, anchorUnit, rowFitsStrip, offBoardStrips, isBoardUnit, movedOffLine, OFF_BOARD_REASON } from './barUnit.mjs';
+import { findMovedStrips, parkMovedStrips, parkMovedStripsAtomic, stripRowIds } from './unitMove.mjs';
 import { lockBeat } from './boardLockRule.mjs';
 import { mrSourceOkSql, mrSourceOkRow, sqlNotIn, pickSourceWinners, osPoColorQtySql, osColorKeySql } from './orderSources.mjs';
 import { osPlannedByPo, takeFromMrRows } from './osTwin.mjs';
@@ -827,15 +828,23 @@ app.get(`${BASE}/projects/:id/scheduler-data`, async (req, res) => {
             // sits on, else the unit saved in its notes, to decide, so no
             // live bar is left without a board. One board's data never shows
             // on another board.
+            const rowUnitOf = e => e.order_prod_unit ?? e.proj_prod_unit ?? null;
+            const lineUnitOf = e => evResource.has(e.id) ? resUnit.get(evResource.get(e.id)) ?? null : null;
+            // strips with output whose order went to another unit stay with their line
+            const sewnOnLine = whatIf ? new Set() : await sewnMovedStrips(events
+                .filter(e => movedOffLine({ rowUnit : rowUnitOf(e), lineUnit : lineUnitOf(e) })).map(e => e.id));
+            const live = events;
             events = events.filter(e => {
                 let n = {};
                 try { n = JSON.parse(e.notes || '{}') || {}; } catch { /* no notes */ }
                 return barBoardUnit({
-                    rowUnit   : e.order_prod_unit ?? e.proj_prod_unit ?? null,
+                    rowUnit   : rowUnitOf(e),
                     notesUnit : n.unit,
-                    lineUnit  : evResource.has(e.id) ? resUnit.get(evResource.get(e.id)) ?? null : null
+                    lineUnit  : lineUnitOf(e),
+                    sewn      : sewnOnLine.has(Number(e.id))
                 }) === Number(effUnit);
             });
+            if (sewnOnLine.size) markOtherBoardPieces(events, live, sewnOnLine);
         }
 
         // strips of orders produced on no board and listed nowhere: the board
@@ -1296,6 +1305,7 @@ app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
 
     const conn = await pool.getConnection();
     let mapped = [];
+    let unitParked = [];
     // Lock collisions with the ERP auto-sync (deadlock / lock wait timeout)
     // are transient — retry the whole transaction instead of failing the save
     const RETRYABLE = new Set(['ER_LOCK_DEADLOCK', 'ER_LOCK_WAIT_TIMEOUT']);
@@ -1425,13 +1435,17 @@ app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
             );
         }
 
+        // a strip written onto a line of a unit its order has left (a board
+        // opened before the ERP moved it) is saved on the Holding Row instead
+        unitParked = await parkMovedStrips(conn, { ids : mapped.map(m => m.eventId), erpSewn : erpSewnStrips, release : releaseOrderRows, tag : 'save' });
+
         await conn.commit();
         conn.release();
         if (adjusted.length) {
             console.warn(`[scheduler-sync] ${adjusted.length} event(s) shifted forward to avoid overlap with saved bars — `
                 + adjusted.map(a => `${a.eventId ?? a.eventCode} → ${new Date(a.newStart).toISOString().slice(0, 16)} (behind ${a.obstacle})`).join('; '));
         }
-        return res.json({ success : true, requestId, revision : bumpRev(projectId), mapped, adjusted, lockedSkipped, lockedSkippedIds });
+        return res.json({ success : true, requestId, revision : bumpRev(projectId), mapped, adjusted, lockedSkipped, lockedSkippedIds, unitParked });
     }
     catch (e) {
         try {
@@ -1689,11 +1703,15 @@ app.get(`${BASE}/production-day-bars`, async (req, res) => {
         for (const u of units) ctxByUnit[u] = { cal : buildCalendar(calRows, ovRows, u), profiles, curve : pickCurve(lcRows, u) };
         const projCode = ec => (String(ec || '').startsWith('ev-proj:') ? String(ec).slice(8).replace(/-\d{1,2}$/, '') : null);
         // the bar's board — the same rule as scheduler-data (barUnit.mjs)
+        const rowUnitOf = e => e.order_prod_unit ?? e.proj_prod_unit ?? null;
+        const lineUnitOf = e => lineById.get(Number(e.resource_id))?.unit_id ?? null;
+        const sewnOnLine = await sewnMovedStrips(evRows
+            .filter(e => movedOffLine({ rowUnit : rowUnitOf(e), lineUnit : lineUnitOf(e) })).map(e => e.id));
         const unitOf = e => {
             let n = {};
             try { n = JSON.parse(e.notes || '{}') || {}; } catch { /* no notes */ }
-            return barBoardUnit({ rowUnit : e.order_prod_unit ?? e.proj_prod_unit ?? null, notesUnit : n.unit,
-                lineUnit : lineById.get(Number(e.resource_id))?.unit_id ?? null });
+            return barBoardUnit({ rowUnit : rowUnitOf(e), notesUnit : n.unit, lineUnit : lineUnitOf(e),
+                sewn : sewnOnLine.has(Number(e.id)) });
         };
         const bars = [];
         for (const e of evRows) {
@@ -2504,6 +2522,50 @@ async function offBoardIds(strips, q = pool) {
     });
 }
 
+// ERP sewing output behind strips (unitMove.mjs): the ids of those whose PO
+// rows — a projection strip: its order's confirm rows — show any
+async function erpSewnStrips(strips, q = pool) {
+    const ids = [...new Set(strips.flatMap(stripRowIds))];
+    const codes = [...new Set(strips.filter(s => !s.planning_order_id && s.order_code).map(s => String(s.order_code)))];
+    const [rows] = await q.query(
+        `SELECT id, order_code, order_quantity, erp_po_id, prod_unit, unit_id, shipment_date FROM planning_orders
+          WHERE (id IN (?) OR (order_code IN (?) AND erp_po_id REGEXP '^[0-9]+$'))
+            AND (erp_po_id IS NULL OR erp_po_id NOT LIKE 'proj-%')`, [ids.length ? ids : [0], codes.length ? codes : ['']]);
+    if (!rows.length) return new Set();
+    const sew = await sewingOutputForRows(rows, q);
+    const sewn = new Set(rows.filter(r => Number(sew.get(Number(r.id))?.sewn) > 0).map(r => Number(r.id)));
+    const sewnCodes = new Set(rows.filter(r => sewn.has(Number(r.id))).map(r => String(r.order_code)));
+    return new Set(strips.filter(s => s.planning_order_id
+        ? stripRowIds(s).some(i => sewn.has(i))
+        : sewnCodes.has(String(s.order_code))).map(s => Number(s.id)));
+}
+
+// the strips among `ids` that stay on their old unit's line (they have output)
+async function sewnMovedStrips(ids) {
+    if (!ids.length) return new Set();
+    try {
+        const moved = await findMovedStrips(pool, { ids, erpSewn : erpSewnStrips });
+        return new Set(moved.filter(s => s.hasOutput).map(s => s.id));
+    }
+    catch (e) {
+        console.warn(`[unit-move] check skipped: ${e.message}`);
+        return new Set();
+    }
+}
+
+// An order split over two boards that way: each strip carries the quantity of
+// its order row standing on the OTHER board, so neither board plans it again
+function markOtherBoardPieces(events, live, sewnOnLine) {
+    const here = new Set(events.map(e => e.id));
+    const split = new Set(live.filter(e => sewnOnLine.has(Number(e.id))).map(e => Number(e.planning_order_id)).filter(Boolean));
+    for (const e of events) {
+        const a = Number(e.planning_order_id);
+        if (!split.has(a)) continue;
+        e.group_other_board = live.filter(o => !here.has(o.id) && Number(o.planning_order_id) === a)
+            .reduce((t, o) => t + (Number(o.planned_quantity) || 0), 0) || undefined;
+    }
+}
+
 // the unit saved with a strip (notes.unit), or null
 function savedUnitOf(e) {
     try { return Number(JSON.parse(e.notes || '{}')?.unit) || null; }
@@ -2915,6 +2977,11 @@ async function retireHiddenEvents(conn, tag = 'sync', { only = null, list = null
 // removal).
 const HYGIENE_RETIRE_REASONS = ['order marked complete'];
 async function flagHiddenEvents(conn, tag = 'sync') {
+    // orders moved to another unit take their strips off the old unit's lines
+    // first (unitMove.mjs) — what stays there has output and is flagged below
+    let parked = 0;
+    try { parked = (await parkMovedStripsAtomic(conn, { erpSewn : erpSewnStrips, release : releaseOrderRows, tag })).length; }
+    catch (e) { console.warn(`[unit-move] ${tag} skipped: ${e.message}`); }
     const hidden = await findHiddenEvents(conn);
     const certain = hidden.filter(e => HYGIENE_RETIRE_REASONS.includes(e.reason));
     if (certain.length) await retireHiddenEvents(conn, tag, { list : certain });
@@ -2966,7 +3033,7 @@ async function flagHiddenEvents(conn, tag = 'sync') {
         console.log(`[board-hygiene] ${tag}: ${flagged} bar(s) newly FLAGGED (kept on the board), ${moved} moved to a twin row, ${cleared} flag(s) cleared — `
             + Object.entries(why).map(([k, v]) => `${v}× ${k}`).join('; '));
     }
-    return { retired : certain.length, flagged, moved, cleared };
+    return { retired : certain.length, flagged, moved, cleared, parked };
 }
 
 // Does a live bar still stand on this planning_orders row? Its anchor, a
@@ -5282,7 +5349,7 @@ const restoreSnapshotHandler = async (req, res) => {
         const [resRows] = await pool.query('SELECT id FROM planning_resources WHERE active = TRUE');
         const resOk = new Set(resRows.map(r => Number(r.id)));
 
-        let restored = 0, recreated = 0, cancelled = 0;
+        let restored = 0, recreated = 0, cancelled = 0, parked = [];
         const missing = [];
         const touched = new Set(), planned = new Set();
         const conn = await pool.getConnection();
@@ -5379,13 +5446,16 @@ const restoreSnapshotHandler = async (req, res) => {
                  AND pe.event_status != 'cancelled'
                 SET po.planning_status = IF(pe.id IS NULL, 'unplanned', 'fully_planned'), po.updated_at = NOW()
                 WHERE po.erp_po_id LIKE 'proj-%' AND po.planning_status NOT IN ('completed', 'cancelled')`);
+            // a backup taken before an order moved unit puts its strips back
+            // on the old unit's lines: those go to the Holding Row
+            parked = await parkMovedStrips(conn, { ids : bars.map(b => b.id), erpSewn : erpSewnStrips, release : releaseOrderRows, tag : 'restore' });
             await conn.commit();
         }
         catch (e) { try { await conn.rollback(); } catch { /* gone */ } throw e; }
         finally { conn.release(); }
         bumpRev(1);
         console.log(`[restore] backup ${snap.id} (${snap.snapshot_date}) restored by ${by}: ${restored} updated, ${recreated} re-created, ${cancelled} removed, ${missing.length} not restorable; pre-restore backup ${pre.id}`);
-        res.json({ success : true, restored, recreated, cancelled, missing, preRestoreId : pre.id, bars : bars.length });
+        res.json({ success : true, restored, recreated, cancelled, missing, preRestoreId : pre.id, bars : bars.length, unitParked : parked });
     }
     catch (e) { res.status(500).json({ success : false, error : e.message }); }
 };

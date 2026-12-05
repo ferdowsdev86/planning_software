@@ -447,6 +447,9 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
         // duplicate check (one PO row on two bars, dedupeConfirmBars)
         rowQty    : orderId && Array.isArray(e.group_row_qty) && e.group_row_qty.length ? e.group_row_qty : undefined,
         groupDone : orderId ? (Number(e.group_done) || 0) : undefined,
+        // plan qty of this order row standing on another unit's board (the
+        // order moved unit, a sewn strip stayed): never planned again here
+        groupOtherBoard : orderId && Number(e.group_other_board) > 0 ? Number(e.group_other_board) : undefined,
         // actual sewing output of those PO rows (ERP daily_productions) and
         // the POs whose output could not be reconciled (no new allocation)
         groupSewn  : orderId ? (Number(e.group_sewn) || 0) : undefined,
@@ -1828,7 +1831,7 @@ export async function syncToApi(scheduler, { eventIds = null, unitId = null, pla
         return out;
     }
     const pendingUpd = new Set(updated.map(u => String(u.id)));
-    const merged = { success : true, mapped : [], adjusted : [], lockedSkipped : 0, revision : null, parts : 0 };
+    const merged = { success : true, mapped : [], adjusted : [], lockedSkipped : 0, unitParked : [], revision : null, parts : 0 };
     let done = 0;
     const part = async events => {
         const visible = allVisible.filter(id => !pendingUpd.has(String(id)));
@@ -1837,6 +1840,7 @@ export async function syncToApi(scheduler, { eventIds = null, unitId = null, pla
         merged.mapped.push(...(out.mapped || []));
         merged.adjusted.push(...(out.adjusted || []));
         merged.lockedSkipped += Number(out.lockedSkipped) || 0;
+        merged.unitParked.push(...(out.unitParked || []));
         merged.revision = out.revision ?? merged.revision;
         merged.parts++;
     };
