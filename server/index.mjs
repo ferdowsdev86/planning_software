@@ -20,7 +20,7 @@ import { goneOrders, GONE_REASON } from './goneOrderRule.mjs';
 import { barBoardUnit, anchorUnit, rowFitsStrip, offBoardStrips, isBoardUnit, movedOffLine, OFF_BOARD_REASON } from './barUnit.mjs';
 import { findMovedStrips, parkMovedStrips, parkMovedStripsAtomic, stripRowIds } from './unitMove.mjs';
 import { lockBeat } from './boardLockRule.mjs';
-import { mrSourceOkSql, mrSourceOkRow, sqlNotIn, pickSourceWinners, osPoColorQtySql, osColorKeySql } from './orderSources.mjs';
+import { mrSourceOkSql, mrSourceOkRow, LIST_ORDER_TYPES, listTypeOk, listTypeOkSql, listTypePoolSql, sqlNotIn, pickSourceWinners, osPoColorQtySql, osColorKeySql } from './orderSources.mjs';
 import { osPlannedByPo, takeFromMrRows } from './osTwin.mjs';
 import { listCeilingOf, isGslCode } from './listCeiling.mjs';
 
@@ -939,6 +939,9 @@ function unplannedQuery(unitId, limit, offset, loserCodes = []) {
     const sf   = `AND ${planningRowSourceOkSql('planning_orders')}
               AND NOT EXISTS (SELECT 1 FROM \`${ERP_DB}\`.mr_order_entry noe
                                WHERE noe.order_code = planning_orders.order_code AND NOT (${erpOrderOk('noe')}))`
+        // …nor an order of a type the Orders list does not show (orderSources.mjs)
+        + `
+              AND ${listTypePoolSql({ code : 'planning_orders.order_code', erpDb : ERP_DB, osDb : OS_DB })}`
         // …nor a row of an order that is in NEITHER the ERP nor the OS system
         // any more (goneOrderRule.mjs 'unknown': a deleted GSL order — the
         // sync keeps its rows, never deletes). The board takes such an order's
@@ -2079,31 +2082,32 @@ const ERP_CUTOFF = /^\d{4}-\d{2}-\d{2}$/.test(process.env.ERP_CUTOFF || '') ? pr
 // boards): order qty 0 = dropped / cancelled in ERP; mr_order_entry.order_type
 // 2 sample, 6 sample courier, 7 2nd quality (1 bulk, 3 combine, 5 SMS,
 // 4 chemical, 8 liability, 9 excess, 10 replenishment, 11 development, 99 dummy).
-// SMS (5) is an in-house order in the ERP running-month report (the Orders
-// list rule, 2026-11-08) — it is planned, so its bars are NOT retired
-// (2026-11-17: 448 CEIL SMS bars planned by Auto plan vanished 11 min later)
+// This is what makes a saved bar stale, NOT what is offered for planning: SMS
+// and other types left the Orders list and the pool on 2026-12-05, but their
+// bars are NOT retired here (2026-11-17: 448 CEIL SMS bars planned by Auto
+// plan vanished 11 min later)
 const ERP_SKIP_TYPES = [2, 6, 7];
 const erpOrderOk = (alias = 'oe') => {
     const a = alias ? `${alias}.` : '';
     return `${a}order_qty > 0 AND COALESCE(${a}order_type, 1) NOT IN (${ERP_SKIP_TYPES.join(',')})`;
 };
-// The ORDERS LIST (/all-orders) follows the "In-house Orders" rule of the
-// ERP running-month report (2026-11-08): order qty > 0, order_type IN
-// (1 bulk, 3 combine, 5 SMS), not TBA (is_tba = 0) and a planning
-// production unit (1 MBM, 2 CEIL, 3 AQL). List only — the sync and the
-// board hygiene keep erpOrderOk above, so no live bar is retired by this
-// rule (GSL / unit-16 and TBA orders still have bars on the boards).
-const ERP_LIST_TYPES = [1, 3, 5];
+// The ORDERS LIST (/all-orders): order qty > 0, order_type bulk or
+// replenishment (planner, 2026-12-05 — orderSources.mjs; before: bulk,
+// combine, SMS), not TBA (is_tba = 0) and a planning production unit
+// (1 MBM, 2 CEIL, 3 AQL). The unplanned pool and the projection feed follow
+// the same types. The sync and the board hygiene keep erpOrderOk above, so no
+// live bar is retired by this rule (strips of other types, GSL / unit-16 and
+// TBA orders stay on the boards).
 const ERP_LIST_UNITS = [1, 2, 3];
 const erpListOk = (alias = 'oe') => {
     const a = alias ? `${alias}.` : '';
-    return `${a}order_qty > 0 AND COALESCE(${a}order_type, 1) IN (${ERP_LIST_TYPES.join(',')})`
+    return `${a}order_qty > 0 AND COALESCE(${a}order_type, 1) IN (${LIST_ORDER_TYPES.join(',')})`
         + ` AND COALESCE(${a}is_tba, 0) = 0 AND ${a}prod_unit IN (${ERP_LIST_UNITS.join(',')})`;
 };
 // same rule for a confirm group, judged from the pre-fetched mr_order_entry
 // row (an order unknown to ERP — e.g. an OS order — is not judged here)
 const erpListOkRow = o => Number(o.order_qty) > 0
-    && ERP_LIST_TYPES.includes(Number(o.order_type ?? 1))
+    && listTypeOk(o.order_type)
     && Number(o.is_tba ?? 0) === 0
     && ERP_LIST_UNITS.includes(Number(o.prod_unit))
     && mrSourceOkRow(o);
@@ -3188,6 +3192,10 @@ app.get(`${BASE}/board-hygiene`, async (req, res) => {
 // Confirm orders are excluded here at backend level — the board's initial
 // dataset never contains them. Sorted by effective PCD ascending.
 // --------------------------------------------------------------------------
+// a projection of a type outside the Orders list: still in the feed (saved
+// strips take their style / buyer / delivery from it), never planned
+const OTHER_TYPE = { eligible : false, reason : 'Order type is not bulk / replenishment.' };
+
 app.get(`${BASE}/projected-orders`, async (req, res) => {
     const cutoff     = req.query.cutoff || ERP_CUTOFF;
     const prodUnitId = req.query.prod_unit ? Number(req.query.prod_unit) : null;
@@ -3235,7 +3243,8 @@ app.get(`${BASE}/projected-orders`, async (req, res) => {
                     COALESCE(NULLIF(s.stl_smv, 0), NULLIF(s.production_smv, 0), 0)               AS smv,
                     oe.unit_id, o.os_unit_id AS prod_unit,
                     COALESCE(o.pcd, oe.pcd)                                AS source_pcd,
-                    o.mr_order_code, o.mr_order_id
+                    o.mr_order_code, o.mr_order_id,
+                    oe.order_type                                          AS mbm_type
                 FROM \`${OS_DB}\`.os_orders o
                 LEFT JOIN \`${ERP_DB}\`.mr_order_entry oe
                        ON oe.order_id = o.mr_order_id AND oe.order_code = o.mr_order_code
@@ -3255,6 +3264,7 @@ app.get(`${BASE}/projected-orders`, async (req, res) => {
                 const done = completedOs.has(r.order_code);
                 const elig = done
                     ? { eligible : false, reason : 'Order marked complete - removed from the board.' }
+                    : !listTypeOk(r.mbm_type) ? OTHER_TYPE
                     : projectedEligibility({ orderStatus : r.order_status });
                 return {
                     order_type       : 'projected',
@@ -3296,7 +3306,8 @@ app.get(`${BASE}/projected-orders`, async (req, res) => {
                 COALESCE(MIN(po.po_ex_fty), oe.order_delivery_date)    AS shipment_date,
                 COALESCE(NULLIF(s.stl_smv, 0), NULLIF(s.production_smv, 0), 0)               AS smv,
                 oe.unit_id, oe.prod_unit,
-                oe.pcd                                                  AS source_pcd
+                oe.pcd                                                  AS source_pcd,
+                oe.order_type
             FROM \`${ERP_DB}\`.mr_order_entry oe
             JOIN \`${ERP_DB}\`.mr_buyer b ON b.b_id = oe.mr_buyer_b_id
             JOIN \`${ERP_DB}\`.mr_style s ON s.stl_id = oe.mr_style_stl_id
@@ -3309,7 +3320,7 @@ app.get(`${BASE}/projected-orders`, async (req, res) => {
               ${puf}
             GROUP BY oe.order_id, oe.order_code, oe.order_status, b.b_name, s.stl_no,
                      pt.prd_type_name, s.stl_type, oe.unit_id, oe.prod_unit, oe.order_qty,
-                     oe.order_delivery_date, s.production_smv, s.stl_smv, oe.pcd
+                     oe.order_delivery_date, s.production_smv, s.stl_smv, oe.pcd, oe.order_type
             HAVING COALESCE(MIN(po.po_ex_fty), oe.order_delivery_date) >= ?
         `, [...pbp, cutoff]);
 
@@ -3320,6 +3331,7 @@ app.get(`${BASE}/projected-orders`, async (req, res) => {
             const done = completed.has(r.order_code);
             const elig = done
                 ? { eligible : false, reason : 'Order marked complete - removed from the board.' }
+                : !listTypeOk(r.order_type) ? OTHER_TYPE
                 : projectedEligibility({ orderStatus : r.order_status });
             const linked = linkedPoCount.get(r.order_code) || 0;
             return {
@@ -3426,7 +3438,7 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
         if (OS_UNIT_IDS.length) {
             const osPhAll = OS_UNIT_IDS.map(() => '?').join(',');
             const [osMapRows] = await pool.query(
-                `SELECT o.os_order_code, o.order_qty, o.os_unit_id, o.odd, o.mr_order_code,
+                `SELECT o.os_order_code, o.order_qty, o.os_unit_id, o.odd, o.mr_order_code, oe.order_type AS mbm_type,
                         COALESCE(NULLIF(s.stl_no, ''), o.mr_style) AS mr_style, b.b_name AS mr_buyer
                  FROM \`${OS_DB}\`.os_orders o
                  LEFT JOIN \`${ERP_DB}\`.mr_order_entry oe ON oe.order_id = o.mr_order_id AND oe.order_code = o.mr_order_code
@@ -3441,6 +3453,7 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
                     order_qty : r.order_qty,
                     order_delivery_date : r.odd,
                     erp_order_code : r.mr_order_code || null,   // the MBM order the OS order belongs to
+                    mbm_type       : r.mbm_type,                // …and its order type (list rule)
                     erp_buyer_name : r.mr_buyer || null,        // …and that order's original buyer
                     erp_style      : r.mr_style || null         // …and the ERP style behind the OS style name
                 });
@@ -3485,6 +3498,7 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
                 WHERE o.os_unit_id IN (${ph})
                   AND o.order_status NOT IN ('Closed','Inactive')
                   AND o.order_qty > 0
+                  AND ${listTypeOkSql('oe')}
                   AND o.odd >= ?${sqlNotIn('o.id', losers.osIds)}
                 ORDER BY shipment_date, order_code
             `, [...units, cutoff]);
@@ -3835,7 +3849,8 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
             const erpInfo = erpOrderMap.get(r.order_code);
             // an mr_order_entry order: the list rule incl. the source rule
             // (os_status = 0, MBM / CEIL / AQL); an OS order is judged by its unit
-            return !erpInfo?.erp || erpListOkRow(erpInfo);
+            // and by the order type of its MBM order
+            return erpInfo?.erp ? erpListOkRow(erpInfo) : listTypeOk(erpInfo?.mbm_type);
         });
 
         // Actual sewing output of each confirm row (ERP daily_productions per

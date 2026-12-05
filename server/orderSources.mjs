@@ -34,6 +34,29 @@ export const mrSourceOkSql = (alias = 'oe') => {
 export const mrSourceOkRow = o => Number(o?.os_status ?? 0) === 0
     && MR_BOARD_UNITS.includes(Number(o?.prod_unit));
 
+// --------------------------------------------------------------------------
+// ORDER TYPES THE ORDERS LIST SHOWS (planner, 2026-12-05): bulk and
+// replenishment only — whichever source the order comes from. Every other
+// mr_order_entry.order_type (sample, combine, SMS, 2nd quality, liability,
+// excess …) is out of the list and of the unplanned pool. A GSL (OS) order
+// has no order type of its own: it takes that of the MBM order it is linked
+// to. No type on record reads as bulk (1), as everywhere else.
+// --------------------------------------------------------------------------
+export const LIST_ORDER_TYPES = [1, 10];          // 1 bulk, 10 replenishment
+export const listTypeOk = type => LIST_ORDER_TYPES.includes(Number(type ?? 1));
+export const listTypeOkSql = (alias = 'oe') => {
+    const a = alias ? `${alias}.` : '';
+    return `COALESCE(${a}order_type, 1) IN (${LIST_ORDER_TYPES.join(',')})`;
+};
+// as a pool condition on a planning_orders row's order code: neither the MBM
+// order of that code, nor the one behind that GSL order, is of another type
+export const listTypePoolSql = ({ code, erpDb, osDb }) =>
+    `NOT EXISTS (SELECT 1 FROM \`${erpDb}\`.mr_order_entry toe
+                  WHERE toe.order_code = ${code} AND NOT (${listTypeOkSql('toe')}))
+              AND NOT EXISTS (SELECT 1 FROM \`${osDb}\`.os_orders tos
+                  JOIN \`${erpDb}\`.mr_order_entry tme ON tme.order_id = tos.mr_order_id AND tme.order_code = tos.mr_order_code
+                  WHERE tos.os_order_code = ${code} AND NOT (${listTypeOkSql('tme')}))`;
+
 // " AND <col> NOT IN (…)" for a list of numeric ids ('' when the list is empty)
 export const sqlNotIn = (col, ids) => {
     const list = [...new Set((ids || []).map(Number).filter(Number.isFinite))];

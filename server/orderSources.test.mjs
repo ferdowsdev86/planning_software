@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { pickSourceWinners, mrSourceOkSql, mrSourceOkRow, sqlNotIn, osPoColorQtySql } from './orderSources.mjs';
+import { pickSourceWinners, mrSourceOkSql, mrSourceOkRow, sqlNotIn, osPoColorQtySql, LIST_ORDER_TYPES, listTypeOk, listTypeOkSql, listTypePoolSql } from './orderSources.mjs';
 
 test('mr source rule: os_status 0 and a planning unit only', () => {
     assert.equal(mrSourceOkRow({ os_status : 0, prod_unit : 3 }), true);
@@ -66,4 +66,18 @@ test('OS PO–colour quantity: sizes are reduced to one row per size key before 
     assert.match(sql, /GROUP BY cs\.os_order_id, cs\.po_id, cs\.clr_id, cs\.mr_product_size_id/);
     assert.match(sql, /GROUP BY z\.os_order_id, z\.po_id, z\.clr_id/);
     assert.match(sql, /NOT EXISTS \(SELECT 1 FROM `mbm_os`\.os_order_color_size x WHERE x\.os_order_id = c\.os_order_id\)/);
+});
+
+test('the Orders list holds bulk and replenishment orders only', () => {
+    assert.deepEqual(LIST_ORDER_TYPES, [1, 10]);
+    for (const t of [1, 10, '10', null, undefined]) assert.equal(listTypeOk(t), true, `type ${t}`);
+    for (const t of [2, 3, 4, 5, 6, 7, 8, 9, 11, 99, '8']) assert.equal(listTypeOk(t), false, `type ${t}`);
+    assert.equal(listTypeOkSql('oe'), 'COALESCE(oe.order_type, 1) IN (1,10)');
+});
+
+test('pool condition: the MBM order of the code, or the one behind a GSL code', () => {
+    const sql = listTypePoolSql({ code : 'po.order_code', erpDb : 'erp', osDb : 'os' });
+    assert.match(sql, /toe\.order_code = po\.order_code AND NOT \(COALESCE\(toe\.order_type, 1\) IN \(1,10\)\)/);
+    assert.match(sql, /tos\.os_order_code = po\.order_code/);
+    assert.match(sql, /tme\.order_id = tos\.mr_order_id AND tme\.order_code = tos\.mr_order_code/);
 });
