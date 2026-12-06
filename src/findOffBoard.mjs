@@ -49,12 +49,12 @@ export function groupOffBoard({ groupQty, groupSewn = 0, strips = [], planQty, m
     const sewn = num(groupSewn);
     const counted = (strips || []).reduce((a, s) => a + num(s?.done), 0);
     const done = Math.max(0, Math.round(sewn - counted));
-    // the ERP pieces of the part (the plan quantity carries the allowance)
-    const offErp = Math.round(off * rows / full);
-    // output belongs first to quantity no strip carries (the rule the board
-    // uses when it attributes the ERP's output): sewn in full, or the output
-    // covers the part and some of it is counted on no strip
-    const status = sewn >= rows || (done > 0 && sewn >= offErp) ? 'complete' : done > 0 ? 'part' : 'off';
+    // RULE (planner, 2026-12-06): every sewn piece counts one against the PLAN
+    // quantity — the +3 % allowance is sewn too. The part is complete only
+    // when the output no strip counts reaches the part's plan quantity (or
+    // the rows are sewn to their whole plan quantity); otherwise part / off.
+    // (26UNBES002: 3,768 sewn of a 3,881-pc part = "Part sewn", 113 to go)
+    const status = sewn >= full || (done > 0 && done >= off) ? 'complete' : done > 0 ? 'part' : 'off';
     return { qty : off, done, status, full, onBoard : Math.round(onBoard), sewn : Math.round(sewn) };
 }
 
@@ -72,11 +72,13 @@ export function poolOffBoard({ orderQty, remaining, sewn = 0, planQty } = {}) {
     const q = Math.round(num(orderQty));
     if (!q || typeof planQty !== 'function') return { complete : null, unplanned : null };
     const rem = remaining == null || !Number.isFinite(Number(remaining)) ? q : Math.min(q, Math.round(num(remaining)));
-    const full = planQty(q), restPlan = planQty(rem);
+    const full = planQty(q);
     const made = num(sewn) > 0 ? Math.round(num(sewn)) : q - rem;
     // a part that reads as "not remaining" with no output behind it is not sewn — it stays to plan
     if (!(made > 0)) return { complete : null, unplanned : { qty : full } };
-    const cq = full - restPlan;
+    // sewn pieces count one against the plan quantity (2026-12-06): what is
+    // still to plan = plan qty − sewn; the sewn part = the pieces sewn
+    const cq = Math.min(full, made), restPlan = full - cq;
     return {
         complete  : cq > 0 ? { qty : cq, done : made } : null,
         unplanned : restPlan > 0 ? { qty : restPlan } : null

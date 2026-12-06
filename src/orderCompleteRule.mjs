@@ -16,18 +16,22 @@
 // nothing: the board's count stands, as before.
 // ---------------------------------------------------------------------------
 
-export const ORDER_COMPLETE_TOLERANCE = 0.03;   // the plan allowance: within 3 % of the order = sewn
+// RULE (planner, 2026-12-06, 26UNBES002): the order is complete when the ERP
+// has sewn its PLAN quantity — the order quantity + the 3 % plan allowance
+// (the allowance is sewn too). Before, "within 3 % of the order" counted as
+// sewn; now an order sewn to exactly its order quantity is still 3 % short.
+export const PLAN_ALLOWANCE = 0.03;
 
 /**
  * @param {Array<{id:any, qty:number, sewn:number}>} rows — the order's PO-row
  *        groups as the bars carry them (each group ONCE): its ERP quantity
  *        and the ERP's sewing output of it
- * @param {number} tolerance
- * @returns {{open:boolean, qty:number, sewn:number, short:number}}
- *   open = the ERP reports output and it is short of the order → do not
- *          complete the order
+ * @param {number} allowance — the plan allowance on the order quantity
+ * @returns {{open:boolean, qty:number, planQty:number, sewn:number, short:number}}
+ *   open = the ERP reports output and it is short of the PLAN quantity → do
+ *          not complete the order; short = plan pieces still to sew
  */
-export function orderErpOpen(rows, tolerance = ORDER_COMPLETE_TOLERANCE) {
+export function orderErpOpen(rows, allowance = PLAN_ALLOWANCE) {
     const seen = new Set();
     let qty = 0, sewn = 0;
     for (const r of rows || []) {
@@ -39,6 +43,8 @@ export function orderErpOpen(rows, tolerance = ORDER_COMPLETE_TOLERANCE) {
         qty  += q;
         sewn += Math.max(0, Number(r.sewn) || 0);
     }
-    const short = Math.max(0, qty - sewn);
-    return { open : qty > 0 && sewn > 0 && short > qty * tolerance + 0.5, qty, sewn, short };
+    const planQty = qty > 0 ? qty + Math.round(qty * allowance) : 0;
+    const short = Math.max(0, planQty - sewn);
+    return { open : qty > 0 && sewn > 0 && short > 0.5, qty, planQty, sewn, short };
 }
+export const ORDER_COMPLETE_TOLERANCE = PLAN_ALLOWANCE;   // kept for callers of the old name

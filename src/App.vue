@@ -18,7 +18,7 @@ import {
     computeLineUtil, formulaWorkingDays, isLateVsDelivery, planQtyOf, buyerDefaultEff,
     isLateVsTarget, earliestSewStart, sewTargetDay, SEW_START_AFTER_PCD_DAYS, SEW_END_BEFORE_DELIVERY_DAYS, workingMinutesBetween
 } from './planningData.js';
-import { deliveryMonthColor, lineOverrideOf, isLineOffDay, clampIntoLineWorkWindow, productTypeFor, erpOrderInfo, orderTwinOf, barBuyerOf, barOrderNo, barStyleOf, WORK_SNAP_MIN } from './planningData.js';
+import { deliveryMonthColor, lineOverrideOf, isLineOffDay, clampIntoLineWorkWindow, productTypeFor, erpOrderInfo, orderTwinOf, barBuyerOf, barOrderNo, barStyleOf, WORK_SNAP_MIN, planLeftOf } from './planningData.js';
 import { AP_LOCK_DAYS, AP_LOCK_CHOICES, AP_HOLD_SPACE, AP_GROUP_DELIVERY_WINDOW_DAYS, joinsDeliveryGroup, lockWindow, lockHoldReason, overlapsLock, holdReason, remainingToPlan, attributeErpOutput, erpOutputAhead } from './autoPlanRules.mjs';
 import { planAutoV2, AP2_NO_SPACE, scheduleMetrics } from './autoPlanV2.mjs';
 import { boardProduction, lastWorkingDayBefore } from './prodDayRules.mjs';
@@ -4306,12 +4306,16 @@ function blankBoardForAutoPlan(s, keepStarted, lock = null) {
         // (a group whose output cannot be reconciled is still measured: its
         // balance row goes to the Holding Row with the issue — nothing stays
         // unplanned — its staying bars are frozen above)
+        // PLAN units throughout (2026-12-06): the rows' plan quantity, the
+        // bars' plan quantities, finished strips' plan quantity, and every
+        // sewn piece counting one — the +3 % allowance is sewn too, so an
+        // order sewn to its order quantity still has 3 % to plan
         const p = remainingToPlan({
-            rowsQty : g.rows, erpSewn : g.sewn, doneRemoved : Math.round(g.done / (planQtyOf(1000) / 1000)),
-            bars : g.bars.map(ev => { const r = ev.data.raw; return { base : baseOf(r), made : Number(r.made) || 0, completed : r.status === 'completed', kept : keptSet.has(ev), start : ev.startDate, end : ev.endDate }; })
+            rowsQty : planQtyOf(g.rows), erpSewn : g.sewn, doneRemoved : g.done,
+            bars : g.bars.map(ev => { const r = ev.data.raw; return { base : Number(r.qty) || 0, made : Number(r.made) || 0, completed : r.status === 'completed', kept : keptSet.has(ev), start : ev.startDate, end : ev.endDate }; })
         });
         // what stands on another unit's board is covered there
-        if (g.other) p.toPlan = Math.max(0, p.toPlan - Math.round(g.other / (planQtyOf(1000) / 1000)));
+        if (g.other) p.toPlan = Math.max(0, p.toPlan - g.other);
         plan.set(id, { ...p, rows : g.rows, sewnDays : g.sewnDays, issue : g.issue || null,
             perfRatio : g.ratioN > 0 ? Math.round(g.ratioW / g.ratioN * 1000) / 1000 : 0,
             curveStage : g.curveStage ?? -1 });
@@ -4426,13 +4430,13 @@ function blankBoardForAutoPlan(s, keepStarted, lock = null) {
         stats.sewnQty += p.sewn;
         stats.coveredQty += p.cover;
         const was = Number(row.qty) || 0;
-        const want = planQtyOf(p.toPlan);
+        const want = p.toPlan;                                      // plan pieces (the allowance inside)
         if (!(p.toPlan > 0)) { stats.fullySewn++; continue; }      // fully sewn / fully covered: nothing new to plan
         if (want > was + Math.max(1, was * 0.005)) { stats.restored++; stats.restoredQty += want - was; }
         else if (want < was - Math.max(1, was * 0.005)) { stats.reduced++; stats.reducedQty += was - want; }
         row.qty = want;
-        row.baseQty = p.toPlan;
-        row.orderQty = p.toPlan;
+        row.baseQty = Math.max(0, p.rows - Math.round(p.sewn));     // ERP pieces still to sew
+        row.orderQty = row.baseQty;
         row.sewn = p.sewn;
         if (p.issue) row.sewIssue = p.issue;
         // working days the order has sewn on: the new bar's learning curve
@@ -9535,7 +9539,7 @@ async function autoCompleteFinished(s) {
     const keptOpen = codes.filter(code => erpOpen.get(code).open && coversFullOrder(code));
     if (keptOpen.length) {
         const c = keptOpen[0], e = erpOpen.get(c);
-        toast(`${c}${keptOpen.length > 1 ? ` (+${keptOpen.length - 1} more)` : ''}: its strip is finished on the board, but the ERP shows ${fmtQty(e.sewn)} of ${fmtQty(e.qty)} sewn (${fmtQty(e.short)} to go) — the order stays OPEN; the rest is in the Orders list as quantity to plan`, 'warn');
+        toast(`${c}${keptOpen.length > 1 ? ` (+${keptOpen.length - 1} more)` : ''}: its strip is finished on the board, but the ERP shows ${fmtQty(e.sewn)} of ${fmtQty(e.planQty)} plan pcs sewn (${fmtQty(e.short)} to go) — the order stays OPEN; the rest is in the Orders list as quantity to plan`, 'warn');
     }
     const fullSet = new Set(fullyDone);
     const pieces = done.filter(ev => !fullSet.has(String(ev.data.raw.mbmOrder || '')));
@@ -9593,7 +9597,7 @@ async function finishStrip(s, ev) {
         return r && !r.stage && String(r.mbmOrder || '') === code && r.status !== 'completed';
     });
     if (code && !othersOpen && erpChk.open) {
-        toast(`Strip ${label} completed and removed — order ${code} stays OPEN: the ERP shows ${fmtQty(erpChk.sewn)} of ${fmtQty(erpChk.qty)} sewn (${fmtQty(erpChk.short)} to go). Tick it complete in the Orders list if it really is finished`, 'warn');
+        toast(`Strip ${label} completed and removed — order ${code} stays OPEN: the ERP shows ${fmtQty(erpChk.sewn)} of ${fmtQty(erpChk.planQty)} plan pcs sewn (${fmtQty(erpChk.short)} to go). Tick it complete in the Orders list if it really is finished`, 'warn');
     }
     else if (code && !othersOpen) {
         try {
@@ -11199,12 +11203,14 @@ function replaceProjectionsWithConfirms(s, { complete = false, onlyComplete = fa
         const rows = det.filter(d => !barIds.has(String(d.id)));
         if (!rows.length) return null;                                // every row already on a bar
         const base = rows.reduce((t, d) => t + (d.remaining != null && Number.isFinite(Number(d.remaining)) ? Math.max(0, Number(d.remaining)) : (Number(d.qty) || 0)), 0);
-        if (!(base > 0)) return null;
+        // plan pieces still to sew: every sewn piece counts one against the plan qty (2026-12-06)
+        const left = rows.reduce((t, d) => t + planLeftOf(d.qty, { remaining : d.remaining, sewn : d.sewn }), 0);
+        if (!(base > 0) && !(left > 0)) return null;
         const ids = rows.map(d => Number(d.id)).filter(Boolean);
         const pos = [...new Set(rows.map(d => d.po).filter(Boolean))];
         const dbId = Math.min(...ids);
         return { ...g, id : `dbo-${dbId}`, dbId, po : pos[0] ?? g.po, poList : pos.length ? pos : g.poList, poCount : pos.length || 1,
-            idList : ids, poDetails : rows, qty : planQtyOf(base), orderQty : base, baseQty : base, sewn : undefined, srcId : String(g.id) };
+            idList : ids, poDetails : rows, qty : left, orderQty : base, baseQty : base, sewn : undefined, srcId : String(g.id) };
     };
 
     // RULE (planner, 2026-10-11): the confirm order replaces the projection
@@ -13763,19 +13769,17 @@ function applyErpOutput(s, store) {
         // them for work that was never theirs (a bar then looked finished
         // and the sweep removed it on the next reload). What the bars may
         // take = sewn − (PO qty − done − planned on board), never below 0.
-        const onBoardErp = g.bars.reduce((a, ev) => {
-            const r = ev.data.raw;
-            const q = Number(r.qty) || 0;
-            return a + Math.min(q, Number(r.baseQty) > 0 ? Number(r.baseQty) : Math.round(q / factor));
-        }, 0);
-        const doneErp = Math.round(g.done / factor);
-        const unplannedErp = Math.max(0, g.rows - doneErp - onBoardErp);
-        const avail = Math.max(0, g.sewn - unplannedErp);
+        // PLAN units (2026-12-06): every sewn piece counts one against the
+        // plan quantity — a bar is done when its plan quantity is made, the
+        // +3 % allowance included (it is sewn too)
+        const rowsPlan = planQtyOf(g.rows);
+        const onBoardPlan = g.bars.reduce((a, ev) => a + (Number(ev.data.raw.qty) || 0), 0);
+        const unplannedPlan = Math.max(0, rowsPlan - g.done - onBoardPlan);
+        const avail = Math.max(0, g.sewn - unplannedPlan);
         if (!(avail > 0)) continue;
-        // The PO rows are sewn in FULL: every bar of the order that has started
-        // is done — its whole plan quantity, the +3 % allowance included (an
-        // allowance nobody will sew must not stay behind as "remaining")
-        if (g.sewn >= g.rows) {
+        // The PO rows are sewn to their whole PLAN quantity: every bar of the
+        // order that has started is done
+        if (g.sewn >= rowsPlan) {
             for (const ev of g.bars) {
                 const r = ev.data.raw;
                 if (r.status === 'completed' || +(r.origStart || ev.startDate) > now) continue;
@@ -13785,13 +13789,11 @@ function applyErpOutput(s, store) {
             continue;
         }
         const share = attributeErpOutput({
-            erpSewn : avail, doneRemoved : doneErp,
+            erpSewn : avail, doneRemoved : g.done,
             bars : g.bars.map(ev => {
                 const r = ev.data.raw;
-                const q = Number(r.qty) || 0;
-                // the bar's ERP quantity (never more than what it carries)
-                const base = Math.min(q, Number(r.baseQty) > 0 ? Number(r.baseQty) : Math.round(q / factor));
-                return { id : String(ev.id), base, hand : madeOf(store, String(ev.id)), completed : r.status === 'completed', start : r.origStart || ev.startDate };
+                // the bar's plan quantity — what has to be sewn on it
+                return { id : String(ev.id), base : Number(r.qty) || 0, hand : madeOf(store, String(ev.id)), completed : r.status === 'completed', start : r.origStart || ev.startDate };
             })
         });
         for (const ev of g.bars) {
@@ -13806,21 +13808,20 @@ function applyErpOutput(s, store) {
 // the group's output no started strip took → raw.erpAhead on the strips that
 // stand later / are parked (erpOutputAhead): displayed, never acted on
 function showErpAhead(g, store, factor) {
-    const full = g.sewn >= g.rows;      // the PO rows are sewn in full → every strip's whole plan qty
+    const rowsPlan = planQtyOf(g.rows);
+    const full = g.sewn >= rowsPlan;      // the PO rows are sewn to their whole plan qty → every strip done
     const all = [...g.bars.map(ev => ({ ev, parked : false })), ...g.parked.map(ev => ({ ev, parked : true }))];
     const list = all.map(({ ev, parked }) => {
         const r = ev.data.raw;
-        const q = Number(r.qty) || 0;
-        const base = Math.min(q, Number(r.baseQty) > 0 ? Number(r.baseQty) : Math.round(q / factor));
-        return { id : String(ev.id), base : full ? q : base, erp : base, hand : madeOf(store, String(ev.id)), taken : Number(r.erpMade) || 0,
+        const q = Number(r.qty) || 0;        // plan units: every sewn piece counts one (2026-12-06)
+        return { id : String(ev.id), base : q, erp : q, hand : madeOf(store, String(ev.id)), taken : Number(r.erpMade) || 0,
             completed : r.status === 'completed', parked, start : r.origStart || ev.startDate };
     });
     // the same rule as above: output of quantity no strip carries is on no strip
-    const doneErp = Math.round(g.done / factor);
-    const unplanned = Math.max(0, g.rows - doneErp - list.reduce((a, b) => a + b.erp, 0));
+    const unplanned = Math.max(0, rowsPlan - g.done - list.reduce((a, b) => a + b.erp, 0));
     const share = erpOutputAhead({
         erpSewn : full ? Number.MAX_SAFE_INTEGER : Math.max(0, g.sewn - unplanned),
-        doneRemoved : full ? 0 : doneErp, bars : list
+        doneRemoved : full ? 0 : g.done, bars : list
     });
     for (const { ev } of all) ev.data.raw.erpAhead = share.get(String(ev.id)) || 0;
 }

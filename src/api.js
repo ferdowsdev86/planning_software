@@ -7,7 +7,7 @@ import {
     calcRisk, computeLineUtil, WORK_MIN_PER_DAY, buildManpowerRanges,
     addWorkDays, nextWorkingDay, startOfWorkDay, endOfWork, elapsedDays,
     addCalDays, randSmv, productTypeFor, LINES, LINE_BY_ID, STAGE_RESOURCES,
-    workingMinutesBetween, planQtyOf, mergeErpInfo, isLateVsTarget, erpOrderInfo, osSnapshotOf, mbmOrderNo
+    workingMinutesBetween, planQtyOf, planLeftOf, mergeErpInfo, isLateVsTarget, erpOrderInfo, osSnapshotOf, mbmOrderNo
 } from './planningData.js';
 import { lineIdOf, removedDbEventIds, isHoldId, floorLabelOf } from './AppConfig.js';
 
@@ -1030,7 +1030,8 @@ function mapUnplannedRow(o) {
         orderType : 'confirm',
         mbmOrder : o.order_code || '',
         productType : productTypeFor(o.po_number, o.product_category),
-        qty      : planQtyOf(o.remaining_quantity ?? o.order_quantity),
+        // plan pieces still to sew: plan qty − sewn (every sewn piece counts one — 2026-12-06)
+        qty      : planLeftOf(o.order_quantity ?? o.remaining_quantity, { remaining : o.remaining_quantity, sewn : o.sewn_quantity }),
         baseQty  : Number(o.remaining_quantity ?? o.order_quantity),
         orderQty : Number(o.order_quantity ?? o.remaining_quantity),
         sewn     : Number(o.sewn_quantity) || 0,
@@ -1536,7 +1537,8 @@ export async function loadFromApi(unitId = null) {
             poDetails : Array.isArray(o.po_details) ? o.po_details : [],
             productType : productTypeFor(o.po_number, o.product_category),
             // remaining sewing quantity = PO qty − actual sewing output (server)
-            qty      : planQtyOf(o.remaining_quantity ?? o.order_quantity),
+            // plan pieces still to sew: plan qty − sewn (every sewn piece counts one — 2026-12-06)
+            qty      : planLeftOf(o.order_quantity ?? o.remaining_quantity, { remaining : o.remaining_quantity, sewn : o.sewn_quantity }),
             baseQty  : Number(o.remaining_quantity ?? o.order_quantity),
             orderQty : Number(o.order_quantity ?? o.remaining_quantity),
             sewn     : Number(o.sewn_quantity) || 0,
@@ -1574,12 +1576,13 @@ export async function loadFromApi(unitId = null) {
             const rows = det.filter(d => !onBoard(d.id));
             if (!det.length || !rows.length) return null;              // every row on a bar (or rows unknown)
             const base = rows.reduce((t, d) => t + (d.remaining != null && Number.isFinite(Number(d.remaining)) ? Math.max(0, Number(d.remaining)) : (Number(d.qty) || 0)), 0);
-            if (!(base > 0)) return null;
+            const left = rows.reduce((t, d) => t + planLeftOf(d.qty, { remaining : d.remaining, sewn : d.sewn }), 0);   // plan pieces still to sew
+            if (!(base > 0) && !(left > 0)) return null;
             const ids  = rows.map(d => Number(d.id)).filter(Boolean);
             const pos  = [...new Set(rows.map(d => d.po).filter(Boolean))];
             const dbId = Math.min(...ids);
             return { ...u, id : `dbo-${dbId}`, dbId, po : pos[0] ?? u.po, poList : pos.length ? pos : u.poList, idList : ids, poCount : pos.length || 1,
-                poDetails : rows, qty : planQtyOf(base), baseQty : base, orderQty : rows.reduce((t, d) => t + (Number(d.qty) || 0), 0),
+                poDetails : rows, qty : left, baseQty : base, orderQty : rows.reduce((t, d) => t + (Number(d.qty) || 0), 0),
                 sewn : 0, sewnDays : 0, restOfGroup : true };
         })
         .filter(Boolean);

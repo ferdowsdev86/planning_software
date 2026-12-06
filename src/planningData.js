@@ -288,6 +288,23 @@ export function planQtyOf(q) {
     return n > 0 ? n + Math.round(n * PLAN_EXTRA) : 0;
 }
 
+// RULE (planner, 2026-12-06, 26UNBES002: "the plan qty 3,881 carries the 3 % —
+// sewing has to reach the same quantity; complete was judged on the order
+// qty, judge it on the plan qty"): what is still to SEW of a PO row is its
+// plan quantity minus the pieces sewn — every sewn piece counts one against
+// the plan quantity, the +3 % allowance is sewn too. A row sewn to exactly
+// its order quantity still has 3 % to plan; it is complete at its plan qty.
+// remaining = pieces still to sew by the ERP's count (order − sewn); sewn =
+// the ERP's output (preferred when known)
+export function planLeftOf(orderQty, { remaining = null, sewn = null } = {}) {
+    const q = Math.max(0, Number(orderQty) || 0);
+    if (!(q > 0)) return 0;
+    let made = 0;
+    if (Number(sewn) > 0) made = Number(sewn);
+    else if (remaining != null && Number.isFinite(Number(remaining))) made = Math.max(0, q - Math.max(0, Number(remaining)));
+    return Math.max(0, planQtyOf(q) - Math.round(made));
+}
+
 // Duration units (WORK_MIN_PER_DAY-based, what endOfWork consumes) worth N
 // whole working days of the calendar day the bar starts on — a 5-day SOP run
 // is 5 calendar working days whether the day is 10 or 12 hours long
