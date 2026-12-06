@@ -21,7 +21,7 @@ import { incompleteGroups, heldOrders, restoreOrders } from './groupQtyRule.mjs'
 import { barBoardUnit, anchorUnit, rowFitsStrip, offBoardStrips, isBoardUnit, movedOffLine, OFF_BOARD_REASON } from './barUnit.mjs';
 import { findMovedStrips, parkMovedStrips, parkMovedStripsAtomic, stripRowIds, hasRecordedOutput } from './unitMove.mjs';
 import { lockBeat } from './boardLockRule.mjs';
-import { mrSourceOkSql, mrSourceOkRow, LIST_ORDER_TYPES, listTypeOk, listTypeOkSql, listTypePoolSql, sqlNotIn, pickSourceWinners, osPoColorQtySql, osColorKeySql } from './orderSources.mjs';
+import { MR_BOARD_UNITS, mrSourceOkSql, mrSourceOkRow, LIST_ORDER_TYPES, listTypeOk, listTypeOkSql, listTypePoolSql, sqlNotIn, pickSourceWinners, osPoColorQtySql, osColorKeySql } from './orderSources.mjs';
 import { osPlannedByPo, takeFromMrRows } from './osTwin.mjs';
 import { listCeilingOf, isGslCode } from './listCeiling.mjs';
 import { scopeToList } from './osListScope.mjs';
@@ -2719,13 +2719,13 @@ async function findHiddenEvents(conn) {
     // to the OS system, produced outside MBM / CEIL / AQL, or lost to their
     // twin in the other source) — their bars go as well
     const notSource = new Set();
-    // order code → 'dropped' | 'unknown' | 'type': the ORDER is in no Orders list
+    // order code → 'dropped' | 'unknown' | 'type' | 'unlisted': the ORDER is in no Orders list
     let gone = new Map();
     if (allCodes.length) {
         try {
             const ph = allCodes.map(() => '?').join(',');
             const [erp] = await conn.query(
-                `SELECT order_code, MAX(${erpOrderOk('')}) AS ok, MAX(${mrSourceOkSql('')}) AS src_ok, MAX(${listTypeOkSql('')}) AS type_ok FROM \`${ERP_DB}\`.mr_order_entry WHERE order_code IN (${ph}) GROUP BY order_code`, allCodes);
+                `SELECT order_code, MAX(${erpOrderOk('')}) AS ok, MAX(${mrSourceOkSql('')}) AS src_ok, MAX(${listTypeOkSql('')}) AS type_ok, MAX(COALESCE(is_tba, 0) = 1 OR NOT (COALESCE(prod_unit, 0) IN (${MR_BOARD_UNITS.join(',')}))) AS unlisted FROM \`${ERP_DB}\`.mr_order_entry WHERE order_code IN (${ph}) GROUP BY order_code`, allCodes);
             for (const r of erp) {
                 if (!Number(r.ok)) notProd.add(r.order_code);
                 else if (ORDER_SOURCE_RETIRE && !Number(r.src_ok)) notSource.add(r.order_code);
@@ -2750,7 +2750,8 @@ async function findHiddenEvents(conn) {
                        JOIN \`${ERP_DB}\`.mr_order_entry m ON m.order_id = o.mr_order_id AND m.order_code = o.mr_order_code
                       WHERE o.status = 1 AND o.os_order_code IN (${ph}) GROUP BY o.os_order_code`, allCodes);
                 gone = goneOrders(allCodes, { erp : new Map(erp.map(r => [String(r.order_code), !!Number(r.ok)])), os : osSet, osTotal : Number(osAny.n) || 0,
-                    types : new Map([...osType, ...erp].map(r => [String(r.order_code), !!Number(r.type_ok)])) });
+                    types : new Map([...osType, ...erp].map(r => [String(r.order_code), !!Number(r.type_ok)])),
+                    unlisted : new Map(erp.map(r => [String(r.order_code), !!Number(r.unlisted)])) });
             }
             catch (e) { console.warn(`[board-hygiene] gone-order lookup skipped: ${e.message}`); }
             if (projCodes.length) {

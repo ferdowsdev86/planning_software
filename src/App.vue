@@ -477,6 +477,7 @@ function formatSaveConfirm(changes) {
         if (ch.type === 'gone-removed' && ch.why === 'restore') return `• ${label}: group quantity not complete — the confirm strip on ${ch.fromLine} gives its place back to the projected order`;
         if (ch.type === 'gone-removed' && ch.why === 'offboard') return `• ${label}: the order is produced outside MBM / CEIL / AQL (GSL, in no Orders list) — strip removed from ${ch.fromLine}`;
         if (ch.type === 'gone-removed' && ch.why === 'type') return `• ${label}: the order is not a bulk or replenishment order (in no Orders list) — strip removed from ${ch.fromLine}`;
+        if (ch.type === 'gone-removed' && ch.why === 'unlisted') return `• ${label}: the order is TBA or in a production unit without a board in the ERP (in no Orders list) — strip removed from ${ch.fromLine}`;
         if (ch.type === 'gone-removed') return `• ${label}: the order is in no Orders list any more (ERP qty 0 / deleted) — strip removed from ${ch.fromLine}`;
         if (ch.type === 'dup-cut') return `• ${label}: duplicate part cut — ${fmtQty(ch.qty)} pcs left on ${ch.toLine}`;
         if (ch.type === 'retuned') return `• ${label}: efficiency changed on ${ch.toLine}`;

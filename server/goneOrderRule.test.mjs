@@ -51,3 +51,13 @@ test('no type lookup, or a code it does not know, removes nothing', () => {
     assert.equal(goneOrders(['A'], { erp, os : new Set(), osTotal : 1, types : new Map() }).size, 0);
     assert.equal(goneOrders(['A'], { erp : null, os : new Set(), osTotal : 1, types : new Map([['A', false]]) }).size, 0);
 });
+
+test('27SSID-008: TBA / unit 16 in the ERP and not in the OS system — gone; held by the OS system, it stays', () => {
+    const erp = new Map([['27SSID-008', true], ['TBA-OS', true], ['NORMAL', true]]);
+    const os = new Set(['TBA-OS']);
+    const unlisted = new Map([['27SSID-008', true], ['TBA-OS', true], ['NORMAL', false]]);
+    const g = goneOrders(['27SSID-008', 'TBA-OS', 'NORMAL'], { erp, os, osTotal : 9, unlisted });
+    assert.deepEqual([...g], [['27SSID-008', 'unlisted']]);
+    // no lookup, nothing judged
+    assert.equal(goneOrders(['27SSID-008'], { erp, os, osTotal : 9 }).size, 0);
+});
