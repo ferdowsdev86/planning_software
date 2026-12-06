@@ -1289,8 +1289,48 @@ async function findExistingEvent(conn, projectId, ev) {
     return null;
 }
 
+// A strip planned again from the pool revives the CANCELLED row that still
+// holds its event_code (ON DUPLICATE KEY below). The pool row's quantity is the
+// order's REMAINING quantity — the ERP's sewing output is already taken off it
+// — so the production rows the old row collected must not count on the new
+// strip again (planner, 2026-12-06, 26UNBES002: the order's 3,768 sewn pcs were
+// taken off the 2,299-pc rest, and the revived strip still carried 1,095 of
+// them as "made" — 1,095 pcs counted sewn twice, the board 1,095 short). Those
+// rows become ERP-only rows under the ERP's line (key erp-<po>:po<po>:<line>,
+// "sewn, not on board") — the day's totals stay, the strip starts clean — and
+// the revived row gets a fresh created_at, so the production sync treats it as
+// a strip that exists from today (output of earlier dates never lands on it).
+async function detachProductionOfRevived(conn, eventId) {
+    const [rows] = await conn.query(
+        `SELECT id, event_ref, unit, floor, line, operation_type, style, order_no, po_number, color, order_qty, prod_qty, save_date
+           FROM day_production_update_plan WHERE event_ref = ? OR event_ref LIKE ?`,
+        [`db-${eventId}`, `db-${eventId}:%`]);
+    let moved = 0;
+    for (const r of rows) {
+        const m = /^db-\d+:po(\d+)(?::(.+))?$/.exec(String(r.event_ref));
+        const newRef = m ? `erp-${m[1]}:po${m[1]}:${m[2] || 'none'}` : `erp-ev${eventId}:po0:none`;
+        await conn.query(
+            `INSERT INTO day_production_update_plan
+                (event_id, event_ref, unit, floor, line, operation_type, style, order_no, po_number, color, order_qty, day_plan_qty, prod_qty, save_date, created_at, updated_at)
+             VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NOW(), NOW())
+             ON DUPLICATE KEY UPDATE prod_qty = prod_qty + VALUES(prod_qty), updated_at = NOW()`,
+            [newRef, r.unit, r.floor, r.line, r.operation_type || 'Sewing', r.style, r.order_no, r.po_number, r.color,
+             Number(r.order_qty) || 0, Number(r.prod_qty) || 0, r.save_date]);
+        await conn.query('DELETE FROM day_production_update_plan WHERE id = ?', [r.id]);
+        moved++;
+    }
+    if (moved) {
+        const q = rows.reduce((t, r) => t + (Number(r.prod_qty) || 0), 0);
+        console.log(`[scheduler-sync] event ${eventId} revived for a re-planned strip: ${moved} production row(s), ${q} pcs, moved to ERP-only rows (sewn, not on board)`);
+    }
+    return moved;
+}
+
 async function upsertPlanningEvent(conn, projectId, ev) {
     const eventCode = ev.eventCode ?? `EV-${Date.now()}`;
+    // the row this code may revive (see detachProductionOfRevived)
+    const [[prior]] = await conn.query(
+        'SELECT id, event_status FROM planning_events WHERE project_id = ? AND event_code = ? LIMIT 1', [projectId, eventCode]);
     const [result] = await conn.query(
         `INSERT INTO planning_events
             (project_id, planning_order_id, event_code, event_name, event_type, production_stage,
@@ -1315,6 +1355,11 @@ async function upsertPlanningEvent(conn, projectId, ev) {
     );
     const eventId = result.insertId || await findExistingEvent(conn, projectId, { ...ev, eventCode });
     const action = result.affectedRows === 1 ? 'add' : 'update';
+    if (prior && prior.event_status === 'cancelled' && Number(prior.id) === Number(eventId)) {
+        await conn.query('UPDATE planning_events SET created_at = NOW() WHERE id = ?', [eventId]);
+        try { await detachProductionOfRevived(conn, eventId); }
+        catch (e) { console.warn(`[scheduler-sync] event ${eventId}: production rows of the revived strip not detached: ${e.message}`); }
+    }
     return { eventId, action, eventCode };
 }
 
@@ -5721,7 +5766,8 @@ async function syncErpProduction({ from, to, summary = false } = {}) {
         // board shows production per line exactly as it was planned there,
         // whichever ERP line booked the output (the last bar takes any rest).
         const [bars] = await pool.query(`
-            SELECT pe.id, pe.event_code, pe.start_date, pe.end_date, pe.planned_quantity, o.po_number, o.order_code, pr.resource_name AS line, pr.resource_code AS line_code, pr.floor_id, pr.unit_id AS line_unit
+            SELECT pe.id, pe.event_code, pe.start_date, pe.end_date, pe.planned_quantity, DATE_FORMAT(pe.created_at, '%Y-%m-%d') AS created_on,
+                   o.po_number, o.order_code, pr.resource_name AS line, pr.resource_code AS line_code, pr.floor_id, pr.unit_id AS line_unit
             FROM planning_events pe JOIN planning_assignments pa ON pa.event_id = pe.id
             JOIN planning_resources pr ON pr.id = pa.resource_id
             LEFT JOIN planning_orders o ON o.id = pe.planning_order_id
@@ -5762,7 +5808,14 @@ async function syncErpProduction({ from, to, summary = false } = {}) {
                 const poNo = String(r.po_no || '').trim();
                 const code = String(r.order_code || '').trim();
                 const planRow = byPo.get(poNo);
-                const list  = barsByPo.get(poNo) || barsByCode.get(code) || barsByCode.get(osCodeByMr.get(code)) || null;
+                const dateOf = d => (typeof d === 'string' ? d.slice(0, 10) : new Date(d).toLocaleDateString('en-CA'));
+                // only strips that EXISTED on the output's date take it: a strip
+                // planned later for the order's remaining quantity (the pool
+                // takes the ERP's output off that quantity) must not get the
+                // earlier output as "made" too (planner, 2026-12-06, 26UNBES002)
+                const existedOn = b => !b.created_on || String(b.created_on) <= dateOf(r.prod_date);
+                const list0 = barsByPo.get(poNo) || barsByCode.get(code) || barsByCode.get(osCodeByMr.get(code)) || null;
+                const list  = list0 && list0.some(existedOn) ? list0.filter(existedOn) : null;
                 if (!list) {
                     // Not planned on the board (no bar of this PO / order on a sewing line): the
                     // output the ERP booked on a line is still shown under THAT line as a bar-less,
