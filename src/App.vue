@@ -10644,6 +10644,9 @@ function scheduleQtyUpdates(s) {
                 if (swapped) toast(`${swapped} projection bar(s) replaced by their confirm orders on the board — Undo takes it back; Save keeps it`, 'ok');
             }
             catch (e) { console.warn('[projection swap] skipped:', e); }
+            // strips of one order + colour + delivery standing side by side become one
+            try { joinFlushOnOpen(sb); }
+            catch (e) { console.warn('[join on open] skipped:', e); }
         }
         syncOrdersListFromBoard();
         if (r.applied.length) {
@@ -10747,6 +10750,40 @@ function takeStripsOff(s, drop, undoLabel, out) {
     touchBoardCache(s);
     s.refreshRows?.();
     syncOrdersListFromBoard();
+}
+
+// ---------------------------------------------------------------------------
+// SIDE-BY-SIDE STRIPS JOIN WHEN THE BOARD IS OPENED (planner, 2026-12-06,
+// 26UNBES002 on CEIL Line 33: 1,150 + 1,149 of one order, colour and delivery
+// stood flush as two strips — "join them when the board opens"). Before, the
+// join ran only after the planner's own drop / Pull Forward (2026-11-29).
+// The same test as every join (tryMergeAdjacent): one order + colour +
+// delivery date, flush within SIDE_BY_SIDE_MS; the planner's keep-separate
+// tick, a completed strip, a later strip with production of its own and a
+// locked strip stay apart. The board's own edit: one Undo step, the removed
+// strip is cancelled in the DB only by the planner's Save.
+// ---------------------------------------------------------------------------
+let lastOpenJoin = { joined : 0, orders : [] };
+function joinFlushOnOpen(s) {
+    const out = { joined : 0, orders : [] };
+    lastOpenJoin = out;
+    if (!s || whatIfActive.value || boardFrozenNow() || apBusy.value) return out;
+    const lineIds = s.resourceStore.records.filter(r => r.data?.lineRow && !isHoldId(r.id)).map(r => r.id);
+    if (!lineIds.length) return out;
+    pushUndo(s, 'side-by-side strips joined on open');
+    const joined = joinSideBySide(s, lineIds);
+    if (!joined.length) { undoStack.pop(); undoDepth.value = undoStack.length; return out; }
+    out.joined = joined.length;
+    out.orders = [...new Set(joined.map(j => j.rec?.data?.raw?.mbmOrder || j.po).filter(Boolean))];
+    const touched = [...new Set(joined.map(j => lineIdOf(s, j.rec)).filter(Boolean))];
+    try { applyLearningCurves(s, { lineIds : touched }); } catch { /* annotation only */ }
+    invalidateBarsByLine();
+    recalcCapacity(s);
+    markBoardDirty();
+    touchBoardCache(s);
+    s.refreshRows?.();
+    toast(`${out.joined} side-by-side strip(s) of the same order + colour + delivery joined into one on open: ${out.orders.slice(0, 5).join(', ')}${out.orders.length > 5 ? ` … +${out.orders.length - 5} more` : ''}. Undo takes it back; Save keeps it`, 'ok');
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -17661,7 +17698,7 @@ onMounted(() => {
     };
 
     // Dev-console access for diagnostics
-    window.__mbm = { prof, syncOpts, autoPlan : autoPlanUnitBoard, save : () => saveToDb(), apiBase : () => API_BASE, settle : scheduleBoardSettle, pendingChanges : () => collectPendingChanges(getInstance()), boardState : () => snapshotBoardState(getInstance()), pickUp, placeCarried, cancelCarry, carried, uiHooks, carryDurOnLine, computeCarryPreview, runPlan : (o = {}) => runLiveOrderPlan(getInstance(), o), barDayQty, showDayPlanChips, clearDayPlanChips, resizeBars, snapSelectedToDayStart, boardReadOnly, boardLockHolder, syncBoardLock, groupMembersOf, consolidate, whatIfView, whatIfActive, applyLineHourRanges, apLockWindow, apGuard : () => apLockGuard, apReview : () => apReview.value, apPlanNotes : () => apPlanNotes.value, loadDiff : () => loadDiffFromDb(getInstance()), saveCheck : () => verifySavedPlan(getInstance()), applyStored : rows => applyStoredPositions(getInstance(), rows), apHorizon, confirmCompletion : () => lastConfirmCompletion, replaceProjections : (o = {}) => replaceProjectionsWithConfirms(getInstance(), o), dedupe : { run : () => dedupeConfirmBars(getInstance()), last : () => lastDedupe }, goneOrders : { run : () => removeGoneOrderBars(getInstance()), last : () => lastGoneOrders }, offBoard : { run : () => removeOffBoardBars(getInstance()), last : () => lastOffBoard }, projectionRestore : { run : () => restoreIncompleteProjections(getInstance()), last : () => lastRestore }, shortGroups : () => shortConfirmGroups(getInstance()), qtyUpdates : { run : () => applyErpQtyUpdates(getInstance()), last : () => lastQtyUpdate, schedule : () => scheduleQtyUpdates(getInstance()) }, newOrderPlan : { run : () => autoPlanNewOrders(getInstance()), last : () => lastNewOrderPlan }, ordersSummary : () => ordersSummary.value, ordersTile, tileAction, listRows : () => filteredErpOrders.value, rowShares, forecast : { feed : () => sewingFeed, refresh : () => loadSewingActualsForBoard(getInstance()), of : id => getInstance()?.eventStore.getById(id)?.data?.raw?.fc || null, window : FORECAST_WINDOW_DAYS },
+    window.__mbm = { prof, syncOpts, autoPlan : autoPlanUnitBoard, save : () => saveToDb(), apiBase : () => API_BASE, settle : scheduleBoardSettle, pendingChanges : () => collectPendingChanges(getInstance()), boardState : () => snapshotBoardState(getInstance()), pickUp, placeCarried, cancelCarry, carried, uiHooks, carryDurOnLine, computeCarryPreview, runPlan : (o = {}) => runLiveOrderPlan(getInstance(), o), barDayQty, showDayPlanChips, clearDayPlanChips, resizeBars, snapSelectedToDayStart, boardReadOnly, boardLockHolder, syncBoardLock, groupMembersOf, consolidate, whatIfView, whatIfActive, applyLineHourRanges, apLockWindow, apGuard : () => apLockGuard, apReview : () => apReview.value, apPlanNotes : () => apPlanNotes.value, loadDiff : () => loadDiffFromDb(getInstance()), saveCheck : () => verifySavedPlan(getInstance()), applyStored : rows => applyStoredPositions(getInstance(), rows), apHorizon, confirmCompletion : () => lastConfirmCompletion, replaceProjections : (o = {}) => replaceProjectionsWithConfirms(getInstance(), o), dedupe : { run : () => dedupeConfirmBars(getInstance()), last : () => lastDedupe }, goneOrders : { run : () => removeGoneOrderBars(getInstance()), last : () => lastGoneOrders }, joinOnOpen : { run : () => joinFlushOnOpen(getInstance()), last : () => lastOpenJoin }, offBoard : { run : () => removeOffBoardBars(getInstance()), last : () => lastOffBoard }, projectionRestore : { run : () => restoreIncompleteProjections(getInstance()), last : () => lastRestore }, shortGroups : () => shortConfirmGroups(getInstance()), qtyUpdates : { run : () => applyErpQtyUpdates(getInstance()), last : () => lastQtyUpdate, schedule : () => scheduleQtyUpdates(getInstance()) }, newOrderPlan : { run : () => autoPlanNewOrders(getInstance()), last : () => lastNewOrderPlan }, ordersSummary : () => ordersSummary.value, ordersTile, tileAction, listRows : () => filteredErpOrders.value, rowShares, forecast : { feed : () => sewingFeed, refresh : () => loadSewingActualsForBoard(getInstance()), of : id => getInstance()?.eventStore.getById(id)?.data?.raw?.fc || null, window : FORECAST_WINDOW_DAYS },
         api : { saveProdUpdatesDb, syncToApi, addStripNoteDb, loadProdUpdatesDb },
         unplanned, orderKeysOf, orderBoardKeys, erpOrderInfo, currentUnitId, enforceSewStartFloor, retireSewnProjections,
         ap  : { open : openAutoPlanAvail, run : runAutoPlanAvail, from : apFrom, to : apTo, lock : apApplyLock, keepStarted : apKeepStarted, busy : apBusy, last : () => apLastRun },
@@ -18640,7 +18677,7 @@ function findRowInfo(s, ev) {
 // walk the strips only.
 const FIND_OFF_LABEL = { complete : '✔ Complete', part : 'Part sewn', off : 'Not on board', unplanned : 'Unplanned', sewn : 'ERP sewn' };
 const FIND_OFF_NOTE  = {
-    complete  : 'Not on the board any more — sewn (the ERP\'s sewing output covers it). Complete = the output no strip on the board counts',
+    complete  : 'Not on the board any more — sewn (the ERP\'s sewing output covers it). Complete = the sewn pieces no strip on the board counts; Qty = those pieces + the 3 % plan allowance (3,768 pcs sewn = 3,881 plan qty), so the part is complete',
     part      : 'Not on the board — part of it is sewn (ERP), the rest stands on no strip',
     off       : 'Not on the board and nothing sewn of it — the next Auto plan restores it, or the plan lock keeps it off',
     unplanned : 'Not planned on the board yet',
@@ -19340,7 +19377,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                 <td><b>{{ r.order }}</b><span v-if="r.po && r.po !== r.order" class="fnd-po">{{ r.po }}</span></td>
                                 <td>{{ r.style }}<template v-if="r.color"> : {{ r.color }}</template></td>
                                 <td>{{ r.buyer }}</td>
-                                <td class="fnd-num">{{ r.offStatus === 'sewn' ? '—' : fmtQty(r.qty) }}</td>
+                                <td class="fnd-num" :title="r.off && r.offStatus === 'complete' ? `${fmtQty(r.done)} pcs sewn (ERP) = the whole part; ${fmtQty(r.qty)} is its plan qty — the pieces + the 3 % plan allowance` : ''">{{ r.offStatus === 'sewn' ? '—' : fmtQty(r.qty) }}</td>
                                 <td class="fnd-num" :class="{ 'fnd-cq' : r.done > 0 }">{{ r.done ? fmtQty(r.done) : '—' }}</td>
                                 <td v-if="r.off" colspan="3"><span class="fnd-st" :class="`fnd-st-${r.offStatus}`">{{ FIND_OFF_LABEL[r.offStatus] }}</span><span v-if="r.offStatus === 'complete'" class="fnd-st-note">not on board</span></td>
                                 <template v-else>
