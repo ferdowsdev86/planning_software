@@ -109,3 +109,32 @@ export function capToList({ parts = [], listPlanQty = null, onBoard = 0, minQty 
     }
     return out;
 }
+
+/**
+ * PRODUCTION NEVER SHOWS MORE THAN THE QUANTITY OF ITS ROW (planner,
+ * 2026-12-06, 26SPJCP081: the "Complete, not on board" part held 28,057 pcs
+ * and showed 29,186 made, while the strip on the line held 5,579 with 2,071
+ * made). The output beyond a row's quantity goes to the other rows of the
+ * same order that still have room — in the order given (strips first, the
+ * parts off the board after); output nobody has room for stays on the row it
+ * came from (the first one). The total never changes; rows without a
+ * quantity (the "ERP sewn" line) neither give nor take.
+ * @param {Array<{qty:number, done:number}>} parts  one order's rows, in receiving order
+ * @returns {number[]} the new `done` of every part, same order
+ */
+export function spillDone(parts = []) {
+    const done = parts.map(p => num(p.done));
+    let pool = 0;
+    const over = [];
+    parts.forEach((p, i) => {
+        const q = num(p.qty);
+        if (q > 0 && done[i] > q) { pool += done[i] - q; done[i] = q; over.push(i); }
+    });
+    if (!over.length) return parts.map(p => num(p.done));
+    parts.forEach((p, i) => {
+        const room = num(p.qty) - done[i];
+        if (pool > 0 && num(p.qty) > 0 && room > 0) { const t = Math.min(room, pool); done[i] += t; pool -= t; }
+    });
+    if (pool > 0) done[over[0]] += pool;
+    return done;
+}

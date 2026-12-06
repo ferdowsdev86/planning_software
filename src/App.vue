@@ -30,7 +30,7 @@ import { curveLag, consumePlan } from './learningCurveService.mjs';
 import { planQtyChange, orderShares, qtyTol } from './qtyUpdateService.mjs';
 import { planDedupe, uncoveredRows, applyCeiling } from './dedupeService.mjs';
 import { orderLineRows, lineDayRows, prodBaseRef } from './orderLines.mjs';
-import { groupOffBoard, poolOffBoard, capToList } from './findOffBoard.mjs';
+import { groupOffBoard, poolOffBoard, capToList, spillDone } from './findOffBoard.mjs';
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
 import { splitByDelivery, mergeSameSource } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
@@ -18784,6 +18784,17 @@ function runFind() {
         }
         const rank = { complete : 0, part : 1, off : 2, unplanned : 3, sewn : 4 };
         off.sort((a, b) => String(a.order).localeCompare(String(b.order), undefined, { numeric : true }) || (rank[a.offStatus] - rank[b.offStatus]) || String(a.color).localeCompare(String(b.color)));
+    }
+    // production never shows more than the quantity of its row: the surplus goes
+    // to another row of the same order that has room (strips first), see spillDone
+    {
+        const byOrderCode = new Map();
+        for (const r of [...rows, ...off]) byOrderCode.set(r.code, [...(byOrderCode.get(r.code) || []), r]);
+        for (const list of byOrderCode.values()) {
+            if (list.length < 2) continue;
+            const done = spillDone(list.map(r => ({ qty : r.qty, done : r.done })));
+            list.forEach((r, i) => { r.done = done[i]; });
+        }
     }
     // the strips first (Next / Prev walk them), the parts off the board after them
     findResults.value = [...rows, ...off];

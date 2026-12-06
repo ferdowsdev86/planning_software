@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { groupOffBoard, poolOffBoard, capToList } from './findOffBoard.mjs';
+import { groupOffBoard, poolOffBoard, capToList, spillDone } from './findOffBoard.mjs';
 
 const planQty = q => (q > 0 ? q + Math.round(q * 0.03) : 0);
 
@@ -62,4 +62,17 @@ test('capToList: a part inside the list stays, one beyond it is cut or goes; unk
     assert.deepEqual(capToList({ parts, listPlanQty : 1600, onBoard : 1000 }).map(p => [p.qty, p.status]), [[300, 'complete'], [300, 'unplanned']]);
     assert.deepEqual(capToList({ parts, listPlanQty : 1003, onBoard : 1000 }).map(p => [p.qty, p.status]), [[0, 'sewn']]);
     assert.equal(capToList({ parts, listPlanQty : null, onBoard : 1000 }), parts);
+});
+
+test('26SPJCP081: the part off the board made more than its quantity — the surplus goes to the strip on the line', () => {
+    const done = spillDone([{ qty : 5579, done : 2071 }, { qty : 28057, done : 29186 }]);
+    assert.deepEqual(done, [3200, 28057]);
+    assert.equal(done[0] + done[1], 2071 + 29186);
+});
+
+test('spillDone: nobody has room — the surplus stays where it was; rows without quantity neither give nor take', () => {
+    assert.deepEqual(spillDone([{ qty : 100, done : 130 }, { qty : 50, done : 50 }]), [130, 50]);
+    assert.deepEqual(spillDone([{ qty : 100, done : 90 }, { qty : 0, done : 400 }]), [90, 400]);
+    assert.deepEqual(spillDone([{ qty : 100, done : 120 }, { qty : 100, done : 10 }, { qty : 100, done : 95 }]), [100, 30, 95]);
+    assert.deepEqual(spillDone([]), []);
 });
