@@ -24,6 +24,7 @@ import { lockBeat } from './boardLockRule.mjs';
 import { mrSourceOkSql, mrSourceOkRow, LIST_ORDER_TYPES, listTypeOk, listTypeOkSql, listTypePoolSql, sqlNotIn, pickSourceWinners, osPoColorQtySql, osColorKeySql } from './orderSources.mjs';
 import { osPlannedByPo, takeFromMrRows } from './osTwin.mjs';
 import { listCeilingOf, isGslCode } from './listCeiling.mjs';
+import { scopeToList } from './osListScope.mjs';
 
 const {
     DB_HOST = '10.135.50.27',
@@ -6005,6 +6006,34 @@ app.get(`${BASE}/production-reconcile`, async (req, res) => {
 //          from / to: yyyy-mm-dd (with an order or style, from is optional)
 //   rows: the production table's own shape (event_ref erp-<po>:po<po>:<line>)
 // --------------------------------------------------------------------------
+// What the Orders list holds of MBM orders handed to OS (osListScope.mjs): MBM
+// order code → (ERP po_id → quantity its ACTIVE GSL orders hold of that PO)
+async function osListHeld(codes, q = pool) {
+    const held = new Map();
+    const mr = [...new Set((codes || []).map(c => String(c || '').trim()).filter(Boolean))];
+    if (!mr.length) return held;
+    try {
+        const [osList] = await q.query(`SELECT os_order_code, mr_order_code FROM \`${OS_DB}\`.os_orders WHERE status = 1 AND mr_order_code IN (?)`, [mr]);
+        if (!osList.length) return held;
+        const mrOf = new Map(osList.map(o => [String(o.os_order_code), String(o.mr_order_code)]));
+        const [rows] = await q.query(`SELECT order_code, erp_po_id, order_quantity FROM planning_orders
+                                       WHERE order_code IN (?) AND erp_po_id LIKE 'os-c-%' AND planning_status != 'cancelled'`, [[...mrOf.keys()]]);
+        const ids = rows.map(r => Number(String(r.erp_po_id).slice(5))).filter(v => v > 0);
+        if (!ids.length) return held;
+        const [oc] = await q.query(`SELECT id, po_id FROM \`${OS_DB}\`.os_order_color WHERE id IN (?)`, [ids]);
+        const poOf = new Map(oc.map(c => [Number(c.id), Number(c.po_id)]));
+        for (const r of rows) {
+            const po = poOf.get(Number(String(r.erp_po_id).slice(5)));
+            const code = mrOf.get(String(r.order_code));
+            if (!po || !code) continue;
+            if (!held.has(code)) held.set(code, new Map());
+            held.get(code).set(po, (held.get(code).get(po) || 0) + (Number(r.order_quantity) || 0));
+        }
+    }
+    catch (e) { console.warn(`[osListHeld] skipped: ${e.message}`); return new Map(); }
+    return held;
+}
+
 app.get(`${BASE}/production-history`, async (req, res) => {
     const ymd = v => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '').slice(0, 10)) ? String(v).slice(0, 10) : null);
     const order = String(req.query.order || '').trim().slice(0, 80);
@@ -6031,7 +6060,7 @@ app.get(`${BASE}/production-history`, async (req, res) => {
             args.push(like(order), like(order), like(order), ...mr);
         }
         if (style) { where.push('d.e_stl_no LIKE ?'); args.push(like(style)); }
-        const [erp] = await pool.query(`
+        const [erpAll] = await pool.query(`
             SELECT d.po_id, MAX(COALESCE(NULLIF(d.e_po_no, ''), po.po_no)) AS po_no, MAX(d.e_order_code) AS order_code, MAX(d.e_stl_no) AS style, MAX(d.e_clr_name) AS color,
                    MAX(po.po_qty) AS po_qty, DATE_FORMAT(d.prod_date, '%Y-%m-%d') AS prod_date, SUM(d.prod_qty) AS qty,
                    hl.hr_line_name AS erp_line, u.hr_unit_short_name AS erp_unit
@@ -6042,6 +6071,8 @@ app.get(`${BASE}/production-history`, async (req, res) => {
              WHERE ${where.join(' AND ')}
              GROUP BY d.po_id, d.prod_date, u.hr_unit_short_name, hl.hr_line_name
              ORDER BY d.prod_date`, args);
+        // only what the Orders list holds of an order handed to OS (osListScope.mjs)
+        const erp = scopeToList(erpAll, await osListHeld(erpAll.map(r => r.order_code)));
         const rows = erp.filter(r => Number(r.qty) > 0).map(r => {
             const res  = erpLineToBoard(r.erp_unit, r.erp_line);
             const name = String(r.erp_line || '').trim();
