@@ -2901,18 +2901,53 @@ async function coveredRowIds(conn, ids = null) {
         ? ` AND (e.planning_order_id IN (${list.map(() => '?').join(',')}) OR ${list.map(() => "e.notes LIKE CONCAT('%', ?, '%')").join(' OR ')})`
         : '';
     const [rows] = await conn.query(
-        `SELECT e.planning_order_id, e.notes
+        `SELECT e.planning_order_id, e.planned_quantity, e.notes
            FROM planning_events e
            JOIN planning_assignments a ON a.event_id = e.id
            JOIN planning_resources r ON r.id = a.resource_id AND r.resource_code NOT LIKE 'HOLD-%'
           WHERE e.event_status != 'cancelled'${where}`,
         list ? [...list, ...list.map(String)] : []);
-    const out = new Set();
+    // A bar always covers the row it is ANCHORED on. Its notes.idList (the
+    // PO group the bar once stood for) covers the OTHER rows only while the
+    // group still adds up: live bars of the group + the group's sewn output
+    // ≥ the rows' quantity. Before this check, one 3,378-pc strip whose
+    // sibling strips had been cancelled kept claiming the whole 15,000-pc
+    // group (26SPNAU027): three rows read fully_planned with no bar and no
+    // pool row — 12,072 pcs planned nowhere that no Auto plan could see.
+    const anchor = new Set();
+    const groups = new Map();   // sorted idList → { ids, barQty }
     for (const e of rows) {
-        if (Number(e.planning_order_id) > 0) out.add(Number(e.planning_order_id));
+        const a = Number(e.planning_order_id);
+        if (a > 0) anchor.add(a);
         let n = {};
         try { n = JSON.parse(e.notes || '{}') || {}; } catch { /* no group */ }
-        if (Array.isArray(n.idList)) for (const i of n.idList) { if (Number(i) > 0) out.add(Number(i)); }
+        const idl = Array.isArray(n.idList) ? n.idList.map(Number).filter(v => v > 0) : [];
+        if (!idl.length) continue;
+        const key = [...idl].sort((x, y) => x - y).join(',');
+        const g = groups.get(key) || groups.set(key, { ids : idl, barQty : 0 }).get(key);
+        g.barQty += Number(e.planned_quantity) || 0;
+    }
+    const out = new Set(anchor);
+    const pend = [...groups.values()]
+        .map(g => ({ ...g, extra : g.ids.filter(i => !anchor.has(i)) }))
+        .filter(g => g.extra.length);
+    if (pend.length) {
+        const allIds = [...new Set(pend.flatMap(g => g.ids))];
+        const ph = allIds.map(() => '?').join(',');
+        const [qr] = await conn.query(
+            `SELECT id, order_quantity, erp_po_id, po_number, prod_unit, unit_id, shipment_date
+               FROM planning_orders WHERE id IN (${ph})`, allIds);
+        const qtyOf = new Map(qr.map(r => [Number(r.id), Number(r.order_quantity) || 0]));
+        let sew = new Map();
+        try { sew = await sewingOutputForRows(qr, conn); }
+        catch (e) { console.warn(`[order-status] sewing output skipped in coverage: ${e.message}`); }
+        for (const g of pend) {
+            const rowsQty = g.ids.reduce((t, i) => t + (qtyOf.get(i) || 0), 0);
+            const sewn = g.ids.reduce((t, i) => t + (sew.get(i)?.sewn || 0), 0);
+            // bars carry the +3 % plan quantity, so a fully standing group
+            // always passes; a group whose strips were cancelled does not
+            if (g.barQty + sewn + 0.5 >= rowsQty) for (const i of g.extra) out.add(i);
+        }
     }
     return out;
 }
