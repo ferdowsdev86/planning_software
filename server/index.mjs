@@ -5695,7 +5695,12 @@ app.get(`${BASE}/board-snapshots/:id/compare`, async (req, res) => {
 //   the manual POST /production-sync stay; PROD_AUTO_SYNC=1 in the
 //   environment turns the schedule back on.
 // --------------------------------------------------------------------------
-const PROD_AUTO_SYNC  = process.env.PROD_AUTO_SYNC === '1';
+// 2026-12-09 (planner: "stop auto production — from now on the daily production is
+// updated by the user by hand"): NO scheduled sync, whatever the environment says —
+// PROD_AUTO_SYNC=1 in a .env / pm2 config no longer turns it on. What stays is
+// what the planner starts herself: the "Sync ERP now" button of the Daily production
+// update dialog and POST /production-sync.
+const PROD_AUTO_SYNC  = false;
 const PROD_SYNC_TIMES = ['18:00', '23:30'];
 const PROD_SYNC_FROM  = '2026-09-26';        // daily rows start here; before it: one summary row per PO
 const PROD_SUMMARY_TO = '2026-09-25';
@@ -6338,7 +6343,7 @@ app.listen(PORT, () => {
         setInterval(prodSyncTick, 60000);
         console.log(`[prod-sync] ERP production sync at ${PROD_SYNC_TIMES.join(' & ')} ${SNAP_TZ} (daily rows from ${PROD_SYNC_FROM})`);
     }
-    else console.log('[prod-sync] automatic ERP production sync is OFF for every board (production is entered by hand) — POST /production-sync runs it on demand');
+    else console.log('[prod-sync] automatic ERP production sync is OFF for every board (production is entered by hand; PROD_AUTO_SYNC is ignored) — the "Sync ERP now" button / POST /production-sync run it on demand');
     ensureUsersTable().catch(e => console.error('[users] table init failed:', e.message));
     ensureStripNotesTable().catch(e => console.error('[strip-notes] table init failed:', e.message));
     ensureBuyerColorsTable().catch(e => console.error('[buyer-colors] table init failed:', e.message));
