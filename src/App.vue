@@ -18863,6 +18863,9 @@ function runFind() {
         held.onBoard += info.qty;
         if (raw.listQty != null) held.list = planQtyOf(Math.max(0, Number(raw.listQty) - (Number(raw.listGsl) || 0)));
         held.total = Math.max(held.total, Number(raw.orderTotalQty) || 0);
+        // an order's projection strip (no PO) is the order's whole plan: its confirm rows
+        // not swapped in yet are the SAME quantity, not a second one
+        if (orderTypeOf(raw.po, raw.orderType) === 'projection') held.proj = (held.proj || 0) + info.qty;
         orders.set(info.code, held);
         const gid = findGroupId(raw);
         let grp = null;
@@ -18937,7 +18940,18 @@ function runFind() {
             const held = orders.get(code);
             const listPlanQty = held ? (held.list ?? (held.total > 0 ? planQtyOf(held.total) : null)) : null;
             const kept = capToList({ parts : list.map(r => ({ ...r, status : r.offStatus })), listPlanQty, onBoard : held?.onBoard || 0 });
-            for (const { status, ...r } of kept) off.push({ ...r, offStatus : status, note : FIND_OFF_NOTE[status] || '', line : FIND_OFF_LABEL[status] || 'Not on board' });
+            // …the projection strip on the board stands for the unplanned rows (planner, 2026-12-09,
+            // 26SPNAU042: strip 1,236 on Line 04 + the same PO "Unplanned 1,236" = 2,472 plan qty)
+            let cover = held?.proj || 0;
+            for (const { status, ...r } of kept) {
+                if (status === 'unplanned' && cover > 0) {
+                    const was = r.qty, take = Math.min(was, cover);
+                    cover -= take;
+                    r.qty -= take;
+                    if (r.qty < Math.max(5, was * 0.03)) continue;     // a rounding leftover of the +3 %
+                }
+                off.push({ ...r, offStatus : status, note : FIND_OFF_NOTE[status] || '', line : FIND_OFF_LABEL[status] || 'Not on board' });
+            }
         }
         const rank = { complete : 0, part : 1, off : 2, unplanned : 3, sewn : 4 };
         off.sort((a, b) => String(a.order).localeCompare(String(b.order), undefined, { numeric : true }) || (rank[a.offStatus] - rank[b.offStatus]) || String(a.color).localeCompare(String(b.color)));
@@ -19113,13 +19127,13 @@ function findReportHtml() {
 <td>${r.off ? '—' : esc(fmtDate(r.start))}</td><td>${r.off ? '—' : esc(fmtDate(r.rec?.endDate))}</td><td>${r.ship ? esc(fmtDate(r.ship)) : '—'}</td><td>${esc(findStatusText(r))}</td></tr>`).join('');
     return `<h2 style="margin:0 0 4px">Find strips — ${esc(currentBoard.value?.name || currentBoard.value?.unitName || 'board')}</h2>
 <div style="margin:0 0 8px;font-size:9pt">${esc(findCriteriaText())} · <b>${findLiveCount.value}</b> strip(s)${findOffCount.value ? ` + <b>${findOffCount.value}</b> row(s) not on the board` : ''} · Plan qty <b>${fmtQty(findTotalQty.value)}</b> · ${esc(new Date().toLocaleString())}</div>
-${(() => { const p = findPlanSummary.value, o = findOrderSummary.value; if (!p || !o) return ''; return `<table style="margin:0 0 8px;width:auto"><tr><th colspan="2">Plan summary</th><th colspan="2">Order summary</th></tr>
-<tr><td>Strips</td><td style="text-align:right">${p.strips}</td><td>Orders</td><td style="text-align:right">${o.orders}</td></tr>
-<tr><td>Remain qty (plan ${fmtQty(p.qty)} − complete ${fmtQty(p.done)})</td><td style="text-align:right">${fmtQty(p.remain)}</td><td>POs</td><td style="text-align:right">${o.pos}</td></tr>
-<tr><td>On lines / Holding Row (remaining)</td><td style="text-align:right">${p.onLine} (${fmtQty(p.onLineRemain)}) / ${p.hold} (${fmtQty(p.holdRemain)})</td><td>Order qty</td><td style="text-align:right">${fmtQty(o.orderQty)}</td></tr>
-<tr><td>Not on board: complete / other</td><td style="text-align:right">${p.offDone} (${fmtQty(p.offDoneQty)}) / ${p.offOpen} (${fmtQty(p.offOpenQty)})</td><td>Completed</td><td style="text-align:right">${o.doneQty ? fmtQty(o.doneQty) : '—'}</td></tr>
-<tr><td>Lines used</td><td style="text-align:right">${p.lines}</td><td>Buyers</td><td>${esc(o.buyers.join(', '))}</td></tr>
-<tr><td>Plan span</td><td>${esc(p.first)} → ${esc(p.last)}</td><td>Shipment</td><td>${esc(o.shipFirst)} → ${esc(o.shipLast)}</td></tr></table>`; })()}
+${(() => { const p = findPlanSummary.value, o = findOrderSummary.value; if (!p || !o) return ''; return `<table style="margin:0 0 8px;width:auto"><tr><th colspan="2">Order summary</th><th colspan="2">Plan summary</th></tr>
+<tr><td>Orders</td><td style="text-align:right">${o.orders}</td><td>Strips</td><td style="text-align:right">${p.strips}</td></tr>
+<tr><td>POs</td><td style="text-align:right">${o.pos}</td><td>Remain qty (plan ${fmtQty(p.qty)} − complete ${fmtQty(p.done)})</td><td style="text-align:right">${fmtQty(p.remain)}</td></tr>
+<tr><td>Order qty</td><td style="text-align:right">${fmtQty(o.orderQty)}</td><td>On lines / Holding Row (remaining)</td><td style="text-align:right">${p.onLine} (${fmtQty(p.onLineRemain)}) / ${p.hold} (${fmtQty(p.holdRemain)})</td></tr>
+<tr><td>Completed</td><td style="text-align:right">${o.doneQty ? fmtQty(o.doneQty) : '—'}</td><td>Not on board: complete / other</td><td style="text-align:right">${p.offDone} (${fmtQty(p.offDoneQty)}) / ${p.offOpen} (${fmtQty(p.offOpenQty)})</td></tr>
+<tr><td>Buyers</td><td>${esc(o.buyers.join(', '))}</td><td>Lines used</td><td style="text-align:right">${p.lines}</td></tr>
+<tr><td>Shipment</td><td>${esc(o.shipFirst)} → ${esc(o.shipLast)}</td><td>Plan span</td><td>${esc(p.first)} → ${esc(p.last)}</td></tr></table>`; })()}
 <table><thead><tr><th>#</th><th>Order</th><th>PO</th><th>Style : Colour</th><th>Buyer</th><th>Plan Qty</th><th>Complete</th><th>Line</th><th>Floor</th><th>Unit</th><th>Start</th><th>End</th><th>Ship</th><th>Status</th></tr></thead>
 <tbody>${rows}</tbody><tfoot><tr><td colspan="5" style="text-align:right"><b>Total plan qty</b></td><td style="text-align:right"><b>${fmtQty(findTotalQty.value)}</b></td><td style="text-align:right"><b>${findTotalDone.value ? fmtQty(findTotalDone.value) : '—'}</b></td><td colspan="7"></td></tr></tfoot></table>`;
 }
@@ -19528,6 +19542,15 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                 </div>
                 <div v-if="findPlanSummary && findOrderSummary" class="fnd-sums">
                     <div class="fnd-sum-box">
+                        <div class="fnd-sum-h">Order summary</div>
+                        <div><span>Orders</span><b>{{ findOrderSummary.orders }}</b></div>
+                        <div><span>POs</span><b>{{ findOrderSummary.pos }}</b></div>
+                        <div><span>Order qty</span><b :title="findOrderSummary.stripOrderQty !== findOrderSummary.orderQty ? `the matched strips carry ${fmtQty(findOrderSummary.stripOrderQty)} of it` : 'ERP order quantity of the matched orders'">{{ fmtQty(findOrderSummary.orderQty) }}</b></div>
+                        <div><span>Completed</span><b>{{ findOrderSummary.doneQty ? fmtQty(findOrderSummary.doneQty) : '—' }}</b></div>
+                        <div><span>Buyers</span><b :title="findOrderSummary.buyers.join(', ')">{{ findOrderSummary.buyers.slice(0, 3).join(', ') }}{{ findOrderSummary.buyers.length > 3 ? ` +${findOrderSummary.buyers.length - 3}` : '' }}</b></div>
+                        <div><span>Shipment</span><b>{{ findOrderSummary.shipFirst }} → {{ findOrderSummary.shipLast }}</b></div>
+                    </div>
+                    <div class="fnd-sum-box">
                         <div class="fnd-sum-h">Plan summary</div>
                         <div><span>Strips</span><b>{{ findPlanSummary.strips }}</b></div>
                         <div :title="`Plan qty ${fmtQty(findPlanSummary.qty)} − complete ${fmtQty(findPlanSummary.done)}`"><span>Remain qty</span><b>{{ fmtQty(findPlanSummary.remain) }}</b></div>
@@ -19538,15 +19561,6 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <div><span>Lines used</span><b>{{ findPlanSummary.lines }}</b></div>
                         <div><span>Plan span</span><b>{{ findPlanSummary.first }} → {{ findPlanSummary.last }}</b></div>
                         <div v-if="findPlanSummary.completed"><span>Completed</span><b>{{ findPlanSummary.completed }}</b></div>
-                    </div>
-                    <div class="fnd-sum-box">
-                        <div class="fnd-sum-h">Order summary</div>
-                        <div><span>Orders</span><b>{{ findOrderSummary.orders }}</b></div>
-                        <div><span>POs</span><b>{{ findOrderSummary.pos }}</b></div>
-                        <div><span>Order qty</span><b :title="findOrderSummary.stripOrderQty !== findOrderSummary.orderQty ? `the matched strips carry ${fmtQty(findOrderSummary.stripOrderQty)} of it` : 'ERP order quantity of the matched orders'">{{ fmtQty(findOrderSummary.orderQty) }}</b></div>
-                        <div><span>Completed</span><b>{{ findOrderSummary.doneQty ? fmtQty(findOrderSummary.doneQty) : '—' }}</b></div>
-                        <div><span>Buyers</span><b :title="findOrderSummary.buyers.join(', ')">{{ findOrderSummary.buyers.slice(0, 3).join(', ') }}{{ findOrderSummary.buyers.length > 3 ? ` +${findOrderSummary.buyers.length - 3}` : '' }}</b></div>
-                        <div><span>Shipment</span><b>{{ findOrderSummary.shipFirst }} → {{ findOrderSummary.shipLast }}</b></div>
                     </div>
                 </div>
                 </div>
