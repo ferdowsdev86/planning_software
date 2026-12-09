@@ -25,6 +25,7 @@ import { boardProduction, lastWorkingDayBefore } from './prodDayRules.mjs';
 import { planRestore, projectionCodes } from './projectionRestore.mjs';
 import { mergeReportRows, poTotals, poKeyOf } from './prodReportRows.mjs';
 import { HOLD_AUTO_MANPOWER, HOLD_MANUAL_MANPOWER } from './holdManpower.mjs';
+import { groupAllocation } from './groupShares.mjs';
 import { orderErpOpen } from './orderCompleteRule.mjs';
 import { balanceSplits } from './equalOrderService.mjs';
 import { curveLag, consumePlan } from './learningCurveService.mjs';
@@ -11824,7 +11825,8 @@ function overlayBoardPlacements(rows) {
                 ids   : new Set((raw.idList || []).map(String).concat(raw.dbId != null ? [String(raw.dbId)] : [])),
                 // the group's actual ERP sewing output (server: groupSewn) — a bar
                 // planned for the REMAINING quantity is the whole rest of its rows
-                gid   : String(raw.id || ''), sewn : Number(raw.groupSewn) || 0
+                gid   : String(raw.id || ''), sewn : Number(raw.groupSewn) || 0,
+                qty   : Number(raw.qty) || 0, made : Number(raw.made) || 0
             });
         }
         else {
@@ -11850,6 +11852,42 @@ function overlayBoardPlacements(rows) {
         const ids = [u.dbId, ...(Array.isArray(u.idList) ? u.idList : [])].filter(i => i != null).map(String);
         if (ids.length) poolSewn.push({ ids, sewn : Number(u.sewn) });
     }
+    // A strip that carries SEVERAL PO rows (colours) of an order (idList) is
+    // one quantity for all of them — it must not be counted once per row
+    // (planner, 2026-12-09, 26SPNAU027: 15,000 order, 9,405 sewn, one 3,378
+    // strip on Line 06 with 558 pcs left to sew — three colour rows said
+    // "Planned" each against the whole strip, the tiles Planned 15,000 /
+    // Unplanned 0, and the 5,487 pcs left nowhere to be seen). When the
+    // group's strips do not cover what is left of the group (ΣPO qty − ERP
+    // output), their quantity is shared over the rows, row after row, each up
+    // to what is left of it, and the rows that stay short show unplanned.
+    const groupAllocCache = new Map();
+    const groupAllocOf = (r, hits, rowIds) => {
+        const rid = new Set(rowIds);
+        const span = hits.filter(h => h.ids.size > 1 && [...h.ids].some(i => !rid.has(i)));
+        if (!span.length) return null;
+        const order = String(r.mbmOrder);
+        const key = order + '|' + span.map(h => h.gid).sort().join(',');
+        if (!groupAllocCache.has(key)) {
+            const union = new Set();
+            for (const h of span) h.ids.forEach(i => union.add(i));
+            const bars = (confirmByOrder.get(order) || []).filter(c => [...c.ids].some(i => union.has(i)));
+            const members = rows.filter(x => x.orderType === 'confirm' && String(x.mbmOrder) === order && x.status !== 'completed'
+                && (x.poDetails || []).some(d => union.has(String(d.id))));
+            // what is still to sew on the strips: their plan minus the output they hold
+            const linePool = bars.filter(b => !b.hold).reduce((t, b) => t + Math.max(0, b.qty - b.made), 0);
+            const holdPool = bars.filter(b => b.hold).reduce((t, b) => t + b.qty, 0);
+            const byKey = groupAllocation(
+                members.map((x, i) => ({ key : i, qty : Number(x.qty) || Number(x.orderQty) || 0,
+                    // the ERP output of the PO row
+                    sewn : Math.max(0, Number(x.sewnQty) || 0) })),
+                linePool, holdPool, planQtyOf);
+            const alloc = new Map();
+            if (byKey) members.forEach((x, i) => alloc.set(x, byKey.get(i)));
+            groupAllocCache.set(key, alloc);
+        }
+        return groupAllocCache.get(key).get(r) || null;
+    };
     for (const r of rows) {
         if (!r.mbmOrder) continue;
         if (r.orderType === 'confirm') {
@@ -11883,7 +11921,8 @@ function overlayBoardPlacements(rows) {
             // Only part of the colour group is on a line (a 33-pc strip of a 1,606-pc
             // group): the row stays unplanned — no line, no dates — with the planned
             // part noted beside the status, so the rest is still there to plan
-            const onBoardQty = onLine.reduce((t, h) => t + (Number(h.ev.data?.raw?.qty) || 0), 0);
+            let onBoardQty = onLine.reduce((t, h) => t + (Number(h.ev.data?.raw?.qty) || 0), 0);
+            let onHoldQty  = onHold.reduce((t, h) => t + (Number(h.ev.data?.raw?.qty) || 0), 0);
             // The row is one colour group: compare with ITS PO qty, not the whole
             // order's qty across colours (26S2BUS002 BEIGE 1,000 of a 3,000 order
             // with 1,030 on Line 04 is planned, not "unplanned")
@@ -11898,12 +11937,15 @@ function overlayBoardPlacements(rows) {
                 for (const h of hits) { if (h.sewn > 0 && !seenG.has(h.gid) && [...h.ids].every(i => idSet.has(i))) { seenG.add(h.gid); sewn += h.sewn; } }
                 for (const g of poolSewn) if (g.ids.every(i => idSet.has(i))) sewn += g.sewn;
             }
-            const rowQtyPlan = planQtyOf(Math.max(0, (Number(r.qty) || Number(r.orderQty) || 0) - sewn));
+            let rowQtyPlan = planQtyOf(Math.max(0, (Number(r.qty) || Number(r.orderQty) || 0) - sewn));
+            // a strip over several PO rows that does not cover what is left of them
+            const share = onLine.length || onHold.length ? groupAllocOf(r, hits, rowIds) : null;
+            if (share) { onBoardQty = share.line; onHoldQty = share.hold; rowQtyPlan = share.cap; }
             r.replaced = false;
             // where the group stands (plan pieces) for the quantity tiles,
             // and whether the lock keeps a missing part off the board
             r.lineQtyPlan = onBoardQty;
-            r.holdQtyPlan = onHold.reduce((t, h) => t + (Number(h.ev.data?.raw?.qty) || 0), 0);
+            r.holdQtyPlan = onHoldQty;
             r.restLocked  = restLockedBy(onLine.map(h => h.ev));
             if (onLine.length && !(rowQtyPlan > 0 && onBoardQty < rowQtyPlan * 0.9)) {
                 r.status = 'planned'; r.planned = true;
