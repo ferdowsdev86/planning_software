@@ -6928,7 +6928,7 @@ async function runOrderReconcile() {
         if (p.stranded) lines.push(`${p.stranded} unplanned row(s) of orders ON the board hold ${fmtQty(p.strandedQty)} pcs on no bar — their remaining (unsewn) quantity goes to the Holding Row.`);
         if (!window.confirm(`${lines.join('\n')}\n\nApply? (ghost rows → Unplanned · remaining quantity → Holding Row)`)) return;
         const r = await reconcileOrderStatusDb(authUser.value?.username || currentUser.value?.username);
-        toast(`Reconciled: ${r.rows} row(s) released · ${r.parked} bar(s) parked on the Holding Row (${fmtQty(r.parkedQty)} pcs remaining) — reopen the board to see them`, 'ok');
+        toast(`Reconciled: ${r.rows} row(s) released · ${r.parked} bar(s) parked (${fmtQty(r.parkedQty)} pcs) · ${r.topped || 0} order top-up bar(s) (${fmtQty(r.toppedQty || 0)} pcs) on the Holding Row — reopen the board to see them`, 'ok');
     }
     catch (e) { toast(`Reconcile failed: ${e.message}`, 'error'); }
 }

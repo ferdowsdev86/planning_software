@@ -2976,7 +2976,14 @@ async function releaseOrderRows(conn, ids) {
 // 'unplanned'. Projection rows (erp_po_id 'proj-%') follow their ev-proj bar
 // in the sync's own pass; completed / cancelled rows are never touched.
 // Runs after every ERP sync; GET /order-status/orphans previews it.
+let orderStatusBusy = false;   // one reconcile at a time — the 15-minute sync and a Tools click must not park against each other (deadlocks)
 async function reconcileOrderStatus(conn, tag = 'sync', { dry = false } = {}) {
+    if (!dry && orderStatusBusy) return { rows : 0, qty : 0, perUnit : {}, dry, parked : 0, parkedQty : 0, busy : true };
+    if (!dry) orderStatusBusy = true;
+    try { return await reconcileOrderStatusRun(conn, tag, { dry }); }
+    finally { if (!dry) orderStatusBusy = false; }
+}
+async function reconcileOrderStatusRun(conn, tag = 'sync', { dry = false } = {}) {
     const covered = await coveredRowIds(conn);
     const [rows] = await conn.query(
         `SELECT id, order_code, color, buyer_name, unit_id, prod_unit, order_quantity, erp_po_id, po_number, shipment_date FROM planning_orders
@@ -3022,10 +3029,129 @@ async function reconcileOrderStatus(conn, tag = 'sync', { dry = false } = {}) {
             out.stranded = stranded.length;
             out.strandedQty = stranded.reduce((t, r) => t + (Number(r.order_quantity) || 0), 0);
             Object.assign(out, await parkReleasedRows(conn, stranded));
+            // order-level arithmetic last: whatever per-row attribution said,
+            // an order whose bars + off-board output miss its plan quantity
+            // gets a top-up bar for the difference
+            Object.assign(out, await topUpOrderGaps(conn));
         }
     }
     catch (e) { console.warn(`[order-status] ${tag}: parking stranded rows failed — ${e.message}`); }
     return out;
+}
+
+// ORDER-LEVEL top-up (planner, 2026-12-09, 26SPNAU027 again): the per-row
+// sewn attribution can declare one colour row sewn in full (the lot rule
+// filled 2TK's 8,400 outright) while the ORDER still misses quantity — the
+// Find panel showed the gap (plan 15,450 − bars 7,657 − off-board sewn
+// 6,585 = 1,208 pcs) but no row-wise pass could see it. This pass redoes
+// exactly that arithmetic per order: plan quantity of its confirm rows,
+// minus the live bars' plan quantity, minus the sewn output that happened
+// OFF the bars (order raw sewn − production recorded on the live bars).
+// A gap of 25+ pcs becomes ONE parked top-up bar (EV-C<row>-SEW-TOPUP) on
+// the Holding Row, resized on later runs while it still stands there — a
+// top-up the planner moved to a line is never touched again.
+async function topUpOrderGaps(conn) {
+    const CAP = 100, FLOOR = 25;
+    // confirm rows + live-bar plan totals per order, one round trip each
+    const [rows] = await conn.query(
+        `SELECT po.order_code, SUM(ROUND(po.order_quantity * 1.03)) AS planQty, COUNT(*) AS nRows
+           FROM planning_orders po
+          WHERE po.erp_po_id IS NOT NULL AND po.erp_po_id NOT LIKE 'proj-%'
+            AND po.planning_status NOT IN ('completed', 'cancelled')
+          GROUP BY po.order_code`);
+    const [bars] = await conn.query(
+        `SELECT po.order_code, SUM(e.planned_quantity) AS barQty,
+                SUM((SELECT COALESCE(SUM(d.prod_qty), 0) FROM day_production_update_plan d WHERE d.event_id = e.id)) AS madeQty
+           FROM planning_events e
+           JOIN planning_orders po ON po.id = e.planning_order_id
+           JOIN planning_assignments a ON a.event_id = e.id
+          WHERE e.event_status != 'cancelled'
+          GROUP BY po.order_code`);
+    const barOf = new Map(bars.map(b => [b.order_code, b]));
+    const short = rows
+        .map(r => ({ ...r, bar : barOf.get(r.order_code) }))
+        .filter(r => r.bar && Number(r.bar.barQty) > 0)
+        .map(r => ({ ...r, gap0 : Number(r.planQty) - Number(r.bar.barQty) }))
+        .filter(r => r.gap0 >= FLOOR)
+        .slice(0, CAP * 3);
+    if (!short.length) return { topped : 0, toppedQty : 0 };
+    let topped = 0, toppedQty = 0;
+    for (const o of short.slice(0, CAP)) {
+      try {
+        // the order's raw ERP sewing output (uncapped, PO level)
+        const [oRows] = await conn.query(
+            `SELECT id, order_quantity, erp_po_id, po_number, prod_unit, unit_id, shipment_date, buyer_name, order_code, color
+               FROM planning_orders WHERE order_code = ? AND erp_po_id IS NOT NULL AND erp_po_id NOT LIKE 'proj-%'
+                AND planning_status NOT IN ('completed', 'cancelled')`, [o.order_code]);
+        let rawSewn = 0;
+        try {
+            const sew = await sewingOutputForRows(oRows, conn);
+            rawSewn = oRows.reduce((t, r) => t + (Number(sew.get(Number(r.id))?.sewn) || 0), 0);
+        }
+        catch { /* no output data — the bars alone decide */ }
+        const offBoardSewn = Math.max(0, rawSewn - (Number(o.bar.madeQty) || 0));
+        const gap = Math.round(Number(o.planQty) - Number(o.bar.barQty) - offBoardSewn);
+        // the row the top-up anchors on: the largest row with no live bar of
+        // its own, else the largest row
+        const [anch] = await conn.query(
+            `SELECT po.id, po.prod_unit, po.buyer_name, po.order_code FROM planning_orders po
+              WHERE po.order_code = ? AND po.erp_po_id IS NOT NULL AND po.erp_po_id NOT LIKE 'proj-%'
+                AND po.planning_status NOT IN ('completed', 'cancelled')
+              ORDER BY NOT EXISTS (SELECT 1 FROM planning_events e WHERE e.planning_order_id = po.id
+                                     AND e.event_status != 'cancelled' AND e.event_code NOT LIKE '%-SEW-TOPUP') DESC,
+                       po.order_quantity DESC LIMIT 1`, [o.order_code]);
+        const row = anch[0];
+        if (!row) continue;
+        const code = `EV-C${row.id}-SEW-TOPUP`;
+        const [[ex]] = await conn.query(
+            `SELECT e.id, r.resource_code FROM planning_events e
+              LEFT JOIN planning_assignments a ON a.event_id = e.id
+              LEFT JOIN planning_resources r ON r.id = a.resource_id
+             WHERE e.event_code = ? AND e.event_status != 'cancelled' LIMIT 1`, [code]);
+        if (ex && !String(ex.resource_code || '').startsWith('HOLD-')) continue;   // the planner took it to a line
+        if (gap < FLOOR) {
+            // the gap closed (bars placed / output caught up): a top-up still
+            // parked on the Holding Row goes again
+            if (ex) {
+                await conn.query(`UPDATE planning_events SET event_status = 'cancelled', updated_at = NOW() WHERE id = ?`, [ex.id]);
+                await conn.query('DELETE FROM planning_assignments WHERE event_id = ?', [ex.id]);
+            }
+            continue;
+        }
+        const [holdRes] = await conn.query(
+            `SELECT id, unit_id FROM planning_resources WHERE resource_code LIKE 'HOLD-%'`);
+        const hid = new Map(holdRes.map(h => [Number(h.unit_id), Number(h.id)])).get(Number(row.prod_unit));
+        if (!hid) continue;
+        const start = new Date(); start.setHours(8, 0, 0, 0);
+        const end = new Date(start); end.setDate(end.getDate() + 1); end.setHours(18, 0, 0, 0);
+        const fmt = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:00:00`;
+        const notes = JSON.stringify({
+            parked : true, unit : Number(row.prod_unit) || null, pq3 : true, userPinned : true, manualGap : false,
+            orderQty : Math.round(gap / 1.03), baseQty : Math.round(gap / 1.03),
+            holdReason : 'Order top-up — the order\'s plan quantity is not fully on bars or sewn (Find: "not on board")'
+        });
+        const [result] = await conn.query(
+            `INSERT INTO planning_events
+                (project_id, planning_order_id, event_code, event_name, event_type, production_stage,
+                 start_date, end_date, duration, duration_unit, planned_quantity, percent_done,
+                 manually_scheduled, event_status, notes, created_by, created_at)
+             VALUES (1, ?, ?, ?, 'production', 'sewing', ?, ?, 1, 'day', ?, 0, TRUE, 'draft', ?, 1, NOW())
+             ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id), updated_at = NOW()`,
+            [Number(row.id), code, `${row.buyer_name || ''} | ${row.order_code || ''}`.trim(),
+             fmt(start), fmt(end), gap, notes]);
+        const evId = Number(result.insertId);
+        if (!evId) continue;
+        await conn.query(`UPDATE planning_events SET event_status = 'draft', planned_quantity = ?, notes = ?, updated_at = NOW() WHERE id = ?`, [gap, notes, evId]);
+        await conn.query('DELETE FROM planning_assignments WHERE event_id = ?', [evId]);
+        await conn.query(
+            `INSERT INTO planning_assignments (event_id, resource_id, units, assigned_quantity, created_at)
+             VALUES (?, ?, 100, ?, NOW())`, [evId, hid, gap]);
+        topped++; toppedQty += gap;
+      }
+      catch (e) { console.warn(`[order-status] top-up for ${o.order_code} failed — ${e.message}`); }
+    }
+    if (topped) console.log(`[order-status] ${topped} order top-up bar(s) on the Holding Row — ${Math.round(toppedQty)} pcs the orders' bars and output did not account for`);
+    return { topped, toppedQty };
 }
 
 // Confirm rows whose quantity is planned NOWHERE while their order stands on
@@ -3081,6 +3207,7 @@ async function parkReleasedRows(conn, orphan) {
     const holdOf = new Map(holdRes.map(h => [Number(h.unit_id), Number(h.id)]));
     let parked = 0, parkedQty = 0;
     for (const r of todo) {
+      try {
         const hid = holdOf.get(Number(r.prod_unit));
         if (!hid) continue;   // the unit has no Holding Row — the pool row stands alone
         const planQty = Math.round(r.remaining * 1.03);   // the board's +3 % plan allowance (pq3)
@@ -3110,6 +3237,8 @@ async function parkReleasedRows(conn, orphan) {
             `INSERT INTO planning_assignments (event_id, resource_id, units, assigned_quantity, created_at)
              VALUES (?, ?, 100, ?, NOW())`, [evId, hid, planQty]);
         parked++; parkedQty += r.remaining;
+      }
+      catch (e) { console.warn(`[order-status] parking row ${r.id} (${r.order_code}) failed — ${e.message}`); }
     }
     if (parked) console.log(`[order-status] ${parked} released row(s) parked on the Holding Row — ${Math.round(parkedQty)} pcs remaining quantity back on the board`);
     return { parked, parkedQty };
