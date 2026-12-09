@@ -12601,17 +12601,34 @@ const dpLoadCap = computed(() => {
     };
 });
 
+// Floor Target: click a floor → its lines open underneath with their own
+// day targets (click again to fold); nothing is saved, view only
+const dpFloorOpen = ref(new Set());
+function dpToggleFloor(key) {
+    const n = new Set(dpFloorOpen.value);
+    n.has(key) ? n.delete(key) : n.add(key);
+    dpFloorOpen.value = n;
+}
+function dpToggleAllFloors() {
+    const all = dpFloorMatrix.value.rows.map(f => f.floor);
+    dpFloorOpen.value = dpFloorOpen.value.size >= all.length ? new Set() : new Set(all);
+}
+
 const dpFloorMatrix = computed(() => {
     const floors = new Map();
     for (const g of dpGroups.value) {
         if (isHoldId(g.lineId)) continue;
         const key = g.floor || '—';
-        if (!floors.has(key)) floors.set(key, { floor : key, days : {}, total : 0 });
+        if (!floors.has(key)) floors.set(key, { floor : key, days : {}, total : 0, lines : [] });
         const f = floors.get(key);
+        const ln = { lineId : g.lineId, line : g.line || '—', days : {}, total : 0 };
         for (const [k, v] of Object.entries(g.totals.days)) {
             f.days[k] = (f.days[k] || 0) + v;
             f.total  += v;
+            ln.days[k] = v;
+            ln.total  += v;
         }
+        f.lines.push(ln);
     }
     const grand = { days : {}, total : 0 };
     for (const f of floors.values()) {
@@ -13062,7 +13079,9 @@ function dpBuildFloorsHtml() {
     const m = dpFloorMatrix.value;
     const th = `<tr><th>Factory</th>${dpDates.value.map(d => `<th>${dpColLabel(d)}</th>`).join('')}<th>Total</th></tr>`;
     const rows = m.rows.map(f =>
-        `<tr><td>${dpEsc(f.floor)}</td>${dpDates.value.map(d => `<td style="text-align:right">${dpEsc(dpDayVal(f.days, d))}</td>`).join('')}<td style="text-align:right"><b>${fmtQty(f.total)}</b></td></tr>`).join('');
+        `<tr><td>${dpEsc(f.floor)}</td>${dpDates.value.map(d => `<td style="text-align:right">${dpEsc(dpDayVal(f.days, d))}</td>`).join('')}<td style="text-align:right"><b>${fmtQty(f.total)}</b></td></tr>`
+        + (dpFloorOpen.value.has(f.floor) ? f.lines.map(l =>
+        `<tr><td style="padding-left:18px">${dpEsc(l.line)}</td>${dpDates.value.map(d => `<td style="text-align:right">${dpEsc(dpDayVal(l.days, d))}</td>`).join('')}<td style="text-align:right">${fmtQty(l.total)}</td></tr>`).join('') : '')).join('');
     const grand = `<tr class="dp-grand"><td>Total</td>${dpDates.value.map(d => `<td style="text-align:right">${dpEsc(dpDayVal(m.grand.days, d))}</td>`).join('')}<td style="text-align:right">${fmtQty(m.grand.total)}</td></tr>`;
     return `<table border="1" cellspacing="0" cellpadding="3"><thead>${th}</thead><tbody>${rows}${grand}</tbody></table>`;
 }
@@ -18999,6 +19018,42 @@ function runFind() {
     else toast('No strip matches — the board is dimmed until Clear', 'warn');
 }
 
+// A row OFF the board can still point somewhere: the reconcile's Holding-Row
+// pieces (…-SEW-REST / …-SEW-TOPUP) and the order's other strips ARE on the
+// board. Clicking the row lights the order's strips up in the find highlight
+// and scrolls to the best one — the same colour on the Holding Row first,
+// then any Holding piece, then the order's first strip.
+function findGoToOff(r) {
+    const s = getInstance();
+    if (!s) return;
+    const code = String(r.code || '').trim();
+    if (!code) return;
+    const bars = s.eventStore.records.filter(ev => {
+        const raw = ev.data?.raw;
+        return raw && !raw.stage && String(mbmOrderNo(raw.po, raw.mbmOrder) || '').trim() === code;
+    });
+    if (!bars.length) {
+        toast(`${r.order}: no strip of this order is on the board — Tools → Reconcile order status (or an Auto plan run) brings its quantity back`, 'warn');
+        return;
+    }
+    const color = String(r.color || '').trim().toUpperCase();
+    const score = ev => {
+        const raw = ev.data.raw;
+        const onHold = isHoldId(lineIdOf(s, ev)) ? 0 : 1;
+        const colHit = color && String(raw.color || '').trim().toUpperCase() === color ? 0 : 1;
+        return onHold * 2 + colHit;
+    };
+    const rec = [...bars].sort((a, b) => score(a) - score(b))[0];
+    // light the order's strips up WITH the current find hits (never dims them away)
+    findIds.value = new Set([...(findIds.value || []), ...bars.map(b => String(b.id))]);
+    searchState.ids = findIds.value;
+    s.refreshWithTransition?.() ?? s.refreshRows?.();
+    s.selectEvent?.(rec);
+    s.scrollEventIntoView?.(rec, { animate : true, block : 'center' });
+    const where = isHoldId(lineIdOf(s, rec)) ? 'Holding Row' : (s.resourceStore.getById(lineIdOf(s, rec))?.name || 'line');
+    toast(`${r.order}: ${bars.length} strip(s) of the order highlighted — selected the one on the ${where}`, 'ok');
+}
+
 function findGoTo(i) {
     const s = getInstance();
     const rows = findResults.value;
@@ -19542,7 +19597,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <table v-if="findResults.length">
                         <thead><tr><th>#</th><th>Order</th><th>Style : Colour</th><th>Buyer</th><th>Qty</th><th title="Completed quantity — production entered on the board or the ERP's sewing output">Complete</th><th>Line</th><th>Floor</th><th>Start</th><th>Ship</th></tr></thead>
                         <tbody>
-                            <tr v-for="(r, i) in findResults" :key="r.id" :class="{ 'fnd-cur' : !r.off && i === findIdx, 'fnd-done' : r.completed, 'fnd-off' : r.off }" :title="r.off ? r.note : null" @click="r.off || findGoTo(i)">
+                            <tr v-for="(r, i) in findResults" :key="r.id" :class="{ 'fnd-cur' : !r.off && i === findIdx, 'fnd-done' : r.completed, 'fnd-off' : r.off }" :title="r.off ? r.note : null" @click="r.off ? findGoToOff(r) : findGoTo(i)">
                                 <td>{{ i + 1 }}</td>
                                 <td><b>{{ r.order }}</b><span v-if="r.po && r.po !== r.order" class="fnd-po">{{ r.po }}</span></td>
                                 <td>{{ r.style }}<template v-if="r.color"> : {{ r.color }}</template></td>
@@ -20280,18 +20335,27 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <table v-else-if="dpView === 'floors'" class="st-table dp-table">
                             <thead>
                                 <tr>
-                                    <th>Factory</th>
+                                    <th class="dp-day-click" title="Click: open / fold every floor's lines" @click="dpToggleAllFloors()">Factory ▾</th>
                                     <th v-for="d in dpDates" :key="dpDayKey(d)" class="od-num dp-dayh dp-day-click"
                                         title="Click: Day Plan report for this day" @click="dpPickDay(d)">{{ dpColLabel(d) }}</th>
                                     <th class="od-num">Total</th>
                                 </tr>
                             </thead>
                             <tbody>
-                                <tr v-for="f in dpFloorMatrix.rows" :key="f.floor">
-                                    <td>{{ f.floor }}</td>
-                                    <td v-for="d in dpDates" :key="f.floor + dpDayKey(d)" class="od-num">{{ dpDayVal(f.days, d) }}</td>
-                                    <td class="od-num"><b>{{ fmtQty(f.total) }}</b></td>
-                                </tr>
+                                <template v-for="f in dpFloorMatrix.rows" :key="f.floor">
+                                    <tr class="dp-floor-row" @click="dpToggleFloor(f.floor)" title="Click: show / hide this floor's lines">
+                                        <td class="dp-floor-name"><span class="dp-floor-caret">{{ dpFloorOpen.has(f.floor) ? '▼' : '▶' }}</span> {{ f.floor }}</td>
+                                        <td v-for="d in dpDates" :key="f.floor + dpDayKey(d)" class="od-num">{{ dpDayVal(f.days, d) }}</td>
+                                        <td class="od-num"><b>{{ fmtQty(f.total) }}</b></td>
+                                    </tr>
+                                    <template v-if="dpFloorOpen.has(f.floor)">
+                                        <tr v-for="l in f.lines" :key="f.floor + '-' + l.lineId" class="dp-line-row">
+                                            <td class="dp-line-name">{{ l.line }}</td>
+                                            <td v-for="d in dpDates" :key="l.lineId + dpDayKey(d)" class="od-num">{{ dpDayVal(l.days, d) }}</td>
+                                            <td class="od-num">{{ fmtQty(l.total) }}</td>
+                                        </tr>
+                                    </template>
+                                </template>
                                 <tr class="dp-grand">
                                     <td>Total</td>
                                     <td v-for="d in dpDates" :key="'ft'+dpDayKey(d)" class="od-num">{{ dpDayVal(dpFloorMatrix.grand.days, d) }}</td>
@@ -23418,6 +23482,12 @@ body {
 .dps-loadcap .lc-lav   { background : #d9d4f7; }
 .dps-floors thead th { background : #a5d6a7; }
 .dp-day-click { cursor : pointer; }
+.dp-floor-row { cursor : pointer; }
+.dp-floor-row:hover td { background : #fff3c4; }
+.dp-floor-name { font-weight : 600; }
+.dp-floor-caret { display : inline-block; width : 14px; font-size : 10px; color : #5b6b8c; }
+.dp-line-row td { background : #f4f7fc; font-size : 0.95em; }
+.dp-line-row .dp-line-name { padding-left : 28px; color : #3a4a6b; }
 .dp-day-click:hover { background : #ffe082; }
 .dp-act:disabled { opacity : 0.45; cursor : default; }
 .dp-act-gen   { background : #1b52ad; border-color : #143d82; color : #fff; }
@@ -23659,7 +23729,7 @@ body {
 .fnd-list tr.fnd-cur td { background : #cfe0ff; }
 .fnd-list tr.fnd-done td { color : #8a94a0; }
 /* a part of an order that is not on the board: no bar to go to */
-.fnd-list tr.fnd-off td { background : #f7f6f1; cursor : default; }
+.fnd-list tr.fnd-off td { background : #f7f6f1; cursor : pointer; }
 .fnd-list tr.fnd-off:hover td { background : #f1efe6; }
 .fnd-st { display : inline-block; padding : 0 6px; border-radius : 9px; font-size : 10.5px; font-weight : 700; line-height : 16px; border : 1px solid transparent; }
 .fnd-st-complete  { background : #e3f4e8; color : #1b6e3c; border-color : #9fd3ae; }
