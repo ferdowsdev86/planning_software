@@ -85,13 +85,39 @@ export const calendarState = {
 export function lineOverrideOf(date, lineId) {
     if (!lineId) return undefined;
     if (String(lineId).startsWith('hold')) {
+        // A Holding Row works when its unit's lines work: the MOST hours any
+        // line has that date. A line WITHOUT a changed figure works the unit
+        // calendar's hours — it counts with those (planner, 2026-12-09,
+        // 26SPJCP137 parked on CEIL for 70 days: CEIL Line 14 / 45 stand at
+        // HOURS=0 for weeks, the other lines have no changed hours; taking the
+        // most hours among the CHANGED figures only read 0 — the Holding Row
+        // was "off" every day and a 2,055-pc strip stretched over 12 days).
         const ymd = ymdOf(date);
-        let best;
-        for (const m of Object.values(calendarState.lineOverrides || {})) {
-            const v = m?.[ymd];
-            if (v == null || v === '') continue;
-            const h = Number(v) || 0;
-            if (best === undefined || h > best) best = h;
+        const lines = Object.values(LINE_BY_ID).filter(l => l && l.dbId);
+        let best, anyOv = false, anyPlain = false;
+        if (lines.length) {
+            for (const l of lines) {
+                const v = calendarState.lineOverrides?.[l.dbId]?.[ymd];
+                if (v == null || v === '') { anyPlain = true; continue; }
+                anyOv = true;
+                const h = Number(v) || 0;
+                if (best === undefined || h > best) best = h;
+            }
+        }
+        else {
+            for (const m of Object.values(calendarState.lineOverrides || {})) {
+                const v = m?.[ymd];
+                if (v == null || v === '') continue;
+                anyOv = true;
+                const h = Number(v) || 0;
+                if (best === undefined || h > best) best = h;
+            }
+        }
+        if (!anyOv) return undefined;                      // no line changed: the unit calendar decides
+        if (anyPlain) {
+            const uo = calendarState.overrides?.[ymd];
+            const unitH = uo != null && uo !== '' ? (Number(uo) || 0) : hmToHours(calendarState.days?.[date.getDay()]?.hours || '10:00');
+            best = Math.max(best, unitH);
         }
         return best;
     }
