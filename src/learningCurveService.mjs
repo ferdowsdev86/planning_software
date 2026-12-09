@@ -168,6 +168,67 @@ export function learningDuration({ qty, smv, manpower, baseEffPct, dailyMinutes,
 }
 
 // ---------------------------------------------------------------------------
+// HOUR-BASED STAGES (planner scenario, 2026-12-09).
+//
+// The learning stage is set by the style's ACCUMULATED production HOURS on
+// the line, not by calendar ramp days. Each curve step covers one standard
+// working day of hours (stepHours — 11 on an 11-hour line): hours 0–11 run
+// at pct[0], 11–22 at pct[1], 22–33 at pct[2], past period × stepHours the
+// line is at peak. A day's target prices its own plan hours (9 / 11 / 12,
+// or a part day) hour by hour through the stages, so a 5-hour first day
+// consumes only 5 hours of the first stage and the next day goes on at
+// hour 5:
+//
+//     peak 273 over 11 h → 24.82 pcs/h
+//     day 1, 5 h   → 5 × 20%            →  25 pcs
+//     day 2, 9 h   → 6 × 20% + 3 × 40%  →  60 pcs
+//     day 2, 11 h  → 6 × 20% + 5 × 40%  →  79 pcs
+//     day 2, 12 h  → 6 × 20% + 6 × 40%  →  89 pcs
+//
+// On uniform full-standard days every day covers exactly one stage, so this
+// generalizes the old day-based ramp without changing it there.
+// ---------------------------------------------------------------------------
+
+/**
+ * Efficiency-weighted hours of a stretch of plan hours on the ramp: each
+ * hour counts at its stage's percentage (hours past the ramp count whole).
+ * The day's target is then  round(hourlyPeak × rampEffHours(...)).
+ * @param {number[]} pct — the curve steps (e.g. [20, 40, 70])
+ * @param {number} stepHours — hours one curve step covers (the standard day)
+ * @param {number} fromHour — accumulated style hours already run on the line
+ * @param {number} hours — plan hours of the stretch being priced
+ * @returns {number} efficiency-weighted hours (≤ hours)
+ */
+export function rampEffHours(pct, stepHours, fromHour, hours) {
+    const list = Array.isArray(pct) ? pct.map(Number) : [];
+    const step = Number(stepHours) > 0 ? Number(stepHours) : 0;
+    const from = Math.max(0, Number(fromHour) || 0);
+    const len  = Math.max(0, Number(hours) || 0);
+    if (!list.length || !step || !len) return len;
+    const end     = from + len;
+    const rampEnd = list.length * step;
+    let eff = Math.max(0, end - Math.max(from, rampEnd));   // hours past the ramp, at peak
+    const a = Math.min(from, rampEnd), b = Math.min(end, rampEnd);
+    for (let i = Math.floor(a / step); i < list.length; i++) {
+        const lo = Math.max(a, i * step), hi = Math.min(b, (i + 1) * step);
+        if (hi <= lo) { if (lo >= b) break; continue; }
+        eff += (hi - lo) * (list[i] / 100);
+    }
+    return eff;
+}
+
+/**
+ * 1-based stage the given accumulated hour stands in (period + 1 = past the
+ * ramp) — the "LC D n" the day prints.
+ */
+export function rampStageAt(pct, stepHours, hour) {
+    const n = Array.isArray(pct) ? pct.length : 0;
+    const step = Number(stepHours) > 0 ? Number(stepHours) : 0;
+    if (!n || !step) return n + 1;
+    return Math.min(n + 1, Math.floor(Math.max(0, Number(hour) || 0) / step + 1e-9) + 1);
+}
+
+// ---------------------------------------------------------------------------
 // THE CURVE FALLS BEHIND WITH THE OUTPUT (planner, 2026-11-18).
 //
 // A ramp day that makes less than its target has not finished that day of the

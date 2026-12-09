@@ -282,3 +282,69 @@ test('ramp days run: a recorded ramp day before the rest\'s start day is done �
     const run = rampDaysBefore(lcT, '2026-11-08');
     assert.deepEqual([0, 1, 2, 3].map(i => lagTarget(pct, run + i + 1 - lag, tOf)), [293, 526, 785, 863]);
 });
+
+// ---------------------------------------------------------------------------
+// HOUR-BASED STAGES — the planner's scenario of 2026-12-09: peak 273 pcs over
+// an 11-hour day (24.82 pcs/h); the stage follows the style's ACCUMULATED
+// production hours on the line (11 h per curve step), and a day's target
+// prices its own plan hours (9 / 11 / 12 or a part day) hour by hour.
+// ---------------------------------------------------------------------------
+import { rampEffHours, rampStageAt } from './learningCurveService.mjs';
+
+test('hour stages: the planner\'s 273-over-11-hours table, first day 5 hours', () => {
+    const pct = [20, 40, 70], S = 11, peak = 273 / 11;
+    const T = (from, hours) => Math.round(peak * rampEffHours(pct, S, from, hours));
+    assert.equal(T(0, 5), 25);                     // day 1, 5 h → 5 × 20%
+    assert.equal(T(5, 9), 60);                     // next day 9 h  → 6 × 20% + 3 × 40%
+    assert.equal(T(5, 11), 79);                    // next day 11 h → 6 × 20% + 5 × 40%
+    assert.equal(T(5, 12), 89);                    // next day 12 h → 6 × 20% + 6 × 40%
+});
+
+test('hour stages: first day 2 hours', () => {
+    const pct = [20, 40, 70], S = 11, peak = 273 / 11;
+    const T = (from, hours) => Math.round(peak * rampEffHours(pct, S, from, hours));
+    assert.equal(T(0, 2), 10);                     // day 1, 2 h → 2 × 20%
+    assert.equal(T(2, 9), 45);                     // next day 9 h  → 9 × 20% (fills stage 1 exactly)
+    assert.equal(T(2, 11), 65);                    // next day 11 h → 9 × 20% + 2 × 40%
+});
+
+test('hour stages: full standard days cover exactly one stage each — the old day ramp', () => {
+    const pct = [20, 40, 70], S = 11, peak = 273 / 11;
+    const T = (from, hours) => Math.round(peak * rampEffHours(pct, S, from, hours));
+    assert.equal(T(0, 11), Math.round(273 * 0.2)); // 55
+    assert.equal(T(11, 11), Math.round(273 * 0.4));
+    assert.equal(T(22, 11), Math.round(273 * 0.7));
+    assert.equal(T(33, 11), 273);                  // after 33 h: 100% peak
+    assert.equal(T(100, 12), Math.round(peak * 12));
+});
+
+test('hour stages: a stretch across the ramp end prices the peak part whole', () => {
+    const pct = [20, 40, 70], S = 11;
+    // from hour 30: 3 h × 70% + 8 h × 100%
+    assert.ok(Math.abs(rampEffHours(pct, S, 30, 11) - (3 * 0.7 + 8)) < 1e-9);
+    // no curve / no step → every hour at peak
+    assert.equal(rampEffHours([], S, 0, 9), 9);
+    assert.equal(rampEffHours(pct, 0, 0, 9), 9);
+});
+
+test('hour stages: the lag as an hour shift equals the old day interpolation on full days', () => {
+    const pct = [20, 40, 70], S = 10, peak = 100;  // day target 1000
+    const lag = 0.3;
+    const tOf = k => Math.round(peak * S * (k > 3 ? 1 : pct[k - 1] / 100));
+    // ramp day n with the curve lag × S hours behind = (1 − lag) × t(n) + lag × t(n−1)
+    for (let n = 2; n <= 4; n++) {
+        const from = (n - 1) * S - lag * S;
+        const viaHours = Math.round(peak * rampEffHours(pct, S, from, S));
+        assert.equal(viaHours, lagTarget(pct, n - lag, tOf));
+    }
+});
+
+test('hour stages: rampStageAt names the stage the hour stands in', () => {
+    const pct = [20, 40, 70], S = 11;
+    assert.equal(rampStageAt(pct, S, 0), 1);
+    assert.equal(rampStageAt(pct, S, 5), 1);
+    assert.equal(rampStageAt(pct, S, 11), 2);
+    assert.equal(rampStageAt(pct, S, 32.9), 3);
+    assert.equal(rampStageAt(pct, S, 33), 4);      // past the ramp
+    assert.equal(rampStageAt(pct, S, 300), 4);
+});

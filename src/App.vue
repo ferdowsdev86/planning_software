@@ -4678,7 +4678,7 @@ async function runAutoPlanV2(s, { from = null, to = null, horizonEnd = null, sta
             try {
                 deriveLcForPlacement(s, raw, line.id, start);
                 const sim = simulateStrip(s, raw, line.id, start, limit);
-                return (sim?.days || []).reduce((a, d) => a + (d.off ? 0 : Math.max(0, Math.floor((Number(d.fullTarget) || 0) * (Number(d.winF) || 0)))), 0);
+                return (sim?.days || []).reduce((a, d) => a + (d.off ? 0 : Math.max(0, Number(d.cap) || 0)), 0);
             }
             catch { return 0; }
         }
@@ -6487,7 +6487,11 @@ function dailyRowsOfBar(rec, raw, lid, lineHours) {
         // the line's hours for the date (line override → unit override → line / weekday)
         let hours = x.off || !x.q ? '0:00' : lineHoursLabel({ id : lid, hours : lineHours }, d);
         if (!x.off && x.q > 0 && x.q < x.fullTarget) {
-            const clock = Math.max(1, Math.round((x.q / x.fullTarget) * (x.span / 60000)));
+            // a ramp part-day is hour-priced (stage boundary inside the
+            // window): its clock is the share of the WINDOW its cap covers
+            const clock = x.ramping && Number(x.cap) > 0
+                ? Math.max(1, Math.round((x.q / x.cap) * (Number(x.winF) || 1) * (x.span / 60000)))
+                : Math.max(1, Math.round((x.q / x.fullTarget) * (x.span / 60000)));
             hours = hmOf(clock);
         }
         rows.push({

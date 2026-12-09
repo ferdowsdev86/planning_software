@@ -145,7 +145,7 @@ function flushWidth(scheduler, ev, renderData) {
     renderData.width = nextLeft - renderData.left;
 }
 import { holdManpowerOf } from './holdManpower.mjs';
-import { pickLearningCurve, buildLineLearning, learningDuration, afterProduction, lagTarget, rampDaysBefore } from './learningCurveService.mjs';
+import { pickLearningCurve, buildLineLearning, learningDuration, afterProduction, rampEffHours, rampStageAt, rampDaysBefore } from './learningCurveService.mjs';
 import { plan as sopPlan } from './sopTimeline.mjs';
 
 // SOP-PLN-01 backward timeline for one bar, using ITS line's capacity params
@@ -295,8 +295,7 @@ export function simulateStrip(scheduler, raw, lineId, start, limitEnd = null) {
     // the output of the ramp days so far has put the curve back (shortfall ÷
     // the day's target, summed — learningCurveService.curveLag, set by the
     // production cut and saved with the bar). Every ramp day from `start` on
-    // then stands that much earlier on the curve: its target lies between the
-    // previous step's and its own (lagTarget). A bar past its ramp days
+    // then stands that much earlier on the curve. A bar past its ramp days
     // ('in-production') keeps ramping until the lag is worked off. No lag =
     // the plain curve, nothing else changes.
     const lcRaw = !isHoldId(lineId) && Array.isArray(raw.lc?.pct) && raw.lc.pct.length ? raw.lc : null;
@@ -304,6 +303,18 @@ export function simulateStrip(scheduler, raw, lineId, start, limitEnd = null) {
     const lc = lcRaw && (lcRaw.applied || (lag > 0 && lcRaw.reason === 'in-production')) ? lcRaw : null;
     const period = lc ? lc.pct.length : 0;
     const off0 = !lc ? 0 : (lc.applied ? (lc.dayOffset || 0) : Math.max(lc.dayOffset || 0, rampDaysRun(raw, start)));
+    // HOUR-BASED STAGES (planner, 2026-12-09): the learning stage follows the
+    // style's accumulated production HOURS on the line — each curve step
+    // covers one standard working day of hours (stdHours; 11 on an 11-hour
+    // line). A day's target prices its own plan hours (9 / 11 / 12, or the
+    // part of the day the strip covers) hour by hour through the stages, so
+    // a 5-hour first day consumes 5 hours of stage 1 and the next day goes
+    // on at hour 5 (6 h × 20% + 3 h × 40% on a 9-hour day). The curve lag
+    // shifts the position back by lag standard days of hours — on uniform
+    // full days exactly the old day-interpolation (lagTarget).
+    const stdHours   = Math.max(1, mins / 60);
+    const hourlyPeak = dailyTarget / stdHours;
+    let lcHours = off0 * stdHours;      // style hours on the curve before `start`
     // Production already made (Daily production update / ERP) has cut the bar
     // from the left — only the REMAINING qty is still to be sewn from `start`
     let remaining = Math.max(0, (Number(raw.qty ?? raw.orderQty) || 0) - (Number(raw.made) || 0));
@@ -312,7 +323,7 @@ export function simulateStrip(scheduler, raw, lineId, start, limitEnd = null) {
     const d = new Date(t0);
     d.setHours(0, 0, 0, 0);
     const days = [];
-    let workIdx = 0, finish = null;
+    let finish = null;
     for (let guard = 0; guard < 400; guard++) {
         if (lim ? d >= lim : remaining <= 0) break;
         // a line given 0 hours for the date (Selected lines) is off that day
@@ -321,32 +332,39 @@ export function simulateStrip(scheduler, raw, lineId, start, limitEnd = null) {
         // > 0 = it works even on a unit off day; else the unit calendar
         const lo  = lineOverrideOf(d, lineId);
         const off = lo !== undefined ? lo <= 0 : (isOffDay(d) || hrsF <= 0);
-        const rampIdx = lc ? off0 + workIdx : period;
-        let ramping = !!lc && !off && rampIdx < period;
-        let factor  = ramping ? lc.pct[rampIdx] / 100 : 1;
-        let fullTarget = Math.max(1, Math.floor(dailyTarget * factor * hrsF));
-        if (lc && lag > 0 && !off) {
-            // the plain target of ramp day k on THIS date (k > period = the full day)
-            const tOf   = k => Math.max(1, Math.floor(dailyTarget * (k > period ? 1 : lc.pct[Math.max(1, k) - 1] / 100) * hrsF));
-            const peakT = tOf(period + 1);
-            fullTarget = lagTarget(lc.pct, rampIdx + 1 - lag, tOf);
-            ramping    = fullTarget < peakT;
-            factor     = peakT > 0 ? fullTarget / peakT : 1;
+        // the day's own plan hours and where on the curve they begin
+        const dayHours = stdHours * hrsF;
+        const atHour   = Math.max(0, lcHours - lag * stdHours);
+        let ramping = false, factor = 1;
+        let fullTarget = Math.max(1, Math.floor(dailyTarget * hrsF));
+        if (lc && !off && dayHours > 0) {
+            const effH = rampEffHours(lc.pct, stdHours, atHour, dayHours);
+            ramping = effH < dayHours - 1e-6;
+            if (ramping) {
+                fullTarget = Math.max(1, Math.round(hourlyPeak * effH));
+                factor     = Math.min(1, effH / dayHours);
+            }
         }
         const ws0  = startOfWorkDay(d), we0 = workEndOfDay(d);
         const span = Math.max(60000, we0 - ws0);
         const ws   = Math.max(ws0.getTime(), t0.getTime());
         const we   = lim ? Math.min(we0.getTime(), lim.getTime()) : we0.getTime();
         const winF = off ? 0 : Math.max(0, Math.min(1, (we - ws) / span));
-        const cap  = winF > 0 ? Math.max(1, Math.floor(fullTarget * winF)) : 0;
+        // a part day prices only ITS hours — the stage boundary may fall
+        // inside the window, so the ramp cap is hour-priced, not a fraction
+        // of the full-day target
+        const cap = winF <= 0 ? 0
+            : ramping ? Math.max(1, Math.round(hourlyPeak * rampEffHours(lc.pct, stdHours, atHour, dayHours * winF)))
+                : Math.max(1, Math.floor(fullTarget * winF));
         let q = 0;
         if (cap > 0 && remaining > 0) {
             q = Math.min(cap, remaining);
             remaining -= q;
-            if (remaining <= 0) finish = new Date(ws + (q / fullTarget) * span);
+            if (remaining <= 0) finish = new Date(ramping ? ws + (q / cap) * (we - ws) : ws + (q / fullTarget) * span);
         }
-        days.push({ date : new Date(d), off, q, fullTarget, factor, winF, span, ws0 : ws0.getTime(), ramping, lcDay : ramping && q > 0 ? rampIdx + 1 : 0 });
-        if (!off) workIdx++;
+        days.push({ date : new Date(d), off, q, cap, fullTarget, factor, winF, span, ws0 : ws0.getTime(), ramping,
+            lcDay : ramping && q > 0 ? Math.min(period, rampStageAt(lc.pct, stdHours, atHour)) : 0 });
+        if (!off) lcHours += dayHours * winF;   // only hours the strip ran consume the curve
         d.setDate(d.getDate() + 1);
     }
     if (lim && remaining > 0) {
