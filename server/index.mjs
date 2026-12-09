@@ -429,18 +429,28 @@ async function osTakenOfMrRows(rows) {
 // What the Orders list holds of every bar's order (listCeiling.mjs): sets
 // e.list_qty / e.list_gsl, and e.os_dead on a bar that still holds rows of a
 // GSL order gone from the OS system (such bars give first)
-async function attachListCeiling(events) {
+// boardUnit: the board's production unit — only the GSL orders OF THIS UNIT
+// count as what its Orders list holds (planner, 2026-12-09, 26SPJCP128 on
+// CEIL: the list showed 6,044 — GSL-251407, CUTTING EDGE — while the board
+// held 9,339: a second GSL order of the same MBM order, GSL-251409 (3,023,
+// Denim Processing Plant — a unit without a board), raised the ceiling and
+// kept a 3,114-pc MBM strip on CEIL that stands for pieces this unit never
+// sews; "whichever module the order is in, ERP or GSL, a board shows only its
+// own production unit")
+async function attachListCeiling(events, boardUnit = null) {
     const noteOf = e => { try { return JSON.parse(e.notes || '{}') || {}; } catch { return {}; } };
     const codeOf = e => String(e.order_code || (String(e.event_code || '').startsWith('ev-proj:') ? String(e.event_code).slice(8).replace(/-\d{1,2}$/, '') : '')).trim();
     const codes = [...new Set(events.map(codeOf).filter(Boolean))];
     if (!codes.length) return;
     const idsOf = e => { const n = noteOf(e); return [...new Set([e.planning_order_id, ...(Array.isArray(n.idList) ? n.idList : [])].map(Number).filter(i => i > 0))]; };
     const allIds = [...new Set(events.flatMap(idsOf))];
-    const [osList] = await pool.query(`SELECT os_order_code, mr_order_code, order_qty FROM \`${OS_DB}\`.os_orders
+    const [osAll] = await pool.query(`SELECT os_order_code, mr_order_code, order_qty, os_unit_id FROM \`${OS_DB}\`.os_orders
                                         WHERE status = 1 AND (os_order_code IN (?) OR mr_order_code IN (?))`, [codes, codes]);
     // an empty OS table (a re-load in progress) must not read as "all deleted"
     const [[any]] = await pool.query(`SELECT COUNT(*) AS n FROM \`${OS_DB}\`.os_orders WHERE status = 1`);
     if (!Number(any.n)) return;
+    const unitOfOs = o => OS_UNIT_MAP[Number(o.os_unit_id)] ?? null;
+    const osList = boardUnit ? osAll.filter(o => unitOfOs(o) === Number(boardUnit)) : osAll;
     const osOrders = new Map(osList.map(o => [String(o.os_order_code), { mr : String(o.mr_order_code || ''), qty : Number(o.order_qty) || 0 }]));
     const [mrList] = await pool.query(`SELECT order_code, MAX(os_status) AS os_status FROM \`${ERP_DB}\`.mr_order_entry WHERE order_code IN (?) GROUP BY order_code`, [codes]);
     const mrStatus = new Map(mrList.map(m => [String(m.order_code), Number(m.os_status) || 0]));
@@ -870,7 +880,7 @@ app.get(`${BASE}/projects/:id/scheduler-data`, async (req, res) => {
             catch (e) { console.warn(`[scheduler-data] group totals skipped: ${e.message}`); }
             try { await attachProjectionTotals(staying); }
             catch (e) { console.warn(`[scheduler-data] projection totals skipped: ${e.message}`); }
-            try { await attachListCeiling(staying); }
+            try { await attachListCeiling(staying, effUnit); }
             catch (e) { console.warn(`[scheduler-data] list ceiling skipped: ${e.message}`); }
         }
 
