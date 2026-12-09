@@ -2979,7 +2979,7 @@ async function releaseOrderRows(conn, ids) {
 async function reconcileOrderStatus(conn, tag = 'sync', { dry = false } = {}) {
     const covered = await coveredRowIds(conn);
     const [rows] = await conn.query(
-        `SELECT id, order_code, color, unit_id, order_quantity, shipment_date FROM planning_orders
+        `SELECT id, order_code, color, buyer_name, unit_id, prod_unit, order_quantity, erp_po_id, po_number, shipment_date FROM planning_orders
           WHERE planning_status IN ('fully_planned', 'partially_planned')
             AND (erp_po_id IS NULL OR erp_po_id NOT LIKE 'proj-%')`);
     const orphan = rows.filter(r => !covered.has(Number(r.id)));
@@ -2988,7 +2988,7 @@ async function reconcileOrderStatus(conn, tag = 'sync', { dry = false } = {}) {
         const u = perUnit[r.unit_id] || (perUnit[r.unit_id] = { rows : 0, qty : 0 });
         u.rows++; u.qty += Number(r.order_quantity) || 0;
     }
-    const out = { rows : orphan.length, qty : orphan.reduce((t, r) => t + (Number(r.order_quantity) || 0), 0), perUnit, dry,
+    const out = { rows : orphan.length, qty : orphan.reduce((t, r) => t + (Number(r.order_quantity) || 0), 0), perUnit, dry, parked : 0, parkedQty : 0,
         sample : orphan.slice(0, 60).map(r => ({ id : r.id, order : r.order_code, color : r.color, unit : r.unit_id, qty : Number(r.order_quantity) || 0, ship : r.shipment_date })) };
     if (!dry && orphan.length) {
         const ids = orphan.map(r => Number(r.id));
@@ -3000,8 +3000,82 @@ async function reconcileOrderStatus(conn, tag = 'sync', { dry = false } = {}) {
         }
         console.log(`[order-status] ${tag}: ${orphan.length} planned row(s) with no live bar on a line (${Math.round(out.qty)} pcs) back to unplanned — `
             + Object.entries(perUnit).map(([u, v]) => `unit ${u}: ${v.rows} row(s) / ${Math.round(v.qty)} pcs`).join(', '));
+        // The released quantity goes ON THE BOARD at once (planner,
+        // 2026-12-09, 26SPNAU027: "auto plan chalabo na but remaining qty
+        // board e chai"): each released row's REMAINING quantity (its ERP
+        // quantity minus its sewn output) becomes a parked bar on its
+        // unit's Holding Row — visible on every board open, planned later
+        // by hand or by an Auto plan run. A row that already has a live
+        // bar (the Holding Row's included) is never parked twice, and a
+        // row sewn in full gets no bar.
+        try { Object.assign(out, await parkReleasedRows(conn, orphan)); }
+        catch (e) { console.warn(`[order-status] ${tag}: parking released rows failed — ${e.message}`); }
     }
     return out;
+}
+
+// the rows a LIVE bar of any kind is anchored on, Holding Row included —
+// a released row with such a bar needs no new parked bar
+async function anchoredRowIds(conn, ids) {
+    const list = [...new Set(ids.map(Number).filter(Boolean))];
+    if (!list.length) return new Set();
+    const [rows] = await conn.query(
+        `SELECT DISTINCT e.planning_order_id FROM planning_events e
+          WHERE e.event_status != 'cancelled' AND e.planning_order_id IN (${list.map(() => '?').join(',')})`, list);
+    return new Set(rows.map(r => Number(r.planning_order_id)).filter(Boolean));
+}
+
+async function parkReleasedRows(conn, orphan) {
+    const CAP = 200;   // one run never floods the Holding Rows
+    const held = await anchoredRowIds(conn, orphan.map(r => r.id));
+    const todo0 = orphan.filter(r => !held.has(Number(r.id))).slice(0, CAP);
+    if (!todo0.length) return { parked : 0, parkedQty : 0 };
+    // remaining = the row's ERP quantity minus its sewn output
+    let sew = new Map();
+    try { sew = await sewingOutputForRows(todo0, conn); }
+    catch (e) { console.warn(`[order-status] sewing output skipped in parking: ${e.message}`); }
+    const todo = todo0.map(r => {
+        const sewn = Number(sew.get(Number(r.id))?.sewn) || 0;
+        return { ...r, remaining : Math.max(0, (Number(r.order_quantity) || 0) - sewn) };
+    }).filter(r => r.remaining > 0);
+    if (!todo.length) return { parked : 0, parkedQty : 0 };
+    const [holdRes] = await conn.query(
+        `SELECT id, resource_code, unit_id FROM planning_resources WHERE resource_code LIKE 'HOLD-%'`);   // the HOLD rows carry active = 0 by design
+    const holdOf = new Map(holdRes.map(h => [Number(h.unit_id), Number(h.id)]));
+    let parked = 0, parkedQty = 0;
+    for (const r of todo) {
+        const hid = holdOf.get(Number(r.prod_unit));
+        if (!hid) continue;   // the unit has no Holding Row — the pool row stands alone
+        const planQty = Math.round(r.remaining * 1.03);   // the board's +3 % plan allowance (pq3)
+        const start = new Date(); start.setHours(8, 0, 0, 0);
+        const end = new Date(start); end.setDate(end.getDate() + 1); end.setHours(18, 0, 0, 0);
+        const fmt = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:00:00`;
+        const notes = JSON.stringify({
+            parked : true, unit : Number(r.prod_unit) || null, pq3 : true, userPinned : true, manualGap : false,
+            orderQty : r.remaining, baseQty : r.remaining,
+            holdReason : 'Remaining quantity returned to the board — the row read planned while its strips were cancelled'
+        });
+        const [result] = await conn.query(
+            `INSERT INTO planning_events
+                (project_id, planning_order_id, event_code, event_name, event_type, production_stage,
+                 start_date, end_date, duration, duration_unit, planned_quantity, percent_done,
+                 manually_scheduled, event_status, notes, created_by, created_at)
+             VALUES (1, ?, ?, ?, 'production', 'sewing', ?, ?, 1, 'day', ?, 0, TRUE, 'draft', ?, 1, NOW())
+             ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id), updated_at = NOW()`,
+            [Number(r.id), `EV-C${r.id}-SEW-REST`, `${r.buyer_name || ''} | ${r.order_code || ''}`.trim(),
+             fmt(start), fmt(end), planQty, notes]);
+        const evId = Number(result.insertId);
+        if (!evId) continue;
+        // a revived -REST code must stand again: draft, on the Holding Row, no stale line
+        await conn.query(`UPDATE planning_events SET event_status = 'draft', planned_quantity = ?, notes = ?, updated_at = NOW() WHERE id = ?`, [planQty, notes, evId]);
+        await conn.query('DELETE FROM planning_assignments WHERE event_id = ?', [evId]);
+        await conn.query(
+            `INSERT INTO planning_assignments (event_id, resource_id, units, assigned_quantity, created_at)
+             VALUES (?, ?, 100, ?, NOW())`, [evId, hid, planQty]);
+        parked++; parkedQty += r.remaining;
+    }
+    if (parked) console.log(`[order-status] ${parked} released row(s) parked on the Holding Row — ${Math.round(parkedQty)} pcs remaining quantity back on the board`);
+    return { parked, parkedQty };
 }
 
 // Planning Manager only: preview (GET) / apply (POST) the reconciliation now
