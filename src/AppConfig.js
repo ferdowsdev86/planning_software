@@ -3303,7 +3303,11 @@ export const schedulerProConfig = {
         // Learning-curve ramp: hatched overlay on the bar's head — a shade on
         // top of (never replacing) the status/risk colour — plus a small
         // purple corner triangle at the bar's top-left as the marker
-        const lcFrac = r.lc?.applied ? Math.min(1, Number(r.lc.learnFrac) || 0) : 0;
+        // …only for a curve that really ramps: "NONE" / "1 Day" (100 %) runs at
+        // full efficiency from day 1 — nothing to mark (planner, 2026-12-09:
+        // "no manual curve / NONE — the strip sign does not go away")
+        const lcRamps = Array.isArray(r.lc?.pct) ? r.lc.pct.some(p => Number(p) < 100) : true;
+        const lcFrac = r.lc?.applied && lcRamps ? Math.min(1, Number(r.lc.learnFrac) || 0) : 0;
         const lcHtml = lcFrac > 0.005
             // the ramp's dashed end is left off when it reaches the bar's end
             // or comes within a few px of it: the only mark at the seam of two
