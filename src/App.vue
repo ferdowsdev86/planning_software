@@ -15426,6 +15426,10 @@ const DRAG_PX = 6;
 let carryGrabPx = 14;
 let carryGrabPy = 12;
 const GRAB_MAX_PX = 14;
+// Where the picked bar stood on screen (its real rectangle) and where the
+// pointer was: until the pointer really moves, the carried ghost is painted
+// exactly there — a click never makes the bar jump or grow
+let carryHome = null;
 const lastMouse    = { x : 400, y : 300 };
 let clockRaf       = 0;
 
@@ -15693,6 +15697,13 @@ function flushCarryPreview() {
     // only the solid bar under the pointer — no landing-slot "shadow"
     // (user, 2026-10-07); the header clock still tells the landing time
     paintCarryBox(els.vacancy, null);
+    if (carryHome) {
+        // still on the click spot: the bar stays in its real place and size
+        if (Math.abs(p.clientX - carryHome.x) <= DRAG_PX && Math.abs(p.clientY - carryHome.y) <= DRAG_PX) {
+            snap.barBox = { valid : true, left : carryHome.left, top : carryHome.top, width : carryHome.width, height : carryHome.height };
+        }
+        else carryHome = null;
+    }
     paintCarryBox(els.bar, snap.barBox);
 
     const raw = rec.data.raw;
@@ -15879,7 +15890,7 @@ function computeCarryPreview(s, rec, clientX, clientY) {
     return {
         valid       : true,
         // the carried bar itself rides with the pointer (no snapping, no jumps) …
-        barBox      : { valid : true, left : clientX - carryGrabPx, top : clientY - carryGrabPy, width, height },
+        barBox      : { valid : true, left : clientX - Math.min(carryGrabPx, Math.max(4, width - 4)), top : clientY - carryGrabPy, width, height },
         // … the dashed slot shows exactly where it will land (snapped date, that row)
         targetBox   : { valid : true, left : leftX, top : rowRect.top + 1, width, height },
         line        : res.name || lineId,
@@ -15942,7 +15953,7 @@ function syncCarryPreviewNow(clientX, clientY) {
 function attachCarryScroll(s) {
     detachCarryScroll();
     if (!s?.scrollable?.on) return;
-    const fn = () => { if (carried.value) carryOrigin.value = computeCarryOrigin(s, carried.value); updateCarryPreview(lastMouse.x, lastMouse.y); };
+    const fn = () => { carryHome = null; if (carried.value) carryOrigin.value = computeCarryOrigin(s, carried.value); updateCarryPreview(lastMouse.x, lastMouse.y); };
     s.scrollable.on('scroll', fn);
     const ax = s.timeAxisSubGrid?.scrollable;
     ax?.on?.('scroll', fn);
@@ -16963,9 +16974,13 @@ function pickUp(rec, domEvent, { grab = false, group = null } = {}) {
     const barEl = grab && domEvent ? s.getElementFromEventRecord?.(rec) : null;
     const barRect = barEl?.getBoundingClientRect?.();
     const barH = Math.max(16, Math.round((s.rowHeight || 48) * BAR_H_RATIO));
+    carryHome = null;
     if (barRect && barRect.width > 0) {
-        carryGrabPx = Math.min(GRAB_MAX_PX, Math.max(4, domEvent.clientX - barRect.left));
+        // the pointer keeps the spot it grabbed (inside the bar), so the bar
+        // stays where it is and follows from there — no slide to the pointer
+        carryGrabPx = Math.min(Math.max(GRAB_MAX_PX, barRect.width - 4), Math.max(4, domEvent.clientX - barRect.left));
         carryGrabPy = Math.min(barRect.height - 2, Math.max(2, domEvent.clientY - barRect.top));
+        carryHome = { x : domEvent.clientX, y : domEvent.clientY, left : barRect.left, top : barRect.top, width : barRect.width, height : barRect.height };
     }
     else { carryGrabPx = GRAB_MAX_PX; carryGrabPy = Math.round(barH / 2); }
     // qty 0 / no SMV → the bar cannot be moved onto a line
