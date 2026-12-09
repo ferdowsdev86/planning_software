@@ -2466,6 +2466,14 @@ function applyApiBoardData(s, data) {
     }
     // parked bars that overlap on one Holding Row spread over the board's
     // Holding Rows (planner, 2026-11-21); Save writes the new rows
+    // …after the parked strips took the size of their lane (planner,
+    // 2026-12-09: "the Holding Row manpower is 400 / 70 — the strips did not
+    // shrink to the board's capacity")
+    try {
+        const sized = resizeHeldOnOpen(s);
+        if (sized) console.info(`[hold] ${sized} parked strip(s) re-sized to their Holding Row lane's manpower (400 / 70) — Save keeps them`);
+    }
+    catch (e) { console.warn('[hold] lane sizing failed', e); }
     try {
         const spread = spreadHoldRows(s);
         if (spread) console.info(`[hold] ${spread} parked bar(s) moved to a free Holding Row — Save keeps them there`);
@@ -17384,15 +17392,41 @@ function parkOnHoldRow(s, rec, { start = rec.startDate, end = rec.endDate, prefe
 // (the lane is the strip's raw.holdManual — set it BEFORE parking)
 function resizeHeldBar(s, rec, hid, start) {
     const raw = rec?.data?.raw;
-    if (!raw || raw.stage || raw.status === 'completed' || Number(raw.made) > 0 || !(Number(raw.qty) > 0) || !(Number(raw.smv) > 0)) return;
-    if (!holdCapacitySet(s)) return;
+    if (!raw || raw.stage || raw.status === 'completed' || Number(raw.made) > 0 || !(Number(raw.qty) > 0) || !(Number(raw.smv) > 0)) return false;
+    if (!holdCapacitySet(s)) return false;
     const st = new Date(start);
-    if (Number.isNaN(+st)) return;
+    if (Number.isNaN(+st)) return false;
+    const was = +rec.endDate;
     raw.start = st;
-    try { applyLineFormulaDuration(s, raw, hid); } catch { return; }
+    try { applyLineFormulaDuration(s, raw, hid); } catch { return false; }
     const en = endOfWork(st, raw.dur || 1);
     raw.end = en;
+    if (Math.abs(+en - was) < 60000 && +rec.startDate === +st) return false;      // already that size
     rec.set({ startDate : st, endDate : en, duration : elapsedDays(st, en) });
+    return true;
+}
+// Board open: every strip parked on a Holding Row takes the size of its lane
+// (400 Auto plan / 70 own parks — holdManpower.mjs). The strip's start stays;
+// the change is the capacity rule's, like the production cut: marked _prodCut
+// so the "load changes nothing" check leaves it out, and the next Save writes
+// it. Strips with output, completed / stage strips keep their length.
+function resizeHeldOnOpen(s) {
+    if (!s || !holdCapacitySet(s)) return 0;
+    const idx = buildLineIndex(s);
+    let n = 0;
+    beginBoardInteraction(s, 'batch');
+    try {
+        for (const ev of s.eventStore.records) {
+            const raw = ev.data?.raw;
+            if (!raw || !raw.parked || raw.stage || raw.offBoard) continue;
+            const lid = lineIdOf(s, ev, idx);
+            if (!lid || !isHoldId(lid)) continue;
+            if (resizeHeldBar(s, ev, lid, ev.startDate)) { raw._prodCut = true; n++; }
+        }
+    }
+    finally { endBoardInteraction(s); }
+    if (n) { invalidateBarsByLine(); s.refreshRows?.(); }
+    return n;
 }
 // Holding Rows at load (same rule): every parked bar goes to the Holding Row
 // with the fewest bars across its span — it stays on the row it was saved on
