@@ -23567,7 +23567,11 @@ body {
        Hotspot = the middle of the gap (bar ends at x 5, the tip's outline
        starts at x 7 → x 6, y 12): the pulled bar starts exactly where the
        gap stands. White halo under the stop-bar so it reads on a dark strip */
-    cursor : url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='33' height='24' viewBox='0 0 33 24'><rect x='0.5' y='0.5' width='6' height='23' fill='%23fff'/><rect x='2' y='2' width='3' height='20' fill='%23000'/><path d='M8 12L16.5 4.5V8.5H29V15.5H16.5V19.5Z' fill='%23fff' stroke='%23000' stroke-width='1.8' stroke-linejoin='round'/></svg>") 6 12, crosshair !important;
+    /* …and HOLLOW throughout (planner, 2026-12-09: "the arrow and the bar in
+       front of it both see-through, so the strip underneath shows"): the
+       stop-bar is an outline too (no black fill, no white halo), the arrow
+       has no fill — only the black outlines are drawn over the board */
+    cursor : url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='33' height='24' viewBox='0 0 33 24'><rect x='2' y='2' width='3' height='20' fill='none' stroke='%23000' stroke-width='1.4'/><path d='M8 12L16.5 4.5V8.5H29V15.5H16.5V19.5Z' fill='none' stroke='%23000' stroke-width='1.8' stroke-linejoin='round'/></svg>") 6 12, crosshair !important;
 }
 /* the toolbar button stays lit while pick mode is on */
 .fr-tb-btn.fr-tb-pull.fr-tb-on {
@@ -25787,7 +25791,7 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
     font-size      : 11px;
     font-weight    : normal;
     color          : #000;
-    border-right   : 2px solid #800000 !important;
+    border-right   : 1px solid #800000 !important;
     padding        : 0 2px;
     background     : #d4d0c8;
 }
@@ -25797,17 +25801,18 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
     border-bottom : 1px solid #808080;
 }
 
+/* 1 px since 2026-12-09 (planner: "these vertical lines a little thinner") */
 .b-sch-timeaxis-cell,
 .b-sch-day-header {
-    border-right : 2px solid #800000 !important;
+    border-right : 1px solid #800000 !important;
 }
 
 /* Day separators in the timeline body: the vertical day lines are drawn
    by .b-column-line elements (not cell borders), so style them to match
-   the 2px maroon separators used in the date header exactly */
+   the 1px maroon separators used in the date header exactly */
 .b-column-line,
 .b-column-line-major {
-    border-left : 2px solid #800000 !important;
+    border-left : 1px solid #800000 !important;
 }
 
 /* FastReact horizontal slider (above Grand totals) */
@@ -26525,7 +26530,7 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
     display : flex; align-items : flex-end; justify-content : center;
     font-size : 9px; line-height : 12px; z-index : 1; pointer-events : none; border : none;
     /* the mark covers the column line of its day: draw the day separator on the mark itself */
-    border-left : 2px solid #800000 !important; box-sizing : border-box;
+    border-left : 1px solid #800000 !important; box-sizing : border-box;
 }
 .b-sch-resource-time-range.mb-lh-off {
     background :
