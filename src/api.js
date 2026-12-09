@@ -615,6 +615,25 @@ async function postRows(path, rows) {
     return data;
 }
 
+// Order-status reconciliation (Tools menu, Planning Manager): preview the
+// planned rows no live bar stands for, then apply — the server returns them
+// to Unplanned and parks their remaining quantity on the Holding Row
+export async function orderStatusOrphansDb() {
+    const data = await get('/order-status/orphans', 60000);
+    if (!data.success) throw new Error(data.error || 'preview failed');
+    return data;
+}
+export async function reconcileOrderStatusDb(by) {
+    const res = await apiFetch(`${API_BASE}/order-status/reconcile`, {
+        method  : 'POST',
+        headers : { 'Content-Type' : 'application/json' },
+        body    : JSON.stringify({ by })
+    });
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'reconcile failed');
+    return data;
+}
+
 export const saveEffProfilesDb     = rows => postRows('/efficiency-profiles', rows);
 // Plan allocation (Available Order report): the server lays the posted
 // available orders on every unit's lines by the board's rules and answers

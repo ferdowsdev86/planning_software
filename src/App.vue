@@ -38,7 +38,7 @@ import { splitByDelivery, mergeSameSource } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
 import {
     loadFromApi, syncToApi, pingApi, loadProdUpdatesDb, loadProdDayBars, loadProdReconcile, loadProdHistoryDb, runProdSync, saveProdUpdatesDb, saveLineEfficiencyDb, fetchBoardHygiene,
-    saveEffProfilesDb, loadEffProfilesDb, saveLearningCurvesDb, loadLearningCurvesDb, loadUnplannedDb, loadUnplannedDbPaged, API_BASE,
+    saveEffProfilesDb, loadEffProfilesDb, saveLearningCurvesDb, loadLearningCurvesDb, loadUnplannedDb, loadUnplannedDbPaged, API_BASE, orderStatusOrphansDb, reconcileOrderStatusDb,
     loadBoardSnapshots, createBoardSnapshot, compareBoardSnapshot, restoreBoardSnapshot,
     resolveResourceDbId, poBaseEventCode, loadErpAllOrders, loadPlanAllocation, completeOrdersDb, reopenOrdersDb,
     acquireBoardLock, releaseBoardLock, linkAudit,
@@ -6912,6 +6912,24 @@ function setUserPerm(u, perm, on) {
     if (on) u.boards.push(perm);
 }
 // Re-open a completed order (back to projection / confirm): Planning
+// Tools → Reconcile order status (Planning Manager only, same check as the
+// server's): preview the ghost planned rows, confirm, apply — the released
+// rows' remaining quantity stands on the Holding Row afterwards
+const canReconcileOrders = computed(() =>
+    (authUser.value?.role || currentUser.value?.role) === 'Planning Manager');
+async function runOrderReconcile() {
+    openMenu.value = null;
+    try {
+        const p = await orderStatusOrphansDb();
+        if (!p.rows) { toast('Order status is clean — every planned row has a live bar', 'ok'); return; }
+        const names = (p.sample || []).slice(0, 5).map(s => `${s.order}${s.color ? ` ${s.color}` : ''}`).join(', ');
+        if (!window.confirm(`${p.rows} planned row(s) have NO live bar — ${fmtQty(p.qty)} pcs planned nowhere${names ? ` (e.g. ${names}${p.rows > 5 ? ' …' : ''})` : ''}.\n\nReturn them to Unplanned and park their remaining quantity on the Holding Row?`)) return;
+        const r = await reconcileOrderStatusDb(authUser.value?.username || currentUser.value?.username);
+        toast(`Reconciled: ${r.rows} row(s) released · ${r.parked} bar(s) parked on the Holding Row (${fmtQty(r.parkedQty)} pcs remaining) — reopen the board to see them`, 'ok');
+    }
+    catch (e) { toast(`Reconcile failed: ${e.message}`, 'error'); }
+}
+
 // Manager always, others only when granted in Settings
 const canReopenOrders = computed(() =>
     (authUser.value?.role || currentUser.value?.role) === 'Planning Manager'
@@ -19335,6 +19353,9 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     </div>
                     <div class="fr-dd-item" title="Named copies of the plan with a backup date and an expiry — yours, and everyone's for a Planning Manager" @click="openWhatIf">
                         <i class="fa-solid fa-database fr-dd-fa" aria-hidden="true"></i> What-if? Databases
+                    </div>
+                    <div v-if="canReconcileOrders" class="fr-dd-item" title="Planned rows no live bar stands for (quantity planned nowhere): back to Unplanned, their remaining quantity parked on the Holding Row — preview first, nothing moves without your OK" @click="runOrderReconcile">
+                        <i class="fa-solid fa-rotate fr-dd-fa" aria-hidden="true"></i> Reconcile order status — ghost planned rows
                     </div>
                 </div>
                 <div v-if="openMenu === m.label && m.label === 'Setup'" class="fr-dropdown">
