@@ -19090,6 +19090,12 @@ function findGoToOff(r) {
     s.refreshWithTransition?.() ?? s.refreshRows?.();
     s.selectEvent?.(rec);
     s.scrollEventIntoView?.(rec, { animate : true, block : 'center' });
+    // UNMISSABLE (planner, 2026-12-09: the strips were already lit as find
+    // hits, so the click looked like nothing happened): the order's strips
+    // pulse orange for a moment on top of the highlight
+    const prevCls = new Map(bars.map(b => [b, String(b.data.cls || '')]));
+    for (const b of bars) b.set('cls', `${prevCls.get(b)} mb-indicate`.trim());
+    setTimeout(() => { for (const [b, c] of prevCls) { try { b.set('cls', c); } catch { /* bar left the board */ } } }, 2600);
     const where = isHoldId(lineIdOf(s, rec)) ? 'Holding Row' : (s.resourceStore.getById(lineIdOf(s, rec))?.name || 'line');
     toast(`${r.order}: ${bars.length} strip(s) of the order highlighted — selected the one on the ${where}`, 'ok');
 }
@@ -26884,6 +26890,13 @@ body.mb-carry-active * { cursor : grabbing !important; }
 
 /* Picked-up bar leaves its old position while being carried */
 .b-sch-event.mb-carried-away { display : none !important; }
+/* Find → click a "not on board" row: the order's strips pulse so the
+   indication is seen even when the strips are already find-highlighted */
+.b-sch-event.mb-indicate { animation : mbIndicate 0.65s ease-in-out 4; }
+@keyframes mbIndicate {
+    0%, 100% { filter : none; }
+    50%      { filter : brightness(1.55) saturate(1.8); outline : 3px solid #ff9800; outline-offset : 1px; }
+}
 /* Consolidate orders: the group's other bars are hidden, the head bar spans the group */
 .b-sch-event.mb-consol-member { display : none !important; }
 .b-sch-event-wrap:has(.mb-consol-member) { display : none !important; }
