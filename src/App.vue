@@ -6921,9 +6921,12 @@ async function runOrderReconcile() {
     openMenu.value = null;
     try {
         const p = await orderStatusOrphansDb();
-        if (!p.rows) { toast('Order status is clean — every planned row has a live bar', 'ok'); return; }
+        if (!p.rows && !p.stranded) { toast('Order status is clean — every planned row has a live bar, no stranded quantity', 'ok'); return; }
         const names = (p.sample || []).slice(0, 5).map(s => `${s.order}${s.color ? ` ${s.color}` : ''}`).join(', ');
-        if (!window.confirm(`${p.rows} planned row(s) have NO live bar — ${fmtQty(p.qty)} pcs planned nowhere${names ? ` (e.g. ${names}${p.rows > 5 ? ' …' : ''})` : ''}.\n\nReturn them to Unplanned and park their remaining quantity on the Holding Row?`)) return;
+        const lines = [];
+        if (p.rows) lines.push(`${p.rows} planned row(s) have NO live bar — ${fmtQty(p.qty)} pcs planned nowhere${names ? ` (e.g. ${names}${p.rows > 5 ? ' …' : ''})` : ''}.`);
+        if (p.stranded) lines.push(`${p.stranded} unplanned row(s) of orders ON the board hold ${fmtQty(p.strandedQty)} pcs on no bar — their remaining (unsewn) quantity goes to the Holding Row.`);
+        if (!window.confirm(`${lines.join('\n')}\n\nApply? (ghost rows → Unplanned · remaining quantity → Holding Row)`)) return;
         const r = await reconcileOrderStatusDb(authUser.value?.username || currentUser.value?.username);
         toast(`Reconciled: ${r.rows} row(s) released · ${r.parked} bar(s) parked on the Holding Row (${fmtQty(r.parkedQty)} pcs remaining) — reopen the board to see them`, 'ok');
     }

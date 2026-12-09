@@ -3000,18 +3000,55 @@ async function reconcileOrderStatus(conn, tag = 'sync', { dry = false } = {}) {
         }
         console.log(`[order-status] ${tag}: ${orphan.length} planned row(s) with no live bar on a line (${Math.round(out.qty)} pcs) back to unplanned — `
             + Object.entries(perUnit).map(([u, v]) => `unit ${u}: ${v.rows} row(s) / ${Math.round(v.qty)} pcs`).join(', '));
-        // The released quantity goes ON THE BOARD at once (planner,
-        // 2026-12-09, 26SPNAU027: "auto plan chalabo na but remaining qty
-        // board e chai"): each released row's REMAINING quantity (its ERP
-        // quantity minus its sewn output) becomes a parked bar on its
-        // unit's Holding Row — visible on every board open, planned later
-        // by hand or by an Auto plan run. A row that already has a live
-        // bar (the Holding Row's included) is never parked twice, and a
-        // row sewn in full gets no bar.
-        try { Object.assign(out, await parkReleasedRows(conn, orphan)); }
-        catch (e) { console.warn(`[order-status] ${tag}: parking released rows failed — ${e.message}`); }
     }
+    // The quantity planned NOWHERE goes ON THE BOARD (planner, 2026-12-09,
+    // 26SPNAU027: "auto plan chalabo na but remaining qty board e chai"):
+    // every STRANDED confirm row — unplanned, no live bar of its own, not
+    // inside a healthy PO-group bar, while its ORDER stands on a line —
+    // gets a parked bar for its REMAINING quantity (ERP quantity minus its
+    // sewn output) on its unit's Holding Row. Computed on its own, not only
+    // for rows this run released: rows a parking-less reconcile freed
+    // earlier (the 26SPNAU027 case: released, never parked, then "order
+    // status is clean" with 12,072 pcs still on no board) are caught too.
+    // A row sewn in full gets no bar; one run parks at most 200 rows.
+    try {
+        if (dry) {
+            const stranded = await strandedConfirmRows(conn);
+            out.stranded = stranded.length;
+            out.strandedQty = stranded.reduce((t, r) => t + (Number(r.order_quantity) || 0), 0);
+        }
+        else {
+            const stranded = await strandedConfirmRows(conn);   // the rows just released are now stranded too
+            out.stranded = stranded.length;
+            out.strandedQty = stranded.reduce((t, r) => t + (Number(r.order_quantity) || 0), 0);
+            Object.assign(out, await parkReleasedRows(conn, stranded));
+        }
+    }
+    catch (e) { console.warn(`[order-status] ${tag}: parking stranded rows failed — ${e.message}`); }
     return out;
+}
+
+// Confirm rows whose quantity is planned NOWHERE while their order stands on
+// a line: status unplanned, no live bar anchored on them, and not covered by
+// a PO-group bar that still adds up (coveredRowIds). A fully unplanned order
+// is NOT included — its rows stay in the pool for the Auto plan.
+async function strandedConfirmRows(conn) {
+    const [cand] = await conn.query(
+        `SELECT po.id, po.order_code, po.color, po.buyer_name, po.unit_id, po.prod_unit,
+                po.order_quantity, po.erp_po_id, po.po_number, po.shipment_date
+           FROM planning_orders po
+          WHERE po.planning_status = 'unplanned'
+            AND po.erp_po_id IS NOT NULL AND po.erp_po_id NOT LIKE 'proj-%'
+            AND NOT EXISTS (SELECT 1 FROM planning_events e
+                             WHERE e.planning_order_id = po.id AND e.event_status != 'cancelled')
+            AND EXISTS (SELECT 1 FROM planning_events e2
+                          JOIN planning_assignments a2 ON a2.event_id = e2.id
+                          JOIN planning_resources r2 ON r2.id = a2.resource_id AND r2.resource_code NOT LIKE 'HOLD-%'
+                          JOIN planning_orders po2 ON po2.id = e2.planning_order_id
+                         WHERE e2.event_status != 'cancelled' AND po2.order_code = po.order_code)`);
+    if (!cand.length) return [];
+    const covered = await coveredRowIds(conn, cand.map(r => r.id));
+    return cand.filter(r => !covered.has(Number(r.id)));
 }
 
 // the rows a LIVE bar of any kind is anchored on, Holding Row included —
