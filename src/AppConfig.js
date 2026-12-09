@@ -144,6 +144,7 @@ function flushWidth(scheduler, ev, renderData) {
     if (!(nextLeft > renderData.left + renderData.width)) return;
     renderData.width = nextLeft - renderData.left;
 }
+import { holdManpowerOf } from './holdManpower.mjs';
 import { pickLearningCurve, buildLineLearning, learningDuration, afterProduction, lagTarget, rampDaysBefore } from './learningCurveService.mjs';
 import { plan as sopPlan } from './sopTimeline.mjs';
 
@@ -232,11 +233,13 @@ export function lineCalcParams(scheduler, raw, lineId) {
     // a parked strip far longer than the line). Only a board without a line
     // falls back to the row's own figures.
     if (isHoldId(lineId)) {
+        // …but with the manpower of its Holding Row LANE (holdManpower.mjs):
+        // Auto plan's lane 400, the planner's own parks 70
         const l1 = firstLineIdOf(scheduler);
-        if (l1 && !isHoldId(l1)) return lineCalcParams(scheduler, raw, l1);
+        if (l1 && !isHoldId(l1)) return { ...lineCalcParams(scheduler, raw, l1), manpower : holdManpowerOf(raw) };
         if (res?.data?.capSet) {
             return {
-                manpower : Math.max(1, Number(res.data.manpower) || 1),
+                manpower : holdManpowerOf(raw),
                 effPct   : Math.max(1, Number(res.data.eff) || 1),
                 mins     : Math.max(60, (Number(res.data.hours) || 10) * 60)
             };

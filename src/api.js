@@ -3,6 +3,7 @@
 // (server/index.mjs -> 172.16.101.70 / fastreact). Falls back to the bundled
 // demo dataset when the API or database is unreachable.
 // ---------------------------------------------------------------------------
+import { HOLD_AUTO_MANPOWER } from './holdManpower.mjs';
 import {
     calcRisk, computeLineUtil, WORK_MIN_PER_DAY, buildManpowerRanges,
     addWorkDays, nextWorkingDay, startOfWorkDay, endOfWork, elapsedDays,
@@ -138,7 +139,8 @@ function buildBoardResources(sewing, stages, effUnitId, effUnitName, holding = n
     // used to set its own figure — MBM's held 1,317 manpower, the sum of its
     // lines) only counts when the board has no line at all.
     const l1 = firstLine && Number(firstLine.manpower) > 0 ? firstLine : null;
-    const hMp  = l1 ? Number(l1.manpower) || 0 : Number(holding?.manpower) || 0;
+    // …with the manpower of the lane (holdManpower.mjs): the row shows the Auto plan lane's 400
+    const hMp  = HOLD_AUTO_MANPOWER;
     const hEff = l1 ? Number(l1.eff) || 0 : Number(holding?.eff) || 0;
     const hHrs = l1 ? Number(l1.hours) || 10 : Number(holding?.hours) || 0;
     const hMc  = l1 ? Number(l1.machines) || 0 : Number(holding?.machines) || 0;

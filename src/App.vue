@@ -24,6 +24,7 @@ import { planAutoV2, AP2_NO_SPACE, scheduleMetrics } from './autoPlanV2.mjs';
 import { boardProduction, lastWorkingDayBefore } from './prodDayRules.mjs';
 import { planRestore, projectionCodes } from './projectionRestore.mjs';
 import { mergeReportRows, poTotals, poKeyOf } from './prodReportRows.mjs';
+import { HOLD_AUTO_MANPOWER, HOLD_MANUAL_MANPOWER } from './holdManpower.mjs';
 import { orderErpOpen } from './orderCompleteRule.mjs';
 import { balanceSplits } from './equalOrderService.mjs';
 import { curveLag, consumePlan } from './learningCurveService.mjs';
@@ -5429,9 +5430,11 @@ function apParkLateBars(s, r, { floor, horizonEnd }) {
             const start = clampIntoWorkWindow(new Date(Math.max(+(floor || lo), +lo)));
             const dur = Math.max(1, elapsedDays(ev.startDate, ev.endDate) || Number(x.dur) || 1);
             const end = endOfWork(start, dur);
+            x.holdManual = false;
             parkOnHoldRow(s, ev, { start, end });
-            ev.set({ startDate : start, endDate : end, duration : elapsedDays(start, end) });
-            x.start = start; x.end = end; x.parked = true; x.holdReason = AP_HOLD_SPACE; x.latePlan = false; x.filledLate = false;
+            const end2 = new Date(ev.endDate);
+            ev.set({ startDate : start, endDate : end2, duration : elapsedDays(start, end2) });
+            x.start = start; x.end = end2; x.parked = true; x.holdReason = AP_HOLD_SPACE; x.latePlan = false; x.filledLate = false;
             delete x.projSewEnd;
             parked++;
             const key = String(x.split?.of || x.id);
@@ -8383,7 +8386,8 @@ function openLineEffForm() {
     holdEffRow.value = hold ? {
         name     : hd.name || 'Holding Row',
         from     : hd.capFrom || rows[0]?.name || 'Line 1',
-        manpower : Number(hd.manpower) || rows[0]?.manpower || 0,
+        manpower : HOLD_AUTO_MANPOWER,
+        manpowerManual : HOLD_MANUAL_MANPOWER,
         eff      : Number(hd.eff) || rows[0]?.eff || 0,
         hours    : Number(hd.hours) || rows[0]?.hours || 10
     } : null;
@@ -8409,11 +8413,11 @@ async function saveLineEffForm() {
         if (l1) {
             for (const hold of (s?.resourceStore.records || []).filter(r => r.data?.holdingRow)) {
                 hold.set({
-                    manpower : l1.manpower, eff : l1.eff, hours : l1.hours, capSet : true, capFrom : l1.name,
-                    availMin : Math.round(l1.manpower * l1.hours * 60 * l1.eff / 100)
+                    manpower : HOLD_AUTO_MANPOWER, eff : l1.eff, hours : l1.hours, capSet : true, capFrom : l1.name,
+                    availMin : Math.round(HOLD_AUTO_MANPOWER * l1.hours * 60 * l1.eff / 100)
                 });
             }
-            if (holdEffRow.value) Object.assign(holdEffRow.value, { from : l1.name, manpower : l1.manpower, eff : l1.eff, hours : l1.hours });
+            if (holdEffRow.value) Object.assign(holdEffRow.value, { from : l1.name, manpower : HOLD_AUTO_MANPOWER, eff : l1.eff, hours : l1.hours });
         }
         // Apply to the live board, fallback line table and profile _Default
         for (const row of lineEffRows.value) {
@@ -16429,10 +16433,12 @@ function returnToHold(rec) {
         + `The strip leaves ${from} and parks on the Holding Row's automatic lane at ${fmtDate(start)}${lo ? ' (earliest sewing start, PCD + 8)' : ''}. `
         + `The gap it leaves stays open; the next Auto plan may take the order again, or plan it by hand.\n\nSave to keep, Undo to go back.`)) return;
     pushUndo(s, `return ${raw.po || rec.name} to Holding`);
+    raw.holdManual = false;                       // the automatic lane: its manpower sizes the strip
     const hid = parkOnHoldRow(s, rec, { start, end });
-    rec.set({ startDate : start, endDate : end, duration : elapsedDays(start, end) });
+    const end2 = new Date(rec.endDate), dur2 = Math.max(1, elapsedDays(start, end2) || dur);
+    rec.set({ startDate : start, endDate : end2, duration : elapsedDays(start, end2) });
     rec.data.resourceId = hid;
-    raw.start = start; raw.end = end; raw.dur = dur;
+    raw.start = start; raw.end = end2; raw.dur = dur2;
     raw.parked = true; raw.holdManual = false; raw.holdReason = AP_HOLD_RETURNED;
     raw.suggestedStart = lo && !Number.isNaN(+lo) ? new Date(lo) : undefined;
     raw.latePlan = false; raw.filledLate = false; raw.manualGap = false;
@@ -17204,15 +17210,16 @@ async function placeCarried(date, resourceRecord) {
         start = startOfWorkDay(date);
         // Holding Row with its own capacity → the bar takes only the space
         // that capacity needs (else it keeps the length it arrived with)
+        // put here BY HAND → the Holding Row's lower lane (planner,
+        // 2026-11-21: "the upper part is the automatic orders; below, marked
+        // apart, the ones the user moves off a line to keep") — sized on that
+        // lane's manpower (70, holdManpower.mjs), so the lane is set first
+        raw.holdManual = true;
         raw.start = start;
         applyLineFormulaDuration(s, raw, targetId);
         end   = endOfWork(start, raw.dur || 1);
         raw.status = 'unplanned';
         raw.parked = true;
-        // put here BY HAND → the Holding Row's lower lane (planner,
-        // 2026-11-21: "the upper part is the automatic orders; below, marked
-        // apart, the ones the user moves off a line to keep")
-        raw.holdManual = true;
     }
     else {
         raw.parked = false;
@@ -17365,8 +17372,27 @@ function assignEventToLine(s, rec, targetId) {
 function parkOnHoldRow(s, rec, { start = rec.startDate, end = rec.endDate, prefer = null } = {}) {
     const hid = pickHoldId(s, start, end, { prefer, exclude : rec });
     assignEventToLine(s, rec, hid);
+    resizeHeldBar(s, rec, hid, start);
     invalidateBarsByLine();
     return hid;
+}
+// A strip that lands on a Holding Row is sized on the manpower of its LANE
+// (planner, 2026-12-09: Auto plan's lane 400, the planner's own parks 70 —
+// holdManpower.mjs; efficiency / hours stay line 1's): the end follows from
+// the quantity at that capacity, the start stays. A strip with production, a
+// completed or a stage strip, one without SMV / quantity keeps its length.
+// (the lane is the strip's raw.holdManual — set it BEFORE parking)
+function resizeHeldBar(s, rec, hid, start) {
+    const raw = rec?.data?.raw;
+    if (!raw || raw.stage || raw.status === 'completed' || Number(raw.made) > 0 || !(Number(raw.qty) > 0) || !(Number(raw.smv) > 0)) return;
+    if (!holdCapacitySet(s)) return;
+    const st = new Date(start);
+    if (Number.isNaN(+st)) return;
+    raw.start = st;
+    try { applyLineFormulaDuration(s, raw, hid); } catch { return; }
+    const en = endOfWork(st, raw.dur || 1);
+    raw.end = en;
+    rec.set({ startDate : st, endDate : en, duration : elapsedDays(st, en) });
 }
 // Holding Rows at load (same rule): every parked bar goes to the Holding Row
 // with the fewest bars across its span — it stays on the row it was saved on
@@ -20934,8 +20960,8 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             </tr>
                         </thead>
                         <tbody>
-                            <tr v-if="holdEffRow" class="ef-hold-row" :title="`Holding Row capacity = ${holdEffRow.from} (line 1 of this unit): its manpower, efficiency and hours — change them on that line below`">
-                                <td><b>{{ holdEffRow.name }}</b> <span class="ls-dim">= {{ holdEffRow.from }}</span></td>
+                            <tr v-if="holdEffRow" class="ef-hold-row" :title="`Holding Row: manpower ${holdEffRow.manpower} on Auto plan's lane (upper), ${holdEffRow.manpowerManual} on your own parks lane (lower); efficiency and hours = ${holdEffRow.from} (line 1 of this unit) — change those on that line below`">
+                                <td><b>{{ holdEffRow.name }}</b> <span class="ls-dim">= {{ holdEffRow.from }} eff / hours · manpower {{ holdEffRow.manpower }} Auto plan lane · {{ holdEffRow.manpowerManual }} your parks lane</span></td>
                                 <td><input :value="holdEffRow.manpower" type="number" class="cal-in ef-in" disabled></td>
                                 <td><input :value="holdEffRow.eff" type="number" class="cal-in ef-in" disabled></td>
                                 <td><input :value="holdEffRow.hours" type="number" class="cal-in ef-in" disabled></td>
