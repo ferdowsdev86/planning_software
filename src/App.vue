@@ -18815,6 +18815,9 @@ function findRowInfo(s, ev) {
         orderQty : Number(raw.orderQty) || 0,
         // the whole order's quantity (every PO / colour, not this strip's share)
         fullOrderQty : Number(raw.fullOrderQty) > 0 ? Number(raw.fullOrderQty) : (Number(raw.orderQty) || 0),
+        // the ERP output of the strip's PO group — the widest group of the
+        // order carries the order's real sewn total (the per-order cap below)
+        groupSewn : Number(raw.groupSewn) || 0,
         // completed quantity of the strip: production entered on the board,
         // or the ERP's sewing output when it is higher
         done : Math.max(Number(raw.made) || 0, Number(raw.erpMade) || 0) + (Number(raw.erpAhead) || 0),
@@ -18996,16 +18999,38 @@ function runFind() {
         const rank = { complete : 0, part : 1, off : 2, unplanned : 3, sewn : 4 };
         off.sort((a, b) => String(a.order).localeCompare(String(b.order), undefined, { numeric : true }) || (rank[a.offStatus] - rank[b.offStatus]) || String(a.color).localeCompare(String(b.color)));
     }
-    // production never shows more than the quantity of its row: the surplus goes
-    // to another row of the same order that has room (strips first), see spillDone
+    // production never shows more than the ORDER really sewed (planner,
+    // 2026-12-09, 26SPNAU027: "Completed 17,851" of a 15,000-pc order). The
+    // PO groups OVERLAP once reconcile adds per-row Holding pieces beside a
+    // strip whose idList spans the whole order — each group claimed its own
+    // share of the SAME output. Per order: the strips keep their own board
+    // production; the rows off the board share only what the ERP sewed
+    // beyond that — the widest group's figure caps the order — biggest
+    // claims first; an "ERP sewn" row left with nothing says nothing and
+    // goes. Then, as before, no row shows more than its own quantity
+    // (spillDone — the surplus moves to a row with room).
     {
         const byOrderCode = new Map();
         for (const r of [...rows, ...off]) byOrderCode.set(r.code, [...(byOrderCode.get(r.code) || []), r]);
         for (const list of byOrderCode.values()) {
+            const strips = list.filter(r => !r.off), offs = list.filter(r => r.off);
+            if (strips.length && offs.length) {
+                const stripMade = strips.reduce((a, r) => a + (Number(r.done) || 0), 0);
+                const orderSewn = Math.max(stripMade, ...strips.map(r => Number(r.groupSewn) || 0));
+                let pool = Math.max(0, orderSewn - stripMade);
+                for (const r of [...offs].sort((a, b) => (Number(b.done) || 0) - (Number(a.done) || 0))) {
+                    const take = Math.min(pool, Number(r.done) || 0);
+                    r.done = take;
+                    pool -= take;
+                    if (r.offStatus === 'complete' && r.done + 1 < r.qty) { r.offStatus = 'part'; r.note = FIND_OFF_NOTE.part; r.line = FIND_OFF_LABEL.part; }
+                    if (r.offStatus === 'sewn' && !(r.done > 0)) r._drop = true;
+                }
+            }
             if (list.length < 2) continue;
             const done = spillDone(list.map(r => ({ qty : r.qty, done : r.done })));
             list.forEach((r, i) => { r.done = done[i]; });
         }
+        for (let i = off.length - 1; i >= 0; i--) if (off[i]._drop) off.splice(i, 1);
     }
     // the strips first (Next / Prev walk them), the parts off the board after them
     findResults.value = [...rows, ...off];
