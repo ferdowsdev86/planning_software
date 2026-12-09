@@ -3059,13 +3059,19 @@ async function topUpOrderGaps(conn) {
           WHERE po.erp_po_id IS NOT NULL AND po.erp_po_id NOT LIKE 'proj-%'
             AND po.planning_status NOT IN ('completed', 'cancelled')
           GROUP BY po.order_code`);
+    // the top-up bars still PARKED on the Holding Row do not count as plan:
+    // counted, the very gap they fill reads closed and the next run cancels
+    // the bar this run made (26SPNAU027's 2,105-pc top-up lived one sync);
+    // a top-up the planner moved to a line is real planning and counts
     const [bars] = await conn.query(
         `SELECT po.order_code, SUM(e.planned_quantity) AS barQty,
                 SUM((SELECT COALESCE(SUM(d.prod_qty), 0) FROM day_production_update_plan d WHERE d.event_id = e.id)) AS madeQty
            FROM planning_events e
            JOIN planning_orders po ON po.id = e.planning_order_id
            JOIN planning_assignments a ON a.event_id = e.id
+           JOIN planning_resources r ON r.id = a.resource_id
           WHERE e.event_status != 'cancelled'
+            AND NOT (e.event_code LIKE '%-SEW-TOPUP' AND r.resource_code LIKE 'HOLD-%')
           GROUP BY po.order_code`);
     const barOf = new Map(bars.map(b => [b.order_code, b]));
     const short = rows
