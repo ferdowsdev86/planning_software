@@ -28,10 +28,15 @@ export const isGslCode = code => /^GSL-/i.test(String(code || '').trim());
  * @param {Map<string,number>} o.carried   GSL code → ERP pieces on its strips
  * @param {Map<string,number>} o.returned  MBM code → its rows' quantity, for the
  *        orders whose strips still hold rows of a deleted GSL order
+ * @param {Set<string>} o.elsewhere  MBM codes handed to OS whose active GSL
+ *        orders all belong to ANOTHER production unit than this board's (a unit
+ *        with no board, or one of the other boards): this list holds none of
+ *        them (planner, 2026-12-09, 27SSOVS002: TBA, unit GSL / os_unit 91 —
+ *        a strip stood on CEIL's Holding Row, in no Orders list)
  * @returns {{qty:number, gsl:number}|null}  qty = what the list holds, gsl =
  *        pieces of it that stand on GSL strips; null = no ceiling
  */
-export function listCeilingOf(code, { osOrders = new Map(), mrStatus = new Map(), carried = new Map(), returned = new Map() } = {}) {
+export function listCeilingOf(code, { osOrders = new Map(), mrStatus = new Map(), carried = new Map(), returned = new Map(), elsewhere = new Set() } = {}) {
     const c = String(code || '').trim();
     if (!c) return null;
     if (isGslCode(c)) return { qty : num(osOrders.get(c)?.qty), gsl : 0 };
@@ -39,5 +44,6 @@ export function listCeilingOf(code, { osOrders = new Map(), mrStatus = new Map()
     const gsl = twins.reduce((t, [g, o]) => t + Math.min(num(o.qty), num(carried.get(g))), 0);
     if (num(mrStatus.get(c)) > 0 && twins.length) return { qty : twins.reduce((t, [, o]) => t + num(o.qty), 0), gsl };
     if (returned.has(c)) return { qty : num(returned.get(c)), gsl };
+    if (!twins.length && num(mrStatus.get(c)) > 0 && elsewhere.has(c)) return { qty : 0, gsl : 0 };
     return null;
 }

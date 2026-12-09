@@ -451,6 +451,12 @@ async function attachListCeiling(events, boardUnit = null) {
     if (!Number(any.n)) return;
     const unitOfOs = o => OS_UNIT_MAP[Number(o.os_unit_id)] ?? null;
     const osList = boardUnit ? osAll.filter(o => unitOfOs(o) === Number(boardUnit)) : osAll;
+    // MBM orders whose active GSL orders are ALL of another unit: this board's list holds none of them
+    const elsewhere = new Set();
+    if (boardUnit) {
+        const here = new Set(osList.map(o => String(o.mr_order_code || '')));
+        for (const o of osAll) { const m = String(o.mr_order_code || ''); if (m && !here.has(m)) elsewhere.add(m); }
+    }
     const osOrders = new Map(osList.map(o => [String(o.os_order_code), { mr : String(o.mr_order_code || ''), qty : Number(o.order_qty) || 0 }]));
     const [mrList] = await pool.query(`SELECT order_code, MAX(os_status) AS os_status FROM \`${ERP_DB}\`.mr_order_entry WHERE order_code IN (?) GROUP BY order_code`, [codes]);
     const mrStatus = new Map(mrList.map(m => [String(m.order_code), Number(m.os_status) || 0]));
@@ -487,7 +493,7 @@ async function attachListCeiling(events, boardUnit = null) {
     for (const e of events) {
         const code = codeOf(e);
         if (!code) continue;
-        if (!memo.has(code)) memo.set(code, listCeilingOf(code, { osOrders, mrStatus, carried, returned }));
+        if (!memo.has(code)) memo.set(code, listCeilingOf(code, { osOrders, mrStatus, carried, returned, elsewhere }));
         const cap = memo.get(code);
         if (cap) { e.list_qty = Math.round(cap.qty); e.list_gsl = Math.round(cap.gsl); }
         if (idsOf(e).some(i => deadRows.has(i))) e.os_dead = true;

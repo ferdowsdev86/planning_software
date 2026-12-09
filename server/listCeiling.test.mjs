@@ -43,3 +43,11 @@ test('the ceiling cuts only the part over the list, deleted-GSL strips first, ne
     // already within: the duplicate check's own changes pass through
     assert.deepEqual(applyCeiling({ need : 5000, bars : [{ key : 'z', qty : 6000 }], changes : [{ key : 'z', qty : 4000, rows : [1] }] }).changes, [{ key : 'z', qty : 4000, rows : [1] }]);
 });
+
+test('27SSOVS002: handed to OS, every GSL order in another unit — this board\'s list holds none of it', () => {
+    const c = listCeilingOf('27SSOVS002', { osOrders : new Map(), mrStatus : new Map([['27SSOVS002', 1]]), elsewhere : new Set(['27SSOVS002']) });
+    assert.deepEqual(c, { qty : 0, gsl : 0 });
+    // not handed to OS, or no GSL order anywhere (a table being re-loaded): no ceiling
+    assert.equal(listCeilingOf('27SSOVS002', { osOrders : new Map(), mrStatus : new Map([['27SSOVS002', 0]]), elsewhere : new Set(['27SSOVS002']) }), null);
+    assert.equal(listCeilingOf('27SSOVS002', { osOrders : new Map(), mrStatus : new Map([['27SSOVS002', 1]]) }), null);
+});
