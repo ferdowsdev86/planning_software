@@ -80,9 +80,10 @@ test('remaining = plan qty − made so far, per PO / colour: a PO on two lines i
         it('7207930A', '4TN', 3100, 510), it('7207930A', '4TN', 3100, 2704)     // over-sewn: 3,214 of plan 3,193
     ];
     const t = poTotals(items, plan3);
-    assert.deepEqual(t.get(poKeyOf(items[0])), { orderQty : 2800, planQty : 2884, made : 2797, rest : 87, over : 0 });
-    assert.deepEqual(t.get(poKeyOf(items[2])), { orderQty : 3000, planQty : 3090, made : 2069, rest : 1021, over : 0 });
-    assert.deepEqual(t.get(poKeyOf(items[3])), { orderQty : 3100, planQty : 3193, made : 3214, rest : 0, over : 21 });   // never negative: 21 over plan
+    // 7207930A 4TN made 3,214 of its plan 3,193: the 21 beyond it are counted on the colour's other short PO (7207493A 4TN)
+    assert.deepEqual(t.get(poKeyOf(items[0])), { orderQty : 2800, planQty : 2884, made : 2818, rest : 66, over : 0, moved : 0, got : 21 });
+    assert.deepEqual(t.get(poKeyOf(items[2])), { orderQty : 3000, planQty : 3090, made : 2069, rest : 1021, over : 0, moved : 0, got : 0 });
+    assert.deepEqual(t.get(poKeyOf(items[3])), { orderQty : 3100, planQty : 3193, made : 3193, rest : 0, over : 0, moved : 21, got : 0 });   // never above its plan qty
     assert.equal(t.size, 3);
 });
 
@@ -91,8 +92,32 @@ test('26SPNAU037 as a whole: plan 16,789, made 14,581, remaining counted once pe
         it('7207930A', '0TQ', 3000, 2069), it('7207930A', '4IE', 2600, 1660), it('7207930A', '4TN', 3100, 510), it('7207930A', '4TN', 3100, 2704)];
     const t = [...poTotals(items, plan3).values()];
     const sum = k => t.reduce((a, x) => a + x[k], 0);
-    assert.deepEqual([sum('orderQty'), sum('planQty'), sum('made'), sum('rest')], [16300, 16789, 14581, 48 + 55 + 87 + 1021 + 1018 + 0]);
+    assert.deepEqual([sum('orderQty'), sum('planQty'), sum('made'), sum('rest')], [16300, 16789, 14581, 48 + 55 + 66 + 1021 + 1018 + 0]);
     // the figures add up once the over-made pieces are named: plan = made − over + remaining
-    assert.equal(sum('over'), 21);
-    assert.equal(sum('made') - sum('over') + sum('rest'), sum('planQty'));
+    assert.equal(sum('over'), 0);                                   // the 21 went to 7207493A 4TN
+    assert.equal(sum('made') + sum('rest'), sum('planQty'));
+});
+
+test('26SPJCP110: pieces made beyond a PO\'s plan qty are counted on the short POs of the same colour', () => {
+    const o = (po, orderQty, made, color = 'BLUE TILDA STRIPE') => ({ order : '26SPJCP110', style : '399266', po, color, orderQty, made });
+    const items = [o('300137283993', 2966, 3026), o('300137283994', 120, 126), o('300137283994', 120, 12), o('Liverpool-62161230', 791, 573)];
+    const t = poTotals(items, plan3);
+    const g = i => t.get(poKeyOf(items[i]));
+    // …994: plan 124, made 138 → 124; the 14 go to the first short PO (…993: 3,026 + 14)
+    assert.deepEqual([g(1).made, g(1).rest, g(1).over, g(1).moved], [124, 0, 0, 14]);
+    assert.deepEqual([g(0).made, g(0).rest, g(0).got], [3040, 15, 14]);
+    assert.deepEqual([g(3).made, g(3).rest], [573, 242]);
+    const sum = k => [...t.values()].reduce((a, x) => a + x[k], 0);
+    assert.equal(sum('over'), 0);
+    assert.equal(sum('made'), 3737);                       // nothing lost, nothing counted twice
+    assert.equal(sum('made') + sum('rest'), sum('planQty'));
+});
+
+test('a lot with no short PO keeps its over-plan pieces; another colour never takes them', () => {
+    const o = (po, color, orderQty, made) => ({ order : 'X1', style : 'S', po, color, orderQty, made });
+    const items = [o('P1', 'RED', 100, 120), o('P2', 'RED', 100, 110), o('P3', 'BLUE', 100, 10)];
+    const t = poTotals(items, plan3);
+    const g = i => t.get(poKeyOf(items[i]));
+    assert.deepEqual([g(0).made, g(0).over, g(1).made, g(1).over], [120, 17, 110, 7]);   // plan 103 each: all over-sewn
+    assert.deepEqual([g(2).made, g(2).over], [10, 0]);                                     // BLUE untouched
 });

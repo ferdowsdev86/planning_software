@@ -13602,7 +13602,7 @@ async function buildPuReport() {
         const groups = [...lines.values()]
             .map(g => ({ ...g, items : [...g.items.values()].filter(it => it.total > 0 || it.byDate[ck(to)]).map(it => {
                 const t = poTot.get(poKeyOf(it)) || { planQty : planQtyOf(it.orderQty), made : it.made, rest : Math.max(0, planQtyOf(it.orderQty) - it.made) };
-                return { ...it, madeLine : it.made, planQty : t.planQty, made : t.made, rest : t.rest, over : t.over || 0 };
+                return { ...it, madeLine : it.made, planQty : t.planQty, made : t.made, rest : t.rest, over : t.over || 0, moved : t.moved || 0, got : t.got || 0 };
             }).sort((a, b) => a.order.localeCompare(b.order) || a.po.localeCompare(b.po)) }))
             .filter(g => g.items.length)
             .sort((a, b) => String(a.unit).localeCompare(String(b.unit)) || a.line.localeCompare(b.line, undefined, { numeric : true }));
@@ -20649,7 +20649,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                         <td v-for="d in puReport.dates" :key="d" class="od-num">{{ it.byDate[d] ? fmtQty(it.byDate[d]) : '' }}</td>
                                         <td class="od-num pu-last">{{ fmtQty(it.last) }}</td>
                                         <td class="od-num pu-tot">{{ fmtQty(it.total) }}</td>
-                                        <td class="od-num">{{ fmtQty(it.made) }}</td>
+                                        <td class="od-num" :title="it.moved > 0 ? `${fmtQty(it.moved)} pcs the ERP booked to this PO beyond its plan qty are counted on the colour's other short PO(s)` : it.got > 0 ? `includes ${fmtQty(it.got)} pcs the ERP booked to another PO of this colour beyond that PO's plan qty` : ''">{{ fmtQty(it.made) }}<span v-if="it.moved > 0 || it.got > 0" class="pu-over"> {{ it.got > 0 ? '+' + fmtQty(it.got) + ' moved in' : '−' + fmtQty(it.moved) + ' moved' }}</span></td>
                                         <td class="od-num pu-rest" :title="it.over > 0 ? `${fmtQty(it.over)} pcs made over the plan qty of this PO / colour` : ''">{{ fmtQty(it.rest) }}<span v-if="it.over > 0" class="pu-over"> +{{ fmtQty(it.over) }} over</span></td>
                                     </tr>
                                 </template>

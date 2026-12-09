@@ -85,8 +85,39 @@ export function poTotals(items, planOf) {
     }
     for (const t of out.values()) {
         t.planQty = Math.max(0, Number(planOf ? planOf(t.orderQty) : t.orderQty) || 0);
-        t.rest    = Math.max(0, t.planQty - t.made);
-        t.over    = Math.max(0, t.made - t.planQty);
+        t.moved   = 0;                                                   // made beyond plan, handed to a short PO of the lot
+        t.got     = 0;                                                   // made on another PO of the lot, counted here
+    }
+    // A PO cannot have made more than its plan qty (planner, 2026-12-09,
+    // 26SPJCP110 BLUE TILDA STRIPE: PO …994 plan 124 "made 138, 14 over" while
+    // PO …993 still had 29 to go): the ERP books a bundle to the PO it was cut
+    // under, so the pieces beyond a PO's plan qty are counted on the POs of
+    // the SAME lot (order + style + colour) that are still short — in PO
+    // order. Only what no PO of the lot can take stays "over plan".
+    const lots = new Map();
+    for (const [k, t] of out) {
+        const [order, style, , color] = k.split('|');
+        const lk = [order, style, color].join('|');
+        if (!lots.has(lk)) lots.set(lk, []);
+        lots.get(lk).push([k, t]);
+    }
+    for (const list of lots.values()) {
+        list.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+        let excess = list.reduce((a, [, t]) => a + Math.max(0, t.made - t.planQty), 0);
+        if (!(excess > 0)) continue;
+        for (const [, t] of list) if (t.made > t.planQty) { t.moved = t.made - t.planQty; t.made = t.planQty; }
+        for (const [, t] of list) {
+            if (!(excess > 0)) break;
+            const take = Math.min(excess, Math.max(0, t.planQty - t.made));
+            if (take > 0) { t.made += take; t.got += take; excess -= take; }
+        }
+        if (excess > 0) {                                                // the whole lot is over-sewn: the rest stays over plan, on the PO that made it
+            for (const [, t] of list) { if (!(excess > 0)) break; if (t.moved > 0) { const back = Math.min(excess, t.moved); t.made += back; t.moved -= back; excess -= back; } }
+        }
+    }
+    for (const t of out.values()) {
+        t.rest = Math.max(0, t.planQty - t.made);
+        t.over = Math.max(0, t.made - t.planQty);
     }
     return out;
 }
