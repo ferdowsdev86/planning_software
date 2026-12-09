@@ -18995,10 +18995,18 @@ const findPlanSummary = computed(() => {
     const starts = rows.map(r => +r.start).filter(Boolean), ends = rows.map(r => +r.end).filter(Boolean);
     const sum = (list, k = 'qty') => list.reduce((a, r) => a + (Number(r[k]) || 0), 0);
     const offDone = off.filter(r => r.offStatus === 'complete'), offOpen = off.filter(r => r.offStatus !== 'complete' && r.offStatus !== 'sewn');
+    // Remaining = plan qty − complete (planner, 2026-12-09, 26SPJCP104: the
+    // summary read the plan qty 10,734 beside 10,065 sewn — the planner wants
+    // what is LEFT). The Holding Row's strips keep their own rest; the ERP's
+    // output recorded off the board (an "ERP sewn" row) counts against the
+    // line strips, so the rows add up to the total.
+    const remain = Math.max(0, findTotalQty.value - findTotalDone.value);
+    const holdRemain = Math.min(remain, hold.reduce((a, r) => a + Math.max(0, (Number(r.qty) || 0) - (Number(r.done) || 0)), 0));
+    const onLineRemain = Math.max(0, remain - holdRemain);
     return {
-        strips : onLine.length + hold.length, qty : findTotalQty.value,
-        onLine : onLine.length, onLineQty : onLine.reduce((a, r) => a + r.qty, 0),
-        hold : hold.length, holdQty : hold.reduce((a, r) => a + r.qty, 0),
+        strips : onLine.length + hold.length, qty : findTotalQty.value, done : findTotalDone.value, remain,
+        onLine : onLine.length, onLineQty : onLine.reduce((a, r) => a + r.qty, 0), onLineRemain,
+        hold : hold.length, holdQty : hold.reduce((a, r) => a + r.qty, 0), holdRemain,
         // not on the board: the complete part (sewn) and the rest (unplanned / lost / part sewn)
         offDone : offDone.length, offDoneQty : sum(offDone), offOpen : offOpen.length, offOpenQty : sum(offOpen),
         lines : lines.size, completed : rows.filter(r => r.completed).length,
@@ -19065,8 +19073,8 @@ function findReportHtml() {
 <div style="margin:0 0 8px;font-size:9pt">${esc(findCriteriaText())} · <b>${findLiveCount.value}</b> strip(s)${findOffCount.value ? ` + <b>${findOffCount.value}</b> row(s) not on the board` : ''} · Plan qty <b>${fmtQty(findTotalQty.value)}</b> · ${esc(new Date().toLocaleString())}</div>
 ${(() => { const p = findPlanSummary.value, o = findOrderSummary.value; if (!p || !o) return ''; return `<table style="margin:0 0 8px;width:auto"><tr><th colspan="2">Plan summary</th><th colspan="2">Order summary</th></tr>
 <tr><td>Strips</td><td style="text-align:right">${p.strips}</td><td>Orders</td><td style="text-align:right">${o.orders}</td></tr>
-<tr><td>Plan qty</td><td style="text-align:right">${fmtQty(p.qty)}</td><td>POs</td><td style="text-align:right">${o.pos}</td></tr>
-<tr><td>On lines / Holding Row</td><td style="text-align:right">${p.onLine} (${fmtQty(p.onLineQty)}) / ${p.hold} (${fmtQty(p.holdQty)})</td><td>Order qty</td><td style="text-align:right">${fmtQty(o.orderQty)}</td></tr>
+<tr><td>Remain qty (plan ${fmtQty(p.qty)} − complete ${fmtQty(p.done)})</td><td style="text-align:right">${fmtQty(p.remain)}</td><td>POs</td><td style="text-align:right">${o.pos}</td></tr>
+<tr><td>On lines / Holding Row (remaining)</td><td style="text-align:right">${p.onLine} (${fmtQty(p.onLineRemain)}) / ${p.hold} (${fmtQty(p.holdRemain)})</td><td>Order qty</td><td style="text-align:right">${fmtQty(o.orderQty)}</td></tr>
 <tr><td>Not on board: complete / other</td><td style="text-align:right">${p.offDone} (${fmtQty(p.offDoneQty)}) / ${p.offOpen} (${fmtQty(p.offOpenQty)})</td><td>Completed</td><td style="text-align:right">${o.doneQty ? fmtQty(o.doneQty) : '—'}</td></tr>
 <tr><td>Lines used</td><td style="text-align:right">${p.lines}</td><td>Buyers</td><td>${esc(o.buyers.join(', '))}</td></tr>
 <tr><td>Plan span</td><td>${esc(p.first)} → ${esc(p.last)}</td><td>Shipment</td><td>${esc(o.shipFirst)} → ${esc(o.shipLast)}</td></tr></table>`; })()}
@@ -19480,9 +19488,9 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <div class="fnd-sum-box">
                         <div class="fnd-sum-h">Plan summary</div>
                         <div><span>Strips</span><b>{{ findPlanSummary.strips }}</b></div>
-                        <div><span>Plan qty</span><b>{{ fmtQty(findPlanSummary.qty) }}</b></div>
-                        <div><span>On lines</span><b>{{ findPlanSummary.onLine }} · {{ fmtQty(findPlanSummary.onLineQty) }}</b></div>
-                        <div><span>Holding Row</span><b>{{ findPlanSummary.hold }} · {{ fmtQty(findPlanSummary.holdQty) }}</b></div>
+                        <div :title="`Plan qty ${fmtQty(findPlanSummary.qty)} − complete ${fmtQty(findPlanSummary.done)}`"><span>Remain qty</span><b>{{ fmtQty(findPlanSummary.remain) }}</b></div>
+                        <div :title="`${findPlanSummary.onLine} strip(s) on lines, plan qty ${fmtQty(findPlanSummary.onLineQty)} — remaining to sew`"><span>On lines</span><b>{{ findPlanSummary.onLine }} · {{ fmtQty(findPlanSummary.onLineRemain) }}</b></div>
+                        <div :title="`${findPlanSummary.hold} strip(s) on the Holding Row, plan qty ${fmtQty(findPlanSummary.holdQty)} — remaining to sew`"><span>Holding Row</span><b>{{ findPlanSummary.hold }} · {{ fmtQty(findPlanSummary.holdRemain) }}</b></div>
                         <div v-if="findPlanSummary.offDone" title="Not on the board any more — sewn (the ERP's sewing output covers it)"><span>Complete, not on board</span><b>{{ findPlanSummary.offDone }} · {{ fmtQty(findPlanSummary.offDoneQty) }}</b></div>
                         <div v-if="findPlanSummary.offOpen" title="Not on the board and not sewn in full: unplanned, part sewn, or a piece that is missing"><span>Not on board</span><b>{{ findPlanSummary.offOpen }} · {{ fmtQty(findPlanSummary.offOpenQty) }}</b></div>
                         <div><span>Lines used</span><b>{{ findPlanSummary.lines }}</b></div>
