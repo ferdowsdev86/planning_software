@@ -11274,10 +11274,26 @@ function replaceProjectionsWithConfirms(s, { complete = false, onlyComplete = fa
         const sewnOnBars = (confirmEvents.get(key) || []).reduce((t, e2) => t + (Number(e2.data?.raw?.groupSewn) || 0), 0);
         const barIds = barIdsOf(key);
         const grpUncovQty = grpList.reduce((t, g) => { const u = uncoveredGroup(g, barIds); return t + (u ? (Number(u.qty ?? u.orderQty) || 0) : 0); }, 0);
+        // …and what the ERP has already SEWN of the pool's confirm rows (rows on
+        // no bar: their plan quantity is plan qty − sewn, every sewn piece one)
+        const grpSewn = grpList.reduce((t, g) => t + Math.max(0, Number(g.sewn) || 0), 0);
         if (evQty > 0 && hit.kind === 'event' && !pieces.includes(hit.ev)
-            && qtyEqual(evQty + grpUncovQty + planQtyOf(sewnOnBars), fullQty)) {
+            && qtyEqual(evQty + grpUncovQty + grpSewn + planQtyOf(sewnOnBars), fullQty)) {
             for (const ev of pieces) { delete ev.data.raw.confirmMismatch; dropEvents.push(ev); }
             rememberReplaced(raw0, hit.raw);
+            n += pieces.length;
+            continue;
+        }
+        // No confirm bar at all, but the ERP has sewn the confirm rows and the
+        // pool holds what is left of them: together the whole order — the
+        // projection has nothing to stand for (planner, 2026-12-09,
+        // 26WOJCP012: the list showed 8,980, the board a 9,249-pc projection on
+        // CEIL Line 12 beside 8,980 sewn and 269 pcs to plan — "an order the
+        // list does not hold is never on the board"). It goes; the rest stays
+        // in the pool for the full-quantity rule / the Auto plan.
+        if (evQty === 0 && grpList.length && grpSewn > 0 && qtyEqual(grpQty + grpSewn, fullQty)) {
+            for (const ev of pieces) { delete ev.data.raw.confirmMismatch; dropEvents.push(ev); }
+            rememberReplaced(raw0, grpList[0]);
             n += pieces.length;
             continue;
         }
@@ -19000,10 +19016,15 @@ const findOrderSummary = computed(() => {
     // Order qty = the ORDER's quantity (the ERP order: every PO / colour),
     // counted once per order — not the matched strips' share of it
     const orders = new Map(), pos = new Set(), pieces = new Map(), buyers = new Map();
+    // an order's projection strip (no PO) beside its confirm rows is the SAME
+    // quantity, not a second one (planner, 2026-12-09, 26WOJCP012: the summary
+    // read 17,960 for an 8,980-pc order)
+    const withPo = new Set(rows.filter(r => r.po).map(r => r.order));
     for (const r of rows) {
         orders.set(r.order, Math.max(orders.get(r.order) || 0, Number(r.fullOrderQty) || 0));
         if (r.po) pos.add(r.po);
-        const key = `${r.po}|${r.color}`;
+        if (!r.po && withPo.has(r.order)) continue;
+        const key = `${r.order}|${r.po}|${r.color}`;
         if (!pieces.has(key)) pieces.set(key, r.orderQty);
         buyers.set(r.buyer, (buyers.get(r.buyer) || 0) + r.qty);
     }
