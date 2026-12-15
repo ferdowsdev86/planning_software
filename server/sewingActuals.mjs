@@ -10,8 +10,8 @@
 //   grain    one row per production date × PO × colour × ERP line, SUM(prod_qty)
 //            (the ERP holds several entries per day for one PO / line; summing
 //            at this grain is what prevents duplicate quantities)
-//   line     hr_line.hr_line_name → board resource code (MBM 'M01' with the
-//            paired lines 02→01 …, CEIL 'C08', AQL 'L01'); a non-numeric ERP
+//   line     hr_line.hr_line_name → board resource code (MBM 'M06' with the
+//            paired lines 07→06 …, CEIL 'C08', AQL 'L01'); a non-numeric ERP
 //            line name (CEIL 'S-27', 'P1', 'F/S2' …) cannot be mapped — the
 //            row is served with lineCode null and the client shows it as
 //            PO-level output ("line not attributed")
@@ -23,8 +23,9 @@
 // --------------------------------------------------------------------------
 
 export const LINE_PREFIX = { MBM : 'M', CEIL : 'C', AQL : 'L' };
-// MBM runs paired lines as one board row ("Line 01+02" = M01)
-export const MBM_PAIR = { 2 : 1, 4 : 3, 7 : 6, 9 : 8, 12 : 11, 15 : 14, 17 : 16, 19 : 18 };
+// MBM runs paired lines as one board row ("Line 06+07" = M06). Lines 01–04
+// are single rows since 2026-12-15 (M01 / M02 / M03 / M04)
+export const MBM_PAIR = { 7 : 6, 9 : 8, 12 : 11, 15 : 14, 17 : 16, 19 : 18 };
 
 // ERP sewing lines are numbered: MBM / CEIL '1' … '45', AQL 'A01' … 'A09'. Any
 // other name (CEIL 'Pilot Line', 'S-27', 'P1', MBM 'TC', 'ALL LINE') is not a

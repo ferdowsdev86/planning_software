@@ -133,7 +133,7 @@ function buildBoardResources(sewing, stages, effUnitId, effUnitName, holding = n
     const unit = firstLine?.unit || effUnitName || unitLabel(effUnitId) || 'AQL';
     const floor = firstLine?.floor || 'F1';
     // RULE (planner, 2026-12-05): every Holding Row has the capacity of the
-    // unit's LINE 1 (its first sewing line — Line 01 / MBM Line 01+02 / CEIL
+    // unit's LINE 1 (its first sewing line — Line 01 / MBM Line 01 / CEIL
     // Line 01: manpower, efficiency, hours), so a parked strip is as long as it
     // would be on a line. The hidden HOLD-<unit> row (Setup → Line eff & hours
     // used to set its own figure — MBM's held 1,317 manpower, the sum of its

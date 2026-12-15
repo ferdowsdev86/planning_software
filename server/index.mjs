@@ -6007,9 +6007,11 @@ async function loadLineCodes() {
     const [rows] = await pool.query(`SELECT resource_code, resource_name, floor_id, unit_id FROM planning_resources WHERE resource_type = 'sewing_line'`);
     lineByCode = new Map(rows.map(r => [String(r.resource_code).toUpperCase(), { name : r.resource_name, floor_id : r.floor_id, unit_id : r.unit_id }]));
 }
-// MBM runs paired lines as one board row ("Line 01+02" = M01): output the
-// ERP books on the second line of a pair lands on that row
-const MBM_PAIR = { 2 : 1, 4 : 3, 7 : 6, 9 : 8, 12 : 11, 15 : 14, 17 : 16, 19 : 18 };
+// MBM runs paired lines as one board row ("Line 06+07" = M06): output the
+// ERP books on the second line of a pair lands on that row. Lines 01–04 are
+// single rows since 2026-12-15 (planner: MBM Line 01 / 02 / 03 / 04, 47
+// manpower each) — ERP line 2 → M02 and 4 → M04 again.
+const MBM_PAIR = { 7 : 6, 9 : 8, 12 : 11, 15 : 14, 17 : 16, 19 : 18 };
 const erpLineCode = (unitShort, n) => {
     const num = /^[A-Z]?0*(\d{1,2})$/i.exec(String(n || '').trim());
     const u   = String(unitShort || '').toUpperCase();

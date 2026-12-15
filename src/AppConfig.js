@@ -221,7 +221,7 @@ export function tooltipEfficiency(lineId, productType, fallbackEff) {
 // Line + bar → the numbers the capacity formula runs on. Single source for
 // both the plain duration formula and the learning-curve calculation.
 // the unit's line 1 — the first sewing line of the open board (Line 01 / MBM
-// Line 01+02 / CEIL Line 01)
+// Line 01 / CEIL Line 01)
 export const firstLineIdOf = scheduler => scheduler?.resourceStore?.records?.find(r => r.data?.lineRow)?.id || LINES[0]?.id || null;
 
 export function lineCalcParams(scheduler, raw, lineId) {

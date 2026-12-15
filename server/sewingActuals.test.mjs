@@ -2,10 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { boardLineCode, sewingActualsSql, normalizeActualRows } from './sewingActuals.mjs';
 
-test('ERP line names map to board line codes per unit; MBM pairs fold onto the first line; non-numeric CEIL names stay unmapped', () => {
+test('ERP line names map to board line codes per unit; MBM pairs fold onto the first line (lines 01–04 are single rows); non-numeric CEIL names stay unmapped', () => {
     assert.equal(boardLineCode('AQL', 'A03'), 'L03');
     assert.equal(boardLineCode('MBM', '1'), 'M01');
-    assert.equal(boardLineCode('MBM', '2'), 'M01');
+    assert.equal(boardLineCode('MBM', '2'), 'M02', 'MBM Line 02 is its own row since 2026-12-15');
+    assert.equal(boardLineCode('MBM', '3'), 'M03');
+    assert.equal(boardLineCode('MBM', '4'), 'M04');
+    assert.equal(boardLineCode('MBM', '7'), 'M06', 'the other pairs still fold');
+    assert.equal(boardLineCode('MBM', '20'), 'M20');
     assert.equal(boardLineCode('MBM', '14'), 'M14');
     assert.equal(boardLineCode('MBM', '15'), 'M14');
     assert.equal(boardLineCode('CEIL', '8'), 'C08');
