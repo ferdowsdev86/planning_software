@@ -10394,7 +10394,7 @@ function applyErpQtyUpdates(s) {
                     qty : plan.toHold, reqMin : Math.round(plan.toHold * (Number(sr.smv) || 0)), dur : days, start, end,
                     progress : 0, status : 'draft', parked : true, holdReason : QTY_HOLD_REASON,
                     latePlan : false, filledLate : false, userPinned : true, manualGap : false,
-                    made : 0, erpMade : 0, erpAhead : 0, madeBase : 0, origStart : undefined, _cutStart : undefined, _cutMade : undefined, _lcBase : undefined, _prodCut : undefined,
+                    made : 0, erpMade : 0, erpAhead : 0, erpSeen : 0, erpSeenAhead : 0, madeBase : 0, origStart : undefined, _cutStart : undefined, _cutMade : undefined, _lcBase : undefined, _prodCut : undefined,
                     lc : undefined, lcDone : undefined, lcRun : undefined, lcLag : undefined, lcT : undefined, lcManual : undefined, lcLink : undefined,
                     sopDur : undefined, sop : undefined, fc : undefined, qtyLock : undefined,
                     split : { of : String(sr.split?.of || sr.id || `proj:${g.code}`), part : kept.length + 1, parts : kept.length + 1 }
@@ -13915,6 +13915,13 @@ const boardProdStore = () => boardProduction(loadProdStore(), ymdOf(new Date()))
 // their planned order (attributeErpOutput: started bars only, each up to its
 // ERP quantity). raw.erpMade = the pieces a bar takes from the ERP; nothing
 // is written — the figure is derived again on every load.
+// 2026-12-20 (planner: "stop the automatic production update for AQL / CEIL /
+// MBM — unless production is updated by hand a strip never gets shorter"):
+// SWITCHED OFF. The ERP's output is still read and shown as a note, but a
+// strip's made / progress / cut / completion come ONLY from the production
+// rows the planner saved (Daily production update, the strip's Production
+// update, "Sync ERP now").
+const ERP_OUTPUT_ON_STRIPS = false;
 function applyErpOutput(s, store) {
     const index = buildLineIndex(s);
     const groups = new Map();
@@ -13976,6 +13983,23 @@ function applyErpOutput(s, store) {
         }
     }
     for (const g of groups.values()) if (g.sewn > 0) showErpAhead(g, store, factor);
+    // ERP output is INFORMATION only (planner, 2026-12-20): what the ERP
+    // shows for a strip is kept as raw.erpSeen / raw.erpSeenAhead (tooltip
+    // note, Find strips) and taken off
+    // raw.erpMade / raw.erpAhead — so nothing that acts on a strip (made,
+    // progress, the production cut, the finished-strip sweep, the dialogs'
+    // Updated) counts a piece nobody entered
+    if (!ERP_OUTPUT_ON_STRIPS) {
+        for (const ev of s.eventStore.records) {
+            const r = ev.data?.raw;
+            if (!r || r.stage) continue;
+            r.erpSeen = Number(r.erpMade) || 0;
+            r.erpSeenAhead = Number(r.erpAhead) || 0;
+            r.erpMade = 0;
+            r.erpAhead = 0;
+        }
+        return { bars : 0, qty : 0, seenBars : bars, seenQty : qty };
+    }
     return { bars, qty };
 }
 
@@ -18899,7 +18923,9 @@ function findRowInfo(s, ev) {
         groupSewn : Number(raw.groupSewn) || 0,
         // completed quantity of the strip: production entered on the board,
         // or the ERP's sewing output when it is higher
-        done : Math.max(Number(raw.made) || 0, Number(raw.erpMade) || 0) + (Number(raw.erpAhead) || 0),
+        // (erpSeen / erpSeenAhead: the ERP part while it is information only —
+        // Find reports what was really sewn)
+        done : Math.max(Number(raw.made) || 0, Number(raw.erpMade) || 0) + (Number(raw.erpSeen) || 0) + (Number(raw.erpAhead) || 0) + (Number(raw.erpSeenAhead) || 0),
         pos : Array.isArray(raw.poList) && raw.poList.length ? raw.poList.map(String) : (raw.po ? [String(raw.po)] : [])
     };
 }
