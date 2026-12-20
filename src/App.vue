@@ -26,6 +26,7 @@ import { planRestore, projectionCodes } from './projectionRestore.mjs';
 import { mergeReportRows, poTotals, poKeyOf } from './prodReportRows.mjs';
 import { HOLD_AUTO_MANPOWER, HOLD_MANUAL_MANPOWER } from './holdManpower.mjs';
 import { buildManHourMatrix, NORMAL_DAY_HOURS } from './manHourService.mjs';
+import { buildCostBenefit, changeoversOf, CPM_BUDGET, CM_ADJ_PCT } from './costBenefitService.mjs';
 import { groupAllocation } from './groupShares.mjs';
 import { orderErpOpen } from './orderCompleteRule.mjs';
 import { balanceSplits } from './equalOrderService.mjs';
@@ -12728,6 +12729,82 @@ const dpManHourMatrix = computed(() => {
 // a man-hour figure: whole numbers as quantities, a half hour keeps its decimal
 const dpMhFmt = v => v == null ? '' : (Number.isInteger(v) ? fmtQty(v) : String(v));
 
+// Cost-Benefit analysis (the factory's "Cost benefit Analysis for monthly
+// Planning" sheet): per line, what it costs to run over the report range
+// (man power × the line's working hours × 60 × the budget CPM) against the CM
+// its planned quantity earns (each order's own ERP CM per piece + the
+// adjustment %), profit / loss, earned per man-minute, cost per piece and the
+// break-even quantity — costBenefitService.mjs. Sub-total per floor, grand
+// total. One unit at a time (the line hours are the open board's).
+const dpNumPref = (key, def, min, max) => {
+    const r = ref((() => {
+        try { const v = localStorage.getItem(key); const n = Number(v); return v != null && v !== '' && n >= min && n <= max ? n : def; }
+        catch { return def; }
+    })());
+    watch(r, v => { try { localStorage.setItem(key, String(v)); } catch { /* quota */ } });
+    return r;
+};
+const dpCbCpm = dpNumPref('mbm-dp-cb-cpm', CPM_BUDGET, 0, 100);
+const dpCbAdj = dpNumPref('mbm-dp-cb-adj', CM_ADJ_PCT, -100, 1000);
+const dpCbCpmVal = computed(() => { const n = Number(dpCbCpm.value); return dpCbCpm.value !== '' && n >= 0 ? n : CPM_BUDGET; });
+const dpCbAdjVal = computed(() => { const n = Number(dpCbAdj.value); return dpCbAdj.value !== '' && Number.isFinite(n) ? n : CM_ADJ_PCT; });
+const dpCbEarnLabel = computed(() => `CM Earning (ERP${dpCbAdjVal.value ? (dpCbAdjVal.value > 0 ? '+' : '') + dpCbAdjVal.value + '%' : ''})`);
+// the order's CM per piece from the ERP order info (a GSL order: its own row first)
+function dpErpCmOf(raw) {
+    for (const code of [raw?.mbmOrder, mbmOrderNo(raw?.po, raw?.mbmOrder), barOrderNo(raw)]) {
+        const cm = Number(erpOrderInfo[String(code || '').trim()]?.cm);
+        if (cm > 0) return cm;
+    }
+    return null;
+}
+const dpCostBenefit = computed(() => {
+    void dpFilterTick.value;
+    const s = getInstance();
+    if (!s?.resourceStore || !dpGroups.value.length || dpAllUnits.value) return null;
+    const from = new Date(dpFrom.value + 'T00:00:00'), to = new Date(dpTo.value + 'T23:59:59');
+    if (Number.isNaN(+from) || Number.isNaN(+to) || from > to || (+to - +from) > 1830 * 86400000) return null;
+    const byLine = new Map(dpGroups.value.map(g => [g.lineId, g]));
+    const lines = dpReportLines(s).map(r => {
+        const lineRef = { id : r.id, hours : r.data?.hours };
+        const manpower = Number(r.data?.manpower) || 0;
+        let hours = 0;
+        for (const d = new Date(from); d <= to; d.setDate(d.getDate() + 1)) {
+            if (isOffDay(d) || isLineOffDay(d, r.id)) continue;
+            const h = hmToHours(lineHoursLabel(lineRef, d));
+            if (h > 0) hours += h;
+        }
+        const rows = byLine.get(r.id)?.rows || [];
+        return {
+            floor : dpFloorLabel(r, LINE_BY_ID[r.id]), line : dpLineCode(r), manpower, manHours : manpower * hours,
+            changeovers : changeoversOf(rows.map(x => ({ start : x._start, style : x.style })), +from, +to),
+            orders : rows.map(x => ({ qty : x.planQty, smv : x.smv, cm : x.cmErp }))
+        };
+    });
+    return buildCostBenefit(lines, { cpm : dpCbCpmVal.value, cmAdjPct : dpCbAdjVal.value });
+});
+// money as the sheet shows it: "$ 96,163", a loss "$ (7,969)"
+const dpMoney = v => v == null ? '' : (v < 0 ? `$ (${fmtQty(-v)})` : `$ ${fmtQty(v)}`);
+const dpCbCols = [
+    { k : 'manpower', label : 'Plan MP' }, { k : 'planQty', label : 'Planned Qty' }, { k : 'changeovers', label : 'Change over' },
+    { k : 'manHours', label : 'Planned manhour' }, { k : 'sah', label : 'Planned SAH' }, { k : 'eff', label : 'Planned Eff. %' },
+    { k : 'cost', label : 'Approx. Cost ($)' }, { k : 'cmEarn', label : '' }, { k : 'profit', label : 'Profit / Loss' },
+    { k : 'cpm', label : 'CPM as per budget' }, { k : 'earnedPerMin', label : 'Earned per SMV', title : 'CM Earning ÷ planned man-minutes — above the CPM the line earns' },
+    { k : 'costPerPc', label : 'Cost / pc', title : 'Approx. Cost ÷ Planned Qty' }, { k : 'cmPerPc', label : 'CM / pc', title : 'average CM per piece of the planned orders, adjustment included' },
+    { k : 'breakEvenQty', label : 'Break-even Qty', title : 'Approx. Cost ÷ CM per piece — the pieces the line must sew to pay for itself' }
+];
+const dpCbLabel = c => c.k === 'cmEarn' ? dpCbEarnLabel.value : c.label;
+function dpCbCell(x, k) {
+    const v = x[k];
+    if (k === 'cost' || k === 'cmEarn' || k === 'profit') return dpMoney(v);
+    if (k === 'eff') return `${v}%`;
+    if (k === 'cpm' || k === 'earnedPerMin') return Number(v).toFixed(4);
+    if (k === 'costPerPc' || k === 'cmPerPc') return v == null ? '-' : Number(v).toFixed(2);
+    if (k === 'breakEvenQty') return v == null ? '-' : fmtQty(v);
+    return fmtQty(v);
+}
+const dpCbCls = (x, k) => k === 'profit' ? (x.profit < 0 ? 'dp-cb-loss' : 'dp-cb-gain')
+    : k === 'earnedPerMin' ? (x.earnedPerMin < x.cpm ? 'dp-cb-loss' : 'dp-cb-gain') : '';
+
 // Plan Efficiency matrix: every sewing line × date with the plan-qty-weighted
 // planned efficiency % of that day (blank when nothing is planned)
 const dpEffMatrix = computed(() => {
@@ -12917,6 +12994,9 @@ function generateDayPlan({ quiet = false } = {}) {
             planQty     : dpScope.value === 'board' ? qty : inRangeQty,
             allocQty    : qty,
             cmPc,
+            // the order's CM per piece as the ERP holds it (null = none there) —
+            // the Cost-Benefit tab earns on this, never on the cmPc above
+            cmErp       : dpErpCmOf(raw),
             totalCm     : Math.round(qty * cmPc * 100) / 100,
             inputDate   : fmtDdMmYy(raw.matReady || start),
             sewStart    : fmtDdMmYy(start),
@@ -13168,7 +13248,25 @@ function dpBuildManHourHtml() {
     return `${note}<table border="1" cellspacing="0" cellpadding="3"><thead>${th}</thead><tbody>${body}${grand}</tbody></table>`;
 }
 
-const DP_VIEW_NAMES = { report : '', summary : 'Summary', floors : 'Floor Target', hours : 'Plan Hours', eff : 'Plan Efficiency', manhour : 'Day Man Hour' };
+function dpBuildCostBenefitHtml() {
+    const m = dpCostBenefit.value;
+    if (!m) return '<p>Cost-Benefit analysis is made for one unit at a time — pick a unit and Generate.</p>';
+    const R = 'text-align:right';
+    const cells = (x, bold) => dpCbCols.map(c => {
+        const cls = dpCbCls(x, c.k);
+        return `<td style="${R}${bold ? ';font-weight:bold' : ''}${cls === 'dp-cb-loss' ? ';color:#c00000' : cls === 'dp-cb-gain' ? ';color:#1e8e3e' : ''}">${dpEsc(dpCbCell(x, c.k))}</td>`;
+    }).join('');
+    const th = `<tr><th>Floor</th><th>Line #</th>${dpCbCols.map(c => `<th>${dpEsc(dpCbLabel(c))}</th>`).join('')}</tr>`;
+    const body = m.groups.map(g =>
+        g.rows.map((r, i) => `<tr>${i === 0 ? `<td rowspan="${g.rows.length}" style="font-weight:bold;vertical-align:middle">${dpEsc(g.floor)}</td>` : ''}<td style="${R}">${dpEsc(r.line)}</td>${cells(r)}</tr>`).join('')
+        + `<tr class="dp-total"><td colspan="2" style="${R};background:#e2efda">${dpEsc(g.floor)} Total</td>${cells(g.sub, true)}</tr>`).join('');
+    const grand = `<tr class="dp-grand"><td colspan="2" style="${R}">${dpEsc(dpUnitName.value)} Grand Total</td>${cells(m.grand, true)}</tr>`;
+    const note = `<div style="margin:2px 0 6px;font-size:9pt"><b>Cost benefit Analysis</b> · Cost = planned manhour × 60 × CPM ${dpCbCpmVal.value} · CM Earning = plan qty × the order's ERP CM per piece${dpCbAdjVal.value ? ` ${dpCbAdjVal.value > 0 ? '+' : ''}${dpCbAdjVal.value}%` : ''}`
+        + (m.grand.noCmQty ? ` · <span style="color:#c00000">${fmtQty(m.grand.noCmQty)} planned pcs have no CM in the ERP — they earn nothing here</span>` : '') + '</div>';
+    return `${note}<table border="1" cellspacing="0" cellpadding="3"><thead>${th}</thead><tbody>${body}${grand}</tbody></table>`;
+}
+
+const DP_VIEW_NAMES = { report : '', summary : 'Summary', floors : 'Floor Target', hours : 'Plan Hours', eff : 'Plan Efficiency', manhour : 'Day Man Hour', costben : 'Cost-Benefit analysis' };
 
 function dpBuildViewHtml() {
     const base = dpBuildTableHtml();
@@ -13178,6 +13276,7 @@ function dpBuildViewHtml() {
     if (dpView.value === 'hours')   return { ...base, table : dpBuildHoursHtml(),   viewName };
     if (dpView.value === 'eff')     return { ...base, table : dpBuildEffHtml(),     viewName };
     if (dpView.value === 'manhour') return { ...base, table : dpBuildManHourHtml(), viewName };
+    if (dpView.value === 'costben') return { ...base, table : dpBuildCostBenefitHtml(), viewName };
     return { ...base, viewName };
 }
 
@@ -20314,6 +20413,9 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'manhour' }"
                         title="Daily OT man hours per line: man power × hours beyond the normal day"
                         @click="dpView = dpView === 'manhour' ? 'report' : 'manhour'">👷 Day Man Hour</button>
+                    <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'costben' }"
+                        title="Per line: cost of running it over the range against the CM its plan earns — profit / loss"
+                        @click="dpView = dpView === 'costben' ? 'report' : 'costben'">💰 Cost-Benefit analysis</button>
                     <span class="dp-flex"></span>
                     <button class="dp-act dp-act-close" @click="dpOpen = false">✕ Close</button>
                 </div>
@@ -20490,6 +20592,49 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                     </tr>
                                 </tbody>
                             </table>
+                        </template>
+
+                        <!-- Cost-Benefit analysis view: line cost against CM earning (the factory's monthly sheet) -->
+                        <template v-else-if="dpView === 'costben'">
+                            <div class="dp-mh-bar">
+                                <b>Cost benefit Analysis</b>
+                                <label title="Cost per man-minute as per budget ($) — wages, OT and the allotted overhead in one rate">CPM as per budget
+                                    <input v-model.number="dpCbCpm" class="cal-in dp-cb-in" type="number" min="0" step="0.0001">
+                                </label>
+                                <label title="Added on top of the ERP's CM per piece (the sheet's ERP + 20 %); a minus figure takes only a share of the CM, e.g. the sewing share">CM adjustment %
+                                    <input v-model.number="dpCbAdj" class="cal-in dp-mh-in" type="number" step="1">
+                                </label>
+                                <span class="dp-rep-dim">Cost = manhour × 60 × CPM · CM Earning = plan qty × order's ERP CM / pc · Break-even = Cost ÷ CM / pc</span>
+                            </div>
+                            <div v-if="!dpCostBenefit" class="dp-hint">Cost-Benefit analysis is made for one unit at a time — pick a unit and Generate.</div>
+                            <template v-else>
+                                <div v-if="dpCostBenefit.grand.noCmQty" class="dp-cb-warn">⚠ {{ fmtQty(dpCostBenefit.grand.noCmQty) }} planned pcs are of orders with no CM in the ERP — they earn nothing here, so CM Earning and Profit are understated.</div>
+                                <table class="st-table dp-table dp-mh dp-cb">
+                                    <thead>
+                                        <tr>
+                                            <th>Floor</th><th class="od-num">Line #</th>
+                                            <th v-for="c in dpCbCols" :key="c.k" class="od-num" :title="c.title || ''">{{ dpCbLabel(c) }}</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        <template v-for="g in dpCostBenefit.groups" :key="'cb' + g.floor">
+                                            <tr v-for="(r, i) in g.rows" :key="'cb' + g.floor + r.line" :title="r.noCmQty ? fmtQty(r.noCmQty) + ' pcs on this line have no CM in the ERP' : ''">
+                                                <td v-if="i === 0" :rowspan="g.rows.length" class="dp-mh-unit">{{ g.floor }}</td>
+                                                <td class="od-num dp-mh-line">{{ r.line }}<i v-if="r.noCmQty" class="dp-cb-flag">*</i></td>
+                                                <td v-for="c in dpCbCols" :key="r.line + c.k" class="od-num" :class="dpCbCls(r, c.k)">{{ dpCbCell(r, c.k) }}</td>
+                                            </tr>
+                                            <tr class="dp-total dp-cb-sub">
+                                                <td colspan="2" class="od-num">{{ g.floor }} Total</td>
+                                                <td v-for="c in dpCbCols" :key="'cbs' + g.floor + c.k" class="od-num" :class="dpCbCls(g.sub, c.k)">{{ dpCbCell(g.sub, c.k) }}</td>
+                                            </tr>
+                                        </template>
+                                        <tr class="dp-grand">
+                                            <td colspan="2" class="od-num">{{ dpUnitName }} Grand Total</td>
+                                            <td v-for="c in dpCbCols" :key="'cbg' + c.k" class="od-num" :class="dpCbCls(dpCostBenefit.grand, c.k)">{{ dpCbCell(dpCostBenefit.grand, c.k) }}</td>
+                                        </tr>
+                                    </tbody>
+                                </table>
+                            </template>
                         </template>
 
                         <!-- Floor Target view: floor × day quantity matrix -->
@@ -23734,6 +23879,13 @@ body {
     border-top  : 3px double #000;
     border-bottom : 3px double #000;
 }
+/* Cost-Benefit analysis view: green floor totals, loss red / gain green as on the sheet */
+.dp-cb-in { width : 84px; }
+.dp-cb-warn { margin : 0 0 6px; padding : 4px 8px; font-size : 12px; color : #8a4b00; background : #fff4d6; border : 1px solid #e6c36a; border-radius : 3px; }
+.dp-cb-flag { color : #c00000; font-style : normal; margin-left : 2px; }
+.dp-table.dp-cb tbody tr.dp-cb-sub td { background : #e2efda; }
+.dp-table.dp-cb tbody tr td.dp-cb-loss { color : #c00000; font-weight : bold; }
+.dp-table.dp-cb tbody tr td.dp-cb-gain { color : #1e8e3e; font-weight : bold; }
 /* Day Man Hour view: the factory sheet's colours — green MP, yellow off days, cream totals */
 .dp-mh-bar { display : flex; align-items : center; gap : 14px; margin : 2px 0 6px; font-size : 12px; }
 .dp-mh-bar label { display : inline-flex; align-items : center; gap : 6px; }
