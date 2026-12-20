@@ -24178,6 +24178,24 @@ body {
 .sp-line-mark { width : 16px; text-align : center; color : #1b52ad; padding-left : 2px !important; padding-right : 2px !important; }
 .sp-day-cap { font-size : 12px; margin : 2px 0 4px; }
 .sp-strip { max-width : 190px; overflow : hidden; text-overflow : ellipsis; font-size : 11px; color : #33415c; }
+/* 2026-12-20 (planner: the whole form inside the window, Save reachable without
+   scrolling the page): the window is a column that never passes the viewport —
+   head, hints, the tick and the buttons keep their place, only the two tables
+   give way (the dates first, then the line list), each scrolling inside its own
+   box under a fixed header; the dates keep their Total row in view */
+.sp-dialog > .st-body { display : flex; flex-direction : column; padding : 8px 10px; }
+.sp-dialog > .st-body > * { flex : none; }
+.sp-dialog .sp-head { margin-bottom : 6px; gap : 4px 16px; }
+.sp-dialog .sp-lines-wrap { max-height : min(190px, 26vh); margin-bottom : 6px; }
+.sp-dialog .sp-wrap { flex : 1 1 auto; min-height : 96px; max-height : none; }
+.sp-dialog .sp-table th, .sp-dialog .sp-table td { padding : 1px 6px; }
+.sp-dialog .sp-in { height : 20px; padding : 0 4px; }
+.sp-lines-wrap .sp-table thead th { position : sticky; top : 0; z-index : 6; background-clip : padding-box; box-shadow : inset 0 -1px 0 #c9c5b8; }
+.sp-wrap .sp-table tfoot th, .sp-lines-wrap .sp-table tfoot th { position : sticky; bottom : 0; z-index : 6; background-clip : padding-box; box-shadow : inset 0 1px 0 #c9c5b8; }
+.sp-dialog .st-hint { margin-top : 4px; font-size : 10.5px; line-height : 1.3; }
+.sp-dialog .sp-complete { display : block; margin : 6px 0 0; font-size : 11.5px; line-height : 1.35; }
+.sp-dialog .sp-complete input { vertical-align : -2px; margin : 0 5px 0 0; }
+.sp-dialog .st-btn { padding : 4px 16px; }
 
 /* Late plan report */
 .lp-dialog { width : min(1180px, 96vw); }
@@ -27047,6 +27065,40 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
     border     : 1px solid #7a7a7a;
     box-shadow : 3px 4px 12px rgba(0, 0, 0, 0.45);
     font-size  : 12px;
+}
+
+/* 2026-12-20 (planner: every window stays inside the browser window, its buttons
+   reachable): a popup is a column no taller than the viewport — title, tabs and
+   toolbars keep their height, the body takes what is left and scrolls inside
+   itself, and the Save / Close row of a body that has to scroll stays stuck to
+   its bottom edge. :where() keeps these at zero specificity, so a window with a
+   layout of its own (Orders list, the reports) is untouched. */
+:where(.cal-dialog) { display : flex; flex-direction : column; box-sizing : border-box; }
+/* the taskbar of open windows (32 px, above every overlay) covers the bottom of
+   the screen: a popup is centred in what is left above it and ends above it.
+   The full-screen reports and lists (.od-dialog) fill that space exactly. */
+.cal-overlay { padding-bottom : 32px; box-sizing : border-box; }
+.cal-overlay > .cal-dialog { max-height : calc(100vh - 42px); }
+.cal-overlay > .cal-dialog.od-dialog { height : calc(100vh - 42px); }
+:where(.cal-dialog) > :where(*) { flex : none; }
+:where(.cal-dialog) > :where(.st-body, .av-body, .cal-body, .sx-body) { flex : 0 1 auto; min-height : 0; overflow : auto; }
+.cal-dialog > .st-body > .st-actions {
+    position   : sticky;
+    bottom     : 0;
+    z-index    : 7;
+    background : #f0efe8;
+    margin-top : 6px;
+    padding    : 6px 0;
+    margin-bottom : -6px;
+    box-shadow : 0 -6px 6px -6px rgba(0, 0, 0, 0.25);
+}
+/* a short browser window (laptop, 125 % Windows scaling): tighter windows */
+@media (max-height : 800px) {
+    .cal-dialog > .st-body { padding : 8px 10px; }
+    .cal-dialog > .st-body > .st-actions { margin-top : 2px; }
+    .cal-dialog .st-hint { margin-top : 5px; line-height : 1.3; }
+    .cal-dialog > .cal-title { padding : 4px 10px; }
+    .cal-dialog > .cal-tabs { padding : 3px 6px; }
 }
 
 .cal-title {
