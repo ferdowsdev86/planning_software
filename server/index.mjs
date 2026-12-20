@@ -94,7 +94,20 @@ const DB_GUARD_SQL = [
        IF @mbm_api IS NULL THEN
          SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'MbmPlan guard: planning order rows (ERP mirror, os-c rows included) are never deleted by another process (SET @mbm_api = 1 for admin work)';
        END IF;
-     END`
+     END`,
+    // 2026-12-20 (planner: "stop every automatic production update — a strip
+    // gets shorter only when production is updated by hand"): an API instance
+    // with code older than the guard still ran the 18:00 / 23:30 production
+    // sync on the live table (AQL rows, last 19/12 23:36). Production rows are
+    // written, changed and removed only by a session of THIS API — the
+    // planner's Daily production update, the strip dialog, "Sync ERP now".
+    ...['INSERT', 'UPDATE', 'DELETE'].map(op =>
+    `CREATE OR REPLACE TRIGGER mbm_guard_prod_${op.toLowerCase()} BEFORE ${op} ON day_production_update_plan FOR EACH ROW
+     BEGIN
+       IF @mbm_api IS NULL THEN
+         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'MbmPlan guard: production rows are written only through the MbmPlan API - no automatic production sync (SET @mbm_api = 1 for admin work)';
+       END IF;
+     END`)
 ];
 async function installDbGuard() {
     if (!DB_GUARD) { console.log('[db-guard] off (MBM_DB_GUARD=0)'); return false; }
@@ -102,7 +115,7 @@ async function installDbGuard() {
         for (const sql of DB_GUARD_SQL) await pool.query(sql);
         const [rows] = await pool.query(
             `SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME LIKE 'mbm_guard_%'`);
-        console.log(`[db-guard] ${rows.length} trigger(s) in place on ${DB_NAME}: cancels / deletes of plan rows are refused for sessions without @mbm_api`);
+        console.log(`[db-guard] ${rows.length} trigger(s) in place on ${DB_NAME}: cancels / deletes of plan rows and every write of production rows are refused for sessions without @mbm_api`);
         return true;
     }
     catch (e) {
