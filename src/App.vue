@@ -35,6 +35,7 @@ import { orderLineRows, lineDayRows, prodBaseRef } from './orderLines.mjs';
 import { groupOffBoard, poolOffBoard, capToList, spillDone } from './findOffBoard.mjs';
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
 import { sahOfDays, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
+import { sameBarState, editedSince, keepEditsPending } from './savePending.mjs';
 import { splitByDelivery, mergeSameSource } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
 import {
@@ -309,8 +310,6 @@ function derivedUnsavedIds(s) {
 // must never show up in the Save dialog. Run the adjustment through this and
 // the baseline follows every bar the adjustment moved — unless the planner
 // had already changed that bar, which stays a change.
-const sameBarState = (a, b) => !!a && !!b && a.line === b.line && a.start === b.start && a.end === b.end
-    && a.qty === b.qty && a.eff === b.eff && a.peff === b.peff && a.lcm === b.lcm;
 function absorbAuto(s, before) {
     if (!s || !boardBaseline || !before) return;
     const after = snapshotBoardState(s);
@@ -621,11 +620,16 @@ async function verifySavedPlan(s) {
         const db = new Map();
         for (const e of data.events || []) { if (e.dbId != null && !e.raw?.stage) db.set(String(e.dbId), e); }
         const missing = [], moved = [], movedRows = [], seen = new Set();
+        // a bar the planner changed AFTER the save was built (the request and
+        // this read-back take seconds) is an unsaved change, not a difference
+        // of the save: it is neither reported nor put back (savePending.mjs)
+        const pending = new Set(collectPendingChanges(s).map(c => String(c.eventId)));
         for (const ev of s.eventStore.records) {
             const raw = ev.data?.raw;
             if (!raw || raw.stage) continue;
             const id = String(ev.id);
             const dbId = ev.data?.dbId != null ? String(ev.data.dbId) : (id.startsWith('db-') ? id.slice(3).split('-')[0] : null);
+            if (pending.has(id)) { if (dbId && id === `db-${dbId}`) seen.add(dbId); continue; }
             const row = dbId ? db.get(dbId) : null;
             if (!row) { missing.push(`${ev.name} ${raw.qty} (${id})`); continue; }
             seen.add(dbId);
@@ -635,7 +639,7 @@ async function verifySavedPlan(s) {
                 movedRows.push({ id, start : ds, end : de, line : row.resourceId || null });
             }
         }
-        const extra = [...db.values()].filter(e => !seen.has(String(e.dbId))).map(e => `${e.name} ${e.raw?.qty} (db-${e.dbId})`);
+        const extra = [...db.values()].filter(e => !seen.has(String(e.dbId)) && !pending.has(`db-${e.dbId}`)).map(e => `${e.name} ${e.raw?.qty} (db-${e.dbId})`);
         return { missing, moved, movedRows, extra, dbBars : db.size };
     }
     catch (e) { return { error : e.message, missing : [], moved : [], extra : [] }; }
@@ -646,12 +650,14 @@ async function verifySavedPlan(s) {
 function applyStoredPositions(s, rows) {
     if (!s || !Array.isArray(rows) || !rows.length) return 0;
     let n = 0;
+    const done = [];
     beginBoardInteraction(s, 'batch');
     try {
         for (const r of rows) {
             const rec = s.eventStore.getById(r.id);
             if (!rec) continue;
             const raw = rec.data?.raw;
+            done.push(String(rec.id));
             rec.set({ startDate : new Date(r.start), endDate : new Date(r.end), duration : elapsedDays(r.start, r.end) });
             if (raw) { raw.start = new Date(r.start); raw.end = new Date(r.end); }
             if (r.line && lineIdOf(s, rec) !== r.line) assignEventToLine(s, rec, r.line);
@@ -661,7 +667,16 @@ function applyStoredPositions(s, rows) {
     }
     finally { endBoardInteraction(s); }
     invalidateBarsByLine();
-    setBoardBaseline(s);
+    // the baseline follows THESE bars only — taking it anew for the whole
+    // board made whatever the planner changed meanwhile read as saved
+    const now = snapshotBoardState(s);
+    for (const id of done) {
+        if (!now[id]) continue;
+        if (boardBaseline) boardBaseline[id] = now[id];
+        if (boardDbState) boardDbState[id] = now[id];
+    }
+    if (!boardBaseline) setBoardBaseline(s);
+    scheduleUnsavedRefresh();
     try { s.refreshRows?.(); } catch { /* repaint on the next change */ }
     return n;
 }
@@ -18174,6 +18189,10 @@ async function saveToDbInner(s) {
         toast('Cannot save — sewing line is not linked to the database. Reload the board and try again.', 'error');
         return;
     }
+    // the board as this save is built from — whatever the planner changes
+    // while the request is on its way is not in it (savePending.mjs)
+    const sentState = snapshotBoardState(s);
+    const sentIdOf  = new Map(s.eventStore.records.map(ev => [ev, String(ev.id)]));
     try {
         const res = await syncToApi(s, { eventIds, unitId : currentUnitId.value, planLock : lockIds, by : authUser.value?.username,
             onProgress : (done, total) => toast(`Saving ${fmtQty(done)} / ${fmtQty(total)} change(s)…`, 'ok') });
@@ -18203,6 +18222,25 @@ async function saveToDbInner(s) {
             boardSaveGen++;   // a board load answered after this point is stale (loadBoardWithRetry)
             setBoardBaseline(s);
             boardDbState = snapshotBoardState(s);
+            // RULE (planner, 2026-12-20, 26H1LEV1034): a bar split / moved /
+            // added while the save was on its way was NOT saved — it stays an
+            // unsaved change (the baseline keeps it as it was sent), so the
+            // read-back below leaves it alone and the next Save writes it
+            const nowByOld = {}, idNow = {};
+            for (const ev of s.eventStore.records) {
+                const nid = String(ev.id);
+                if (!boardDbState[nid]) continue;
+                const oid = sentIdOf.get(ev) ?? nid;
+                nowByOld[oid] = boardDbState[nid];
+                idNow[oid] = nid;
+            }
+            const late = editedSince(sentState, nowByOld);
+            if (late.any) {
+                keepEditsPending(boardBaseline, sentState, late, id => idNow[id] || id);
+                keepEditsPending(boardDbState, sentState, late, id => idNow[id] || id);
+                if (uid && boardUnitCache[uid]) boardUnitCache[uid].dirty = true;
+                console.warn('[save] changed on the board while the save ran — kept as unsaved', late);
+            }
             skippedDbEvents.length = 0;
             pendingSwapIds.clear();
             pendingRepairIds.clear();
@@ -18215,6 +18253,7 @@ async function saveToDbInner(s) {
             toast(whatIfActive.value
                 ? `🗄 Saved into the What-if copy "${whatIfActive.value.name}" (${changes.length} change${changes.length === 1 ? '' : 's'}) — the live plan is untouched`
                 : `Plan saved (${changes.length} change${changes.length === 1 ? '' : 's'}${synced > 0 ? ` + ${synced} bar(s) synced to the schedule` : ''})`, 'ok');
+            if (late.any) toast(`⚠ ${late.changed.length + late.added.length + late.removed.length} bar(s) were changed while the save was running — those changes are NOT saved yet: press Save again`, 'warn');
             // The server moved something it found overlapping (another planner's
             // bar saved meanwhile) — show what is really stored
             // RULE (planner, 2026-11-17 — "after Save a reload must never show a
