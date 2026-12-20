@@ -34,6 +34,7 @@ import { planDedupe, uncoveredRows, applyCeiling } from './dedupeService.mjs';
 import { orderLineRows, lineDayRows, prodBaseRef } from './orderLines.mjs';
 import { groupOffBoard, poolOffBoard, capToList, spillDone } from './findOffBoard.mjs';
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
+import { sahOfDays, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
 import { splitByDelivery, mergeSameSource } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
 import {
@@ -12713,6 +12714,44 @@ const dpEffMatrix = computed(() => {
     return { rows : rows.map(({ _g, ...x }) => x), avg, manpower : rows.reduce((a, x) => a + x.manpower, 0) };
 });
 
+// Daily SAH matrix (the factory's "Daily SAH" sheet): every sewing line ×
+// date with the SAH planned on that day (Σ strips: day pieces × SMV ÷ 60), a
+// Sub-Total per floor, the grand total, Total SAH and AVG daily SAH (÷ the
+// working days of the columns — the line's own off days excluded for a line).
+// Off-day columns stay in the sheet, marked and blank. All units: the lines
+// that carry a plan (each unit's board is read in turn), named unit · floor.
+const dpSahMatrix = computed(() => {
+    const s = getInstance();
+    const cols = dpDates.value;
+    const keys = cols.map(d => dpColKey(d));
+    // every calendar day the columns cover (a month column = its whole month)
+    const span = [];
+    for (const d of cols) {
+        if (dpMode.value !== 'month') { span.push(d); continue; }
+        for (const x = new Date(d.getFullYear(), d.getMonth(), 1); x.getMonth() === d.getMonth(); x.setDate(x.getDate() + 1)) span.push(new Date(x));
+    }
+    const work = span.filter(d => !isOffDay(d));
+    const off = new Set(dpMode.value === 'month' ? [] : cols.filter(d => isOffDay(d)).map(d => dpColKey(d)));
+    let lines;
+    if (dpAllUnits.value || !s?.resourceStore) {
+        lines = dpGroups.value.filter(g => !isHoldId(g.lineId)).map(g => ({
+            floor    : dpAllUnits.value && g.unit && g.unit !== g.floor ? `${g.unit} · ${g.floor}` : g.floor,
+            line     : g.line, manpower : g.totals.manpower, days : g.totals.daySah || {}
+        }));
+    }
+    else {
+        const byLine = new Map(dpGroups.value.map(g => [g.lineId, g]));
+        lines = dpReportLines(s).map(r => ({
+            floor    : dpFloorLabel(r, LINE_BY_ID[r.id]),
+            line     : dpLineCode(r),
+            manpower : Number(r.data?.manpower) || 0,
+            days     : byLine.get(r.id)?.totals?.daySah || {},
+            workDays : work.filter(d => !isLineOffDay(d, r.id)).length
+        }));
+    }
+    return { ...dailySahMatrix({ lines, keys, workDays : work.length }), off, workDays : work.length };
+});
+
 // Click a day column (Floor Target view) → single-day Day Plan report
 function dpPickDay(d) {
     if (dpMode.value === 'month') return;
@@ -12897,7 +12936,7 @@ function generateDayPlan({ quiet = false } = {}) {
                 totals    : {
                     poQty : 0, planQty : 0, allocQty : 0, totalCm : 0,
                     manpower : row.manpower, avgEff : 0, effSum : 0, effW : 0,
-                    days : {}, dayEffW : {}, dayEffQ : {}
+                    days : {}, dayEffW : {}, dayEffQ : {}, daySah : {}
                 }
             });
         }
@@ -12912,6 +12951,10 @@ function generateDayPlan({ quiet = false } = {}) {
         g.totals.avgEff = g.totals.effW ? Math.round(g.totals.effSum / g.totals.effW) : 0;
         for (const [k, v] of Object.entries(row.days)) {
             g.totals.days[k] = (g.totals.days[k] || 0) + v;
+        }
+        // Daily SAH tab: the day's planned pieces × this strip's SMV ÷ 60
+        for (const [k, v] of Object.entries(sahOfDays(row.days, smv))) {
+            g.totals.daySah[k] = (g.totals.daySah[k] || 0) + v;
         }
         // Day-wise applied efficiency, plan-qty weighted (Eff % summary row)
         for (const [k, e] of Object.entries(dailyEff)) {
@@ -13109,7 +13152,28 @@ function dpBuildEffHtml() {
     return `<table border="1" cellspacing="0" cellpadding="3"><thead>${th}</thead><tbody>${rows}${avg}</tbody></table>`;
 }
 
-const DP_VIEW_NAMES = { report : '', summary : 'Summary', floors : 'Floor Target', hours : 'Plan Hours', eff : 'Plan Efficiency' };
+// Daily SAH sheet for Excel / PDF — the layout of the screen: floor cell
+// merged over its lines, off-day columns yellow, sub-totals and grand total
+function dpBuildSahHtml() {
+    const m = dpSahMatrix.value;
+    const R = 'text-align:right', OFF = 'background:#fff2a8';
+    const dayTds = (days, bold) => dpDates.value.map(d => {
+        const k = dpColKey(d);
+        return `<td style="${R}${bold ? ';font-weight:bold' : ''}${m.off.has(k) ? ';' + OFF : ''}">${m.off.has(k) ? '' : sahCell(days[k])}</td>`;
+    }).join('');
+    const tail = x => `<td style="${R};font-weight:bold;background:#ffe9a8">${sahTotal(x.total)}</td><td style="${R};font-weight:bold;background:#ffe9a8">${sahTotal(x.avg)}</td><td></td>`;
+    const th = `<tr><th>Unit</th><th>Line</th><th>MP</th>${dpDates.value.map(d => `<th${m.off.has(dpColKey(d)) ? ` style="${OFF};color:#17356b"` : ''}>${dpColLabel(d)}</th>`).join('')}<th>Total SAH</th><th>AVG daily SAH</th><th>Remarks</th></tr>`;
+    const body = m.floors.map(f =>
+        f.lines.map((l, i) =>
+            `<tr>${i ? '' : `<td rowspan="${f.lines.length}" style="font-weight:bold;vertical-align:middle">${dpEsc(f.floor)}</td>`}<td style="font-weight:bold">${dpEsc(l.line)}</td><td style="${R};font-weight:bold;background:#c6f0a8">${l.manpower}</td>${dayTds(l.days)}${tail(l)}</tr>`).join('')
+        + (m.floors.length > 1
+            ? `<tr class="dp-total"><td colspan="2" style="text-align:center">${dpEsc(f.floor)} Sub-Total</td><td style="${R}">${fmtQty(f.sub.manpower)}</td>${dayTds(f.sub.days, true)}${tail(f.sub)}</tr>`
+            : '')).join('');
+    const grand = `<tr class="dp-grand"><td colspan="2" style="text-align:center">${dpEsc(dpUnitName.value)} Total</td><td style="${R}">${fmtQty(m.grand.manpower)}</td>${dayTds(m.grand.days, true)}${tail(m.grand)}</tr>`;
+    return `<table border="1" cellspacing="0" cellpadding="3"><thead>${th}</thead><tbody>${body}${grand}</tbody></table>`;
+}
+
+const DP_VIEW_NAMES = { report : '', summary : 'Summary', floors : 'Floor Target', hours : 'Plan Hours', eff : 'Plan Efficiency', sah : 'Daily SAH' };
 
 function dpBuildViewHtml() {
     const base = dpBuildTableHtml();
@@ -13118,6 +13182,7 @@ function dpBuildViewHtml() {
     if (dpView.value === 'floors')  return { ...base, table : dpBuildFloorsHtml(),  viewName };
     if (dpView.value === 'hours')   return { ...base, table : dpBuildHoursHtml(),   viewName };
     if (dpView.value === 'eff')     return { ...base, table : dpBuildEffHtml(),     viewName };
+    if (dpView.value === 'sah')     return { ...base, table : dpBuildSahHtml(),     viewName };
     return { ...base, viewName };
 }
 
@@ -20251,6 +20316,9 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         @click="dpView = dpView === 'hours' ? 'report' : 'hours'">🕐 Plan Hours</button>
                     <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'eff' }"
                         @click="dpView = dpView === 'eff' ? 'report' : 'eff'">📈 Plan Efficiency</button>
+                    <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'sah' }"
+                        title="Line × day planned SAH (pieces × SMV ÷ 60), sub-totals, Total and AVG daily SAH"
+                        @click="dpView = dpView === 'sah' ? 'report' : 'sah'">⏱ Daily SAH</button>
                     <span class="dp-flex"></span>
                     <button class="dp-act dp-act-close" @click="dpOpen = false">✕ Close</button>
                 </div>
@@ -20377,6 +20445,47 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                     <td>Avg</td><td></td>
                                     <td class="od-num">{{ fmtQty(dpEffMatrix.manpower) }}</td>
                                     <td v-for="d in dpDates" :key="'ea'+dpDayKey(d)" class="od-num">{{ dpEffMatrix.avg[dpColKey(d)] == null ? '-' : dpEffMatrix.avg[dpColKey(d)] + '%' }}</td>
+                                </tr>
+                            </tbody>
+                        </table>
+
+                        <!-- Daily SAH view: line × day planned SAH, floor sub-totals, Total / AVG -->
+                        <table v-else-if="dpView === 'sah'" class="st-table dp-table dp-sah">
+                            <thead>
+                                <tr>
+                                    <th>Unit</th><th>Line</th><th class="od-num">MP</th>
+                                    <th v-for="d in dpDates" :key="dpDayKey(d)" class="od-num dp-dayh dp-day-click" :class="{ 'dp-sah-off' : dpSahMatrix.off.has(dpColKey(d)) }"
+                                        :title="dpSahMatrix.off.has(dpColKey(d)) ? 'Off day' : 'Click: Day Plan report for this day'" @click="dpPickDay(d)">{{ dpColLabel(d) }}</th>
+                                    <th class="od-num">Total SAH</th><th class="od-num">AVG daily SAH</th><th>Remarks</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <template v-for="f in dpSahMatrix.floors" :key="'sf' + f.floor">
+                                    <tr v-for="(l, i) in f.lines" :key="'sl' + f.floor + l.line">
+                                        <td v-if="!i" :rowspan="f.lines.length" class="dp-sah-unit">{{ f.floor }}</td>
+                                        <td class="dp-sah-line">{{ l.line }}</td>
+                                        <td class="od-num dp-sah-mp">{{ l.manpower }}</td>
+                                        <td v-for="d in dpDates" :key="l.line + dpDayKey(d)" class="od-num" :class="{ 'dp-sah-off' : dpSahMatrix.off.has(dpColKey(d)) }">{{ dpSahMatrix.off.has(dpColKey(d)) ? '' : sahCell(l.days[dpColKey(d)]) }}</td>
+                                        <td class="od-num dp-sah-tot">{{ sahTotal(l.total) }}</td>
+                                        <td class="od-num dp-sah-tot">{{ sahTotal(l.avg) }}</td>
+                                        <td></td>
+                                    </tr>
+                                    <tr v-if="dpSahMatrix.floors.length > 1" class="dp-total dp-sah-sub">
+                                        <td colspan="2">{{ f.floor }} Sub-Total</td>
+                                        <td class="od-num">{{ fmtQty(f.sub.manpower) }}</td>
+                                        <td v-for="d in dpDates" :key="'ss' + f.floor + dpDayKey(d)" class="od-num" :class="{ 'dp-sah-off' : dpSahMatrix.off.has(dpColKey(d)) }">{{ dpSahMatrix.off.has(dpColKey(d)) ? '' : sahCell(f.sub.days[dpColKey(d)]) }}</td>
+                                        <td class="od-num">{{ sahTotal(f.sub.total) }}</td>
+                                        <td class="od-num">{{ sahTotal(f.sub.avg) }}</td>
+                                        <td></td>
+                                    </tr>
+                                </template>
+                                <tr class="dp-grand dp-sah-sub">
+                                    <td colspan="2">{{ dpUnitName }} Total</td>
+                                    <td class="od-num">{{ fmtQty(dpSahMatrix.grand.manpower) }}</td>
+                                    <td v-for="d in dpDates" :key="'sg' + dpDayKey(d)" class="od-num" :class="{ 'dp-sah-off' : dpSahMatrix.off.has(dpColKey(d)) }">{{ dpSahMatrix.off.has(dpColKey(d)) ? '' : sahCell(dpSahMatrix.grand.days[dpColKey(d)]) }}</td>
+                                    <td class="od-num">{{ sahTotal(dpSahMatrix.grand.total) }}</td>
+                                    <td class="od-num">{{ sahTotal(dpSahMatrix.grand.avg) }}</td>
+                                    <td></td>
                                 </tr>
                             </tbody>
                         </table>
@@ -23532,6 +23641,16 @@ body {
 .dps-loadcap .lc-lav   { background : #d9d4f7; }
 .dps-floors thead th { background : #a5d6a7; }
 .dp-day-click { cursor : pointer; }
+/* Daily SAH tab: the factory sheet's colours — MP green, totals amber, off
+   days yellow (selectors outweigh the table's zebra striping) */
+.dp-table.dp-sah tbody tr td.dp-sah-unit { background : #fff; font-weight : 700; text-align : center; vertical-align : middle; }
+.dp-table.dp-sah tbody tr td.dp-sah-line { font-weight : 600; text-align : right; white-space : nowrap; }
+.dp-table.dp-sah tbody tr td.dp-sah-mp   { background : #c6f0a8; font-weight : 700; }
+.dp-table.dp-sah tbody tr td.dp-sah-tot  { background : #ffe9a8; font-weight : 700; }
+.dp-table.dp-sah thead tr th.dp-sah-off,
+.dp-table.dp-sah tbody tr td.dp-sah-off,
+.dp-table.dp-sah tbody tr.dp-sah-sub td.dp-sah-off { background : #fff2a8; color : #17356b; }
+.dp-table.dp-sah tbody tr.dp-sah-sub td:first-child { text-align : center; }
 .dp-floor-row { cursor : pointer; }
 .dp-floor-row:hover td { background : #fff3c4; }
 .dp-floor-name { font-weight : 600; }
