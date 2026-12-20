@@ -12489,9 +12489,10 @@ const dpSummary = computed(() => {
     const buyers  = new Map();
     for (const r of rows) {
         const k = r.buyer || '—';
-        if (!buyers.has(k)) buyers.set(k, { qty : 0, sah : 0 });
+        if (!buyers.has(k)) buyers.set(k, { qty : 0, sah : 0, effW : 0 });
         const b = buyers.get(k);
         b.qty += r.planQty;
+        b.effW += r.planEff * r.planQty;
         b.sah += r.planQty * (Number(r.smv) || 0) / 60;
     }
     // Working days = the board calendar's working days in the report range
@@ -12544,7 +12545,8 @@ const dpSummary = computed(() => {
         lines    : lineGroups.length,
         manpower : lineGroups.reduce((a, g) => a + g.totals.manpower, 0),
         cm       : lineGroups.reduce((a, g) => a + g.totals.totalCm, 0),
-        buyers   : [...buyers.entries()].map(([buyer, b]) => ({ buyer, qty : b.qty, sah : Math.round(b.sah) })).sort((a, b) => b.qty - a.qty),
+        // Avg Eff = the buyer's plan efficiency weighted by plan qty (as Plan Efficiency above)
+        buyers   : [...buyers.entries()].map(([buyer, b]) => ({ buyer, qty : b.qty, sah : Math.round(b.sah), eff : b.qty ? Math.round(b.effW / b.qty) : 0 })).sort((a, b) => b.qty - a.qty),
         floors   : floorRows
     };
 });
@@ -12592,13 +12594,23 @@ const dpLoadCap = computed(() => {
     const rows = dpGroups.value.filter(g => !isHoldId(g.lineId)).flatMap(g => g.rows);
     const effs = lines.map(r => Number(r.data.eff) || 0).filter(e => e > 0);
     const ftyEff = effs.length ? effs.reduce((a, b) => a + b, 0) / effs.length : 0;
+    // Occupied % of a buyer (planner, 2026-12-20: "how many % of the total man
+    // hours is planned for which buyer's orders") = the buyer's Load SAH ÷
+    // Capacity SAH — the buyers add up to Load %
     let loadSah = 0;
+    const buyerLoad = {};
     for (const r of rows) {
         const eff = Number(r.planEff) > 0 ? Number(r.planEff) : (sm.eff || ftyEff || 50);
-        loadSah += (r.planQty * (Number(r.smv) || 0) / 60) / (eff / 100);
+        const h = (r.planQty * (Number(r.smv) || 0) / 60) / (eff / 100);
+        loadSah += h;
+        const k = r.buyer || '—';
+        buyerLoad[k] = (buyerLoad[k] || 0) + h;
     }
     const loadPct = capSah > 0 ? loadSah / capSah * 100 : 0;
+    const occ = {};
+    for (const [k, h] of Object.entries(buyerLoad)) occ[k] = capSah > 0 ? Math.round(h / capSah * 1000) / 10 : null;
     return {
+        occ, occTotal : capSah > 0 ? Math.round(loadPct * 10) / 10 : null,
         unit : dpUnitName.value, to : fmtDdMmYy(to), ftyEff : Math.round(ftyEff * 100) / 100,
         workDays, avgHours : lineDays ? Math.round(lineHours / lineDays * 100) / 100 : 0,
         capSah : Math.round(capSah), loadSah : Math.round(loadSah), loadPct : Math.round(loadPct),
@@ -12606,6 +12618,13 @@ const dpLoadCap = computed(() => {
         planQty : sm.planQty, planSah : sm.sah, avgSmv : sm.avgSmv, planEff : sm.eff
     };
 });
+
+// Buyer wise plan qty: Occupied % as text ('—' where the capacity is not known — all units)
+function dpOccLabel(buyer) {
+    const lc = dpLoadCap.value;
+    const v = !lc ? null : buyer == null ? lc.occTotal : lc.occ[buyer];
+    return v == null ? '—' : `${v.toFixed(1)}%`;
+}
 
 // Floor Target: click a floor → its lines open underneath with their own
 // day targets (click again to fold); nothing is saved, view only
@@ -13167,9 +13186,9 @@ function dpBuildSummaryHtml() {
 <tr><td>CM Plan (Pre-costing)</td><td style="text-align:right">$ ${fmtQty(Math.round(s.cm))}</td></tr>
 </tbody></table>`;
     const buyers = `<table border="1" cellspacing="0" cellpadding="3">
-<thead><tr><th colspan="3">BUYER WISE PLAN QTY</th></tr><tr><th>Buyer</th><th>Plan Qty</th><th>Plan SAH</th></tr></thead><tbody>
-${s.buyers.map(b => `<tr><td>${dpEsc(b.buyer)}</td><td style="text-align:right">${fmtQty(b.qty)}</td><td style="text-align:right">${fmtQty(b.sah)}</td></tr>`).join('')}
-<tr class="dp-grand"><td>Total</td><td style="text-align:right">${fmtQty(s.planQty)}</td><td style="text-align:right">${fmtQty(s.sah)}</td></tr>
+<thead><tr><th colspan="5">BUYER WISE PLAN QTY</th></tr><tr><th>Buyer</th><th>Plan Qty</th><th>Plan SAH</th><th>Avg Eff %</th><th>Occupied %</th></tr></thead><tbody>
+${s.buyers.map(b => `<tr><td>${dpEsc(b.buyer)}</td><td style="text-align:right">${fmtQty(b.qty)}</td><td style="text-align:right">${fmtQty(b.sah)}</td><td style="text-align:right">${b.eff}%</td><td style="text-align:right">${dpOccLabel(b.buyer)}</td></tr>`).join('')}
+<tr class="dp-grand"><td>Total</td><td style="text-align:right">${fmtQty(s.planQty)}</td><td style="text-align:right">${fmtQty(s.sah)}</td><td style="text-align:right">${s.eff}%</td><td style="text-align:right">${dpOccLabel(null)}</td></tr>
 </tbody></table>`;
     const fl = s.floors;
     const frow = (label, fn) =>
@@ -20477,16 +20496,21 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                         <tr><td>CM Plan (Pre-costing)</td><td class="od-num">$ {{ fmtQty(Math.round(dpSummary.cm)) }}</td></tr>
                                     </tbody>
                                 </table>
-                                <table class="st-table dp-table dps-buyers" style="width:300px;flex:0 0 auto">
+                                <table class="st-table dp-table dps-buyers" style="flex:0 0 auto">
                                     <thead>
-                                        <tr><th colspan="3">BUYER WISE PLAN QTY</th></tr>
-                                        <tr><th>Buyer</th><th class="od-num">Plan Qty</th><th class="od-num">Plan SAH</th></tr>
+                                        <tr><th colspan="5">BUYER WISE PLAN QTY</th></tr>
+                                        <tr>
+                                            <th>Buyer</th><th class="od-num">Plan Qty</th><th class="od-num">Plan SAH</th>
+                                            <th class="od-num" title="The buyer's plan efficiency, weighted by plan qty">Avg Eff %</th>
+                                            <th class="od-num" title="The buyer's share of the total man hours of the range: its Load SAH (Plan SAH ÷ plan efficiency) ÷ Capacity SAH — the buyers add up to Load %">Occupied %</th>
+                                        </tr>
                                     </thead>
                                     <tbody>
                                         <tr v-for="b in dpSummary.buyers" :key="b.buyer">
                                             <td>{{ b.buyer }}</td><td class="od-num">{{ fmtQty(b.qty) }}</td><td class="od-num">{{ fmtQty(b.sah) }}</td>
+                                            <td class="od-num">{{ b.eff }}%</td><td class="od-num">{{ dpOccLabel(b.buyer) }}</td>
                                         </tr>
-                                        <tr class="dp-grand"><td>Total</td><td class="od-num">{{ fmtQty(dpSummary.planQty) }}</td><td class="od-num">{{ fmtQty(dpSummary.sah) }}</td></tr>
+                                        <tr class="dp-grand"><td>Total</td><td class="od-num">{{ fmtQty(dpSummary.planQty) }}</td><td class="od-num">{{ fmtQty(dpSummary.sah) }}</td><td class="od-num">{{ dpSummary.eff }}%</td><td class="od-num">{{ dpOccLabel(null) }}</td></tr>
                                     </tbody>
                                 </table>
                                 <table v-if="dpLoadCap" class="st-table dp-table dps-loadcap" style="flex:0 0 auto">
@@ -23795,10 +23819,10 @@ body {
 .dps-wrap { display : flex; gap : 18px; align-items : flex-start; margin : 8px 0 14px; }
 /* dp-table sets min-width:100% — the compact summary tables must undo it */
 .dp-table.dps-kv     { min-width : 320px; width : 380px; }
-.dp-table.dps-buyers { min-width : 300px; width : 380px; }
+.dp-table.dps-buyers { min-width : 300px; width : 470px; }
 .dp-table.dps-floors { min-width : 0; width : auto; max-width : 860px; }
 .dps-kv td:first-child { font-weight : 600; }
-.dps-buyers { max-width : 400px; }
+.dps-buyers { max-width : 560px; }
 .dps-buyers thead th { background : #cfd8ea; }
 .dps-floors { max-width : 720px; margin-bottom : 10px; }
 /* Load vs Capacity (FastReact colour bands) */
