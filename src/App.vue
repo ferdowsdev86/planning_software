@@ -25,6 +25,7 @@ import { boardProduction, lastWorkingDayBefore } from './prodDayRules.mjs';
 import { planRestore, projectionCodes } from './projectionRestore.mjs';
 import { mergeReportRows, poTotals, poKeyOf } from './prodReportRows.mjs';
 import { HOLD_AUTO_MANPOWER, HOLD_MANUAL_MANPOWER } from './holdManpower.mjs';
+import { buildManHourMatrix, NORMAL_DAY_HOURS } from './manHourService.mjs';
 import { groupAllocation } from './groupShares.mjs';
 import { orderErpOpen } from './orderCompleteRule.mjs';
 import { balanceSplits } from './equalOrderService.mjs';
@@ -12686,6 +12687,47 @@ const dpHoursMatrix = computed(() => {
     return { rows, avg, manpower : rows.reduce((a, x) => a + x.manpower, 0) };
 });
 
+// Day Man Hour matrix (the factory's "Daily OT Man hour" sheet): every sewing
+// line × date with manpower × the hours the line works beyond the normal day
+// (the same per-date hours as Plan Hours), a Total and an AVG daily figure per
+// line, a sub-total per floor / unit and a grand total — manHourService.mjs.
+// The normal day (8 h) is the planner's to set; 0 = total man hours.
+const DP_MH_NORMAL_KEY = 'mbm-dp-mh-normal';
+const dpMhNormal = ref((() => {
+    try { const v = localStorage.getItem(DP_MH_NORMAL_KEY); const n = Number(v); return v != null && v !== '' && n >= 0 && n <= 24 ? n : NORMAL_DAY_HOURS; }
+    catch { return NORMAL_DAY_HOURS; }
+})());
+watch(dpMhNormal, v => { try { localStorage.setItem(DP_MH_NORMAL_KEY, String(v)); } catch { /* quota */ } });
+const dpMhNormalHrs = computed(() => { const n = Number(dpMhNormal.value); return dpMhNormal.value !== '' && n >= 0 && n <= 24 ? n : NORMAL_DAY_HOURS; });
+const dpMhTitle = computed(() => dpMhNormalHrs.value > 0 ? 'Daily OT Man hour' : 'Daily Man hour');
+const dpManHourMatrix = computed(() => {
+    void dpFilterTick.value;
+    const s = getInstance();
+    const empty = { groups : [], grand : { manpower : 0, cols : {}, total : 0, workDays : 0, avg : 0 }, off : {} };
+    if (!s || !dpDates.value.length) return empty;
+    // the days behind the columns: the dates themselves, or every day of the months
+    const days = [];
+    for (const d of dpDates.value) {
+        if (dpMode.value !== 'month') { days.push(d); continue; }
+        for (const x = new Date(d.getFullYear(), d.getMonth(), 1); x.getMonth() === d.getMonth(); x.setDate(x.getDate() + 1)) days.push(new Date(x));
+    }
+    const lines = dpReportLines(s).map(r => {
+        const lineRef = { id : r.id, hours : r.data?.hours };
+        const hours = {};
+        for (const d of days) {
+            hours[dpDayKey(d)] = (isOffDay(d) || isLineOffDay(d, r.id)) ? 0 : hmToHours(lineHoursLabel(lineRef, d));
+        }
+        return { floor : dpFloorLabel(r, LINE_BY_ID[r.id]), line : dpLineCode(r), manpower : Number(r.data?.manpower) || 0, hours };
+    });
+    const m = buildManHourMatrix(lines, { normal : dpMhNormalHrs.value, colOf : k => dpMode.value === 'month' ? k.slice(0, 7) : k });
+    // a column no line works in (holiday / off day) is shown as the sheet's yellow blank
+    const off = {};
+    for (const d of dpDates.value) { const k = dpColKey(d); if (m.grand.cols[k] == null) off[k] = true; }
+    return { ...m, off };
+});
+// a man-hour figure: whole numbers as quantities, a half hour keeps its decimal
+const dpMhFmt = v => v == null ? '' : (Number.isInteger(v) ? fmtQty(v) : String(v));
+
 // Plan Efficiency matrix: every sewing line × date with the plan-qty-weighted
 // planned efficiency % of that day (blank when nothing is planned)
 const dpEffMatrix = computed(() => {
@@ -13109,7 +13151,24 @@ function dpBuildEffHtml() {
     return `<table border="1" cellspacing="0" cellpadding="3"><thead>${th}</thead><tbody>${rows}${avg}</tbody></table>`;
 }
 
-const DP_VIEW_NAMES = { report : '', summary : 'Summary', floors : 'Floor Target', hours : 'Plan Hours', eff : 'Plan Efficiency' };
+function dpBuildManHourHtml() {
+    const m = dpManHourMatrix.value;
+    const R = 'text-align:right', Y = 'background:#ffff00';
+    const dayTds = (x, bold) => dpDates.value.map(d => {
+        const k = dpColKey(d);
+        return m.off[k] ? `<td style="${Y}"></td>` : `<td style="${R}${bold ? ';font-weight:bold' : ''}">${dpMhFmt(x.cols[k])}</td>`;
+    }).join('');
+    const tail = x => `<td style="${R};font-weight:bold;background:#fff2cc">${dpMhFmt(x.total)}</td><td style="${R};font-weight:bold;background:#fff2cc">${fmtQty(x.avg)}</td>`;
+    const th = `<tr><th>Unit</th><th>Line</th><th>MP</th>${dpDates.value.map(d => `<th${m.off[dpColKey(d)] ? ` style="${Y};color:#000"` : ''}>${dpColLabel(d)}</th>`).join('')}<th>Total ${dpMhNormalHrs.value > 0 ? 'OT ' : ''}Man hour</th><th>AVG daily ${dpMhNormalHrs.value > 0 ? 'OT ' : ''}man hour</th></tr>`;
+    const body = m.groups.map(g =>
+        g.rows.map((r, i) => `<tr>${i === 0 ? `<td rowspan="${g.rows.length}" style="font-weight:bold;vertical-align:middle">${dpEsc(g.floor)}</td>` : ''}<td style="${R};font-weight:bold">${dpEsc(r.line)}</td><td style="${R};font-weight:bold;background:#c6efce">${r.manpower}</td>${dayTds(r)}${tail(r)}</tr>`).join('')
+        + `<tr class="dp-total"><td colspan="2" style="${R}">${dpEsc(g.floor)} Sub-Total</td><td style="${R}">${fmtQty(g.sub.manpower)}</td>${dayTds(g.sub, true)}${tail(g.sub)}</tr>`).join('');
+    const grand = `<tr class="dp-grand"><td colspan="2" style="${R}">${dpEsc(dpUnitName.value)} Total</td><td style="${R}">${fmtQty(m.grand.manpower)}</td>${dayTds(m.grand, true)}${tail(m.grand)}</tr>`;
+    const note = `<div style="margin:2px 0 6px;font-size:9pt"><b>${dpMhTitle.value}</b> = man power × hours ${dpMhNormalHrs.value > 0 ? `beyond the normal ${dpMhNormalHrs.value}-hour day` : 'of the day'}</div>`;
+    return `${note}<table border="1" cellspacing="0" cellpadding="3"><thead>${th}</thead><tbody>${body}${grand}</tbody></table>`;
+}
+
+const DP_VIEW_NAMES = { report : '', summary : 'Summary', floors : 'Floor Target', hours : 'Plan Hours', eff : 'Plan Efficiency', manhour : 'Day Man Hour' };
 
 function dpBuildViewHtml() {
     const base = dpBuildTableHtml();
@@ -13118,6 +13177,7 @@ function dpBuildViewHtml() {
     if (dpView.value === 'floors')  return { ...base, table : dpBuildFloorsHtml(),  viewName };
     if (dpView.value === 'hours')   return { ...base, table : dpBuildHoursHtml(),   viewName };
     if (dpView.value === 'eff')     return { ...base, table : dpBuildEffHtml(),     viewName };
+    if (dpView.value === 'manhour') return { ...base, table : dpBuildManHourHtml(), viewName };
     return { ...base, viewName };
 }
 
@@ -20251,6 +20311,9 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         @click="dpView = dpView === 'hours' ? 'report' : 'hours'">🕐 Plan Hours</button>
                     <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'eff' }"
                         @click="dpView = dpView === 'eff' ? 'report' : 'eff'">📈 Plan Efficiency</button>
+                    <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'manhour' }"
+                        title="Daily OT man hours per line: man power × hours beyond the normal day"
+                        @click="dpView = dpView === 'manhour' ? 'report' : 'manhour'">👷 Day Man Hour</button>
                     <span class="dp-flex"></span>
                     <button class="dp-act dp-act-close" @click="dpOpen = false">✕ Close</button>
                 </div>
@@ -20380,6 +20443,54 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                 </tr>
                             </tbody>
                         </table>
+
+                        <!-- Day Man Hour view: line × day OT man hours (the factory's "Daily OT Man hour" sheet) -->
+                        <template v-else-if="dpView === 'manhour'">
+                            <div class="dp-mh-bar">
+                                <b>{{ dpMhTitle }}</b>
+                                <label title="Hours of a normal working day — the hours beyond it are OT. 0 = total man hours of the day">Normal hours / day
+                                    <input v-model.number="dpMhNormal" class="cal-in dp-mh-in" type="number" min="0" max="24" step="0.5">
+                                </label>
+                                <span class="dp-rep-dim">= man power × {{ dpMhNormalHrs > 0 ? `(plan hours − ${dpMhNormalHrs})` : 'plan hours' }} · AVG = total ÷ working days</span>
+                            </div>
+                            <table class="st-table dp-table dp-mh">
+                                <thead>
+                                    <tr>
+                                        <th>Unit</th><th class="od-num">Line</th><th class="od-num">MP</th>
+                                        <th v-for="d in dpDates" :key="dpDayKey(d)" class="od-num dp-dayh dp-day-click" :class="{ 'dp-mh-off' : dpManHourMatrix.off[dpColKey(d)] }"
+                                            title="Click: Day Plan report for this day" @click="dpPickDay(d)">{{ dpColLabel(d) }}</th>
+                                        <th class="od-num">Total {{ dpMhNormalHrs > 0 ? 'OT ' : '' }}Man hour</th>
+                                        <th class="od-num">AVG daily {{ dpMhNormalHrs > 0 ? 'OT ' : '' }}man hour</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <template v-for="g in dpManHourMatrix.groups" :key="'mh' + g.floor">
+                                        <tr v-for="(r, i) in g.rows" :key="'mh' + g.floor + r.line">
+                                            <td v-if="i === 0" :rowspan="g.rows.length" class="dp-mh-unit">{{ g.floor }}</td>
+                                            <td class="od-num dp-mh-line">{{ r.line }}</td>
+                                            <td class="od-num dp-mh-mp">{{ r.manpower }}</td>
+                                            <td v-for="d in dpDates" :key="r.line + dpDayKey(d)" class="od-num" :class="{ 'dp-mh-off' : dpManHourMatrix.off[dpColKey(d)] }">{{ dpMhFmt(r.cols[dpColKey(d)]) }}</td>
+                                            <td class="od-num dp-mh-tot">{{ dpMhFmt(r.total) }}</td>
+                                            <td class="od-num dp-mh-tot">{{ fmtQty(r.avg) }}</td>
+                                        </tr>
+                                        <tr class="dp-total dp-mh-sub">
+                                            <td colspan="2" class="od-num">{{ g.floor }} Sub-Total</td>
+                                            <td class="od-num">{{ fmtQty(g.sub.manpower) }}</td>
+                                            <td v-for="d in dpDates" :key="'mhs' + g.floor + dpDayKey(d)" class="od-num" :class="{ 'dp-mh-off' : dpManHourMatrix.off[dpColKey(d)] }">{{ dpMhFmt(g.sub.cols[dpColKey(d)]) }}</td>
+                                            <td class="od-num">{{ dpMhFmt(g.sub.total) }}</td>
+                                            <td class="od-num">{{ fmtQty(g.sub.avg) }}</td>
+                                        </tr>
+                                    </template>
+                                    <tr class="dp-grand">
+                                        <td colspan="2" class="od-num">{{ dpUnitName }} Total</td>
+                                        <td class="od-num">{{ fmtQty(dpManHourMatrix.grand.manpower) }}</td>
+                                        <td v-for="d in dpDates" :key="'mhg' + dpDayKey(d)" class="od-num" :class="{ 'dp-mh-off' : dpManHourMatrix.off[dpColKey(d)] }">{{ dpMhFmt(dpManHourMatrix.grand.cols[dpColKey(d)]) }}</td>
+                                        <td class="od-num">{{ dpMhFmt(dpManHourMatrix.grand.total) }}</td>
+                                        <td class="od-num">{{ fmtQty(dpManHourMatrix.grand.avg) }}</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </template>
 
                         <!-- Floor Target view: floor × day quantity matrix -->
                         <table v-else-if="dpView === 'floors'" class="st-table dp-table">
@@ -23623,6 +23734,16 @@ body {
     border-top  : 3px double #000;
     border-bottom : 3px double #000;
 }
+/* Day Man Hour view: the factory sheet's colours — green MP, yellow off days, cream totals */
+.dp-mh-bar { display : flex; align-items : center; gap : 14px; margin : 2px 0 6px; font-size : 12px; }
+.dp-mh-bar label { display : inline-flex; align-items : center; gap : 6px; }
+.dp-mh-in { width : 64px; }
+.dp-table.dp-mh tbody td.dp-mh-unit { font-weight : bold; vertical-align : middle; background : #fff; }
+.dp-table.dp-mh tbody td.dp-mh-line { font-weight : bold; }
+.dp-table.dp-mh tbody td.dp-mh-mp   { font-weight : bold; background : #c6efce; }
+.dp-table.dp-mh tbody td.dp-mh-tot  { font-weight : bold; background : #fff2cc; }
+.dp-table.dp-mh tbody tr td.dp-mh-off,
+.dp-table.dp-mh thead th.dp-mh-off  { background : #ffff00; color : #000; }
 .dp-empty { text-align : center; color : #666; padding : 18px !important; }
 .dp-hint { padding : 18px 8px; }
 
