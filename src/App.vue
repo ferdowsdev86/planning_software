@@ -38,6 +38,7 @@ import { groupOffBoard, poolOffBoard, capToList, spillDone } from './findOffBoar
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
 import { sahOfDays, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
 import { sameBarState, editedSince, keepEditsPending } from './savePending.mjs';
+import { savedStripId, splitUnsavedEntries } from './stripRef.mjs';
 import { splitByDelivery, mergeSameSource } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
 import {
@@ -14966,11 +14967,16 @@ function saveProdUpdate() {
     // (their strips pick the figures up when that board loads)
     const s = getInstance();
     const store = loadProdStore();
-    const entries = puRows.value.filter(r => !r.fromErp && r.prodQty !== '' && r.prodQty != null);
-    if (!entries.length) {
+    const typed = puRows.value.filter(r => !r.fromErp && r.prodQty !== '' && r.prodQty != null);
+    if (!typed.length) {
         toast('Prod Qty ঘরে actual production দিন — তারপর Save', 'warn');
         return;
     }
+    // a strip that is on the board but not saved yet has no DB row: its
+    // production would be written under an id no strip keeps (stripRef.mjs)
+    const { ok : entries, held } = splitUnsavedEntries(typed, r => r.evId, id => !!s?.eventStore.getById(id));
+    if (held.length) toast(`⚠ ${held.length} strip(s) are not saved yet (${[...new Set(held.map(r => r.order || r.po))].slice(0, 3).join(', ')}) — press Save (plan) first, then enter their production`, 'warn');
+    if (!entries.length) return;
     for (const r of entries) {
         if (!store[r.evId]) store[r.evId] = {};
         store[r.evId][puDate.value] = Math.max(0, Number(r.prodQty) || 0);
@@ -15391,7 +15397,13 @@ async function spSave() {
     // days whose figure was typed / changed — a blank stays unreported, 0 is a real zero
     // (each row is a day of ITS strip: the line shown can hold several strips of the order)
     const heads = spData.heads || {};
-    const changed = spRows.value.filter(r => r.editable && r.stripId && heads[r.stripId] && r.prodQty !== '' && r.prodQty != null && Number(r.prodQty) !== Number(r.saved));
+    const typedRows = spRows.value.filter(r => r.editable && r.stripId && heads[r.stripId] && r.prodQty !== '' && r.prodQty != null && Number(r.prodQty) !== Number(r.saved));
+    // a strip not saved yet has no DB row — the plan is saved first (stripRef.mjs)
+    const { ok : changed, held : heldRows } = splitUnsavedEntries(typedRows, r => r.stripId, id => !!s.eventStore.getById(id));
+    if (heldRows.length) {
+        toast(`⚠ This strip is not saved yet — press Save (plan) first, then enter its production`, 'warn');
+        if (!changed.length) return;
+    }
     if (!changed.length && !spComplete.value) { toast('কোনো দিনের Prod qty বদলায়নি', 'warn'); return; }
     if (changed.length) {
         const store = loadProdStore();
@@ -18411,7 +18423,12 @@ async function saveToDbInner(s) {
                         ev.data.dbId = m.eventId;
                         ev.set?.('dbId', m.eventId);
                         raw.eventCode = m.eventCode || raw.eventCode;
-                        if (!String(ev.id).startsWith('db-')) ev.id = `db-${m.eventId}`;
+                        // a strip made in this session (ev-…, a split piece
+                        // db-4137-sp1) now IS that DB row: it takes the row's
+                        // id, so production entered on it is saved under the
+                        // id the next load knows (stripRef.mjs)
+                        const nid = savedStripId(ev.id, m.eventId);
+                        if (nid !== String(ev.id) && !s.eventStore.getById(nid)) ev.id = nid;
                     }
                 }
             }
