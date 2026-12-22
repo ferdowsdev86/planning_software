@@ -192,6 +192,18 @@ function refreshUnsavedState() {
     const s = getInstance();
     unsavedCount.value = s ? collectPendingChanges(s).length : 0;
 }
+// PRODUCTION NEEDS A SAVED BOARD (planner, 2026-12-22: "while any strip of
+// the board is not saved, production update cannot be given — show a
+// message"): production rows are keyed by the strip's DB row, and a figure
+// entered on an unsaved plan lands on a strip the next load does not have
+// (26H1LEV1034, stripRef.mjs). true = blocked, the message is on screen.
+function prodNeedsSavedBoard(s) {
+    if (!s) return false;                       // no board open: other boards' saved strips
+    const n = collectPendingChanges(s).length;
+    if (!n) return false;
+    toast(`⚠ Board-এ ${n} টা strip / change এখনো Save হয়নি — আগে plan Save করুন, তারপর production update দিন (${n} unsaved change(s): Save the plan first)`, 'warn');
+    return true;
+}
 function scheduleUnsavedRefresh() {
     clearTimeout(unsavedTimer);
     unsavedTimer = setTimeout(() => prof.time('dirty:refreshUnsavedState', refreshUnsavedState), 250);
@@ -14966,6 +14978,7 @@ function saveProdUpdate() {
     // no board open: the rows are other boards' bars — the DB save alone
     // (their strips pick the figures up when that board loads)
     const s = getInstance();
+    if (prodNeedsSavedBoard(s)) return;
     const store = loadProdStore();
     const typed = puRows.value.filter(r => !r.fromErp && r.prodQty !== '' && r.prodQty != null);
     if (!typed.length) {
@@ -15394,6 +15407,7 @@ async function spSave() {
     const s = getInstance();
     const head = spHead.value;
     if (!s || !head) return;
+    if (prodNeedsSavedBoard(s)) return;
     // days whose figure was typed / changed — a blank stays unreported, 0 is a real zero
     // (each row is a day of ITS strip: the line shown can hold several strips of the order)
     const heads = spData.heads || {};
