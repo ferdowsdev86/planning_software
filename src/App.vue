@@ -7415,8 +7415,23 @@ function lsBoardName(unitId) {
     return b?.name || `Unit ${unitId}`;
 }
 
+// Who may end a session (planner, 2026-12-22: "a user with write permission on
+// the planning board — the planner — has the session kill option"): the
+// Planning Manager any session; a planner the session that is editing a board
+// the planner may WRITE (the stale "in use by X" on their own board). Never
+// one's own session; Management (view only) none.
+function lsCanKill(row) {
+    if (!row || row.sid === mySid) return false;
+    if (canManageUsers.value) return true;
+    const u = currentUser.value || authUser.value;
+    if (!u || (u.role || authUser.value?.role) === 'Management' || row.boardUnit == null) return false;
+    const b = boards.value.find(x => String(x.unitId) === String(row.boardUnit));
+    return !!b && boardAccessOf(u, b.id) === 'write';
+}
+const lsAnyKill = computed(() => lsRows.value.some(lsCanKill));
+
 async function lsKill(row) {
-    if (!canManageUsers.value) return;
+    if (!lsCanKill(row)) return;
     const who = row.name || row.username;
     if (!confirm(`End the login session of "${who}"?\n\nThey are signed out within ~25s and any board lock they hold is released immediately.`)) return;
     try {
@@ -22136,7 +22151,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             <tr>
                                 <th>User</th><th>Role</th><th>Login</th><th>Last seen</th>
                                 <th>Board editing</th>
-                                <th v-if="canManageUsers"></th>
+                                <th v-if="lsAnyKill"></th>
                             </tr>
                         </thead>
                         <tbody>
@@ -22154,9 +22169,9 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                     <span v-if="s.boardUnit != null" class="ls-lock">🔒 {{ lsBoardName(s.boardUnit) }}</span>
                                     <span v-else class="ls-dim">—</span>
                                 </td>
-                                <td v-if="canManageUsers">
+                                <td v-if="lsAnyKill">
                                     <button
-                                        v-if="s.sid !== mySid"
+                                        v-if="lsCanKill(s)"
                                         class="ls-kill"
                                         title="Sign this user out and release their board lock"
                                         @click="lsKill(s)"
@@ -22166,7 +22181,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         </tbody>
                     </table>
                     <div class="st-hint">
-                        List updates every ~25s per user · <b>Kill</b> (Planning Manager only) signs the user out
+                        List updates every ~25s per user · <b>Kill</b> (Planning Manager: any session · a planner: the session editing a board they may write) signs the user out
                         and releases their board lock instantly — use it when a board shows
                         "in use by X" but X actually left
                     </div>
