@@ -38,7 +38,8 @@ import { groupOffBoard, poolOffBoard, capToList, spillDone } from './findOffBoar
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
 import { sahOfDays, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
 import { sameBarState, editedSince, keepEditsPending } from './savePending.mjs';
-import { savedStripId, splitUnsavedEntries } from './stripRef.mjs';
+import { savedStripId, splitUnsavedEntries, isSessionStripId } from './stripRef.mjs';
+import { spillSurplus } from './prodSpill.mjs';
 import { splitByDelivery, mergeSameSource } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
 import {
@@ -15436,14 +15437,24 @@ async function spSave() {
     if (!changed.length && !spComplete.value) { toast('কোনো দিনের Prod qty বদলায়নি', 'warn'); return; }
     if (changed.length) {
         const store = loadProdStore();
-        for (const r of changed) (store[r.stripId] ||= {})[r.d] = Math.max(0, Number(r.prodQty) || 0);
+        // a figure beyond what its strip still has to make goes to the order's
+        // other strips on that line (prodSpill.mjs — 2627G-S145)
+        const planOf = new Map(changed.map(r => [`${r.stripId}|${r.d}`, r.planQ]));
+        const spill = spillSurplus({
+            entries : changed.map(r => ({ stripId : r.stripId, d : r.d, qty : Math.max(0, Number(r.prodQty) || 0) })),
+            strips  : Object.values(heads).filter(h => s.eventStore.getById(h.evId) && !isSessionStripId(h.evId)).map(h => ({
+                id : h.evId, qty : h.orderQty, lineKey : h.lineKey, hold : isHoldId(h.lineKey), start : +s.eventStore.getById(h.evId).startDate })),
+            store
+        });
+        const saveRows = spill.rows.map(x => ({ stripId : x.stripId, d : x.d, prodQty : x.qty, planQ : planOf.get(`${x.stripId}|${x.d}`) || 0 }));
+        for (const r of saveRows) (store[r.stripId] ||= {})[r.d] = r.prodQty;
         localStorage.setItem('mbm-prod-updates', JSON.stringify(store));
         // the day's plan figure goes to the DB with the entry (day_plan_qty)
         // — known here at once: the curve lag judges the day against it
         for (const r of changed) if (r.planQ > 0 && !(Number(savedPlanStore[r.stripId]?.[r.d]) > 0)) (savedPlanStore[r.stripId] ||= {})[r.d] = r.planQ;
         pushUndo(s, `production update ${head.order}`);
         applyProdUpdates(s);
-        const payload = changed.map(r => {
+        const payload = saveRows.map(r => {
             const h = heads[r.stripId];
             return {
                 eventId : h.dbId, eventRef : h.evId, unit : h.unit, floor : h.floor, line : h.line,
@@ -15454,6 +15465,10 @@ async function spSave() {
         try {
             const res = await saveProdUpdatesDb(payload);
             toast(`Production saved — ${res.saved} day(s) of ${head.order} on ${spSelLine.value?.line || head.line} (day_production_update_plan), strip updated`, 'ok');
+            if (spill.moved.length) {
+                const q = spill.moved.reduce((t, m) => t + m.qty, 0);
+                toast(`${fmtQty(q)} pcs ছিল ওই strip-এর বাকি qty-র বেশি — ${head.order}-এর এই line-এর অন্য strip-এ ধরা হয়েছে (${fmtQty(q)} pcs beyond that strip went to the order's other strip on the line)`, 'ok');
+            }
         }
         catch (e) { toast(`DB save failed (${e.message}) — saved locally only`, 'warn'); }
         // production saved → a strip with nothing left to make leaves the
