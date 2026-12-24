@@ -201,6 +201,9 @@ function refreshUnsavedState() {
 function prodNeedsSavedBoard(s) {
     if (!s) return false;                       // no board open: other boards' saved strips
     const n = collectPendingChanges(s).length;
+    // the Save button shows this very count — never grey while this message
+    // says the board holds unsaved changes (planner, 2026-12-24)
+    unsavedCount.value = n;
     if (!n) return false;
     toast(`⚠ Board-এ ${n} টা strip / change এখনো Save হয়নি — আগে plan Save করুন, তারপর production update দিন (${n} unsaved change(s): Save the plan first)`, 'warn');
     return true;
@@ -11389,6 +11392,14 @@ function replaceProjectionsWithConfirms(s, { complete = false, onlyComplete = fa
             delete raw.confirmMismatch;
             const c = items[0].g;
             const { eventCode } = codeFor(c);
+            // ALREADY SWAPPED AND SAVED (planner, 2026-12-24: "after Save, a
+            // reload shows unsaved changes again"): a strip swapped in place
+            // keeps its 'ev-proj:' code, so it loads as a projection and is
+            // swapped here on every load. When its saved row already stands
+            // for this very confirm row with this quantity, the swap changes
+            // nothing in the DB — it is no unsaved change.
+            const savedSwap = raw.swapAnchor != null && Number(raw.swapAnchor) === Number(c.dbId)
+                && Math.round(Number(raw.qty) || 0) === Math.round(Number(items[0].qty) || 0);
             raw.fullOrderQty = fullOrderQty || undefined;
             raw.baseQty      = items[0].qty;              // this piece's confirmed quantity
             raw.orderType = 'confirm';
@@ -11418,7 +11429,7 @@ function replaceProjectionsWithConfirms(s, { complete = false, onlyComplete = fa
             delete raw.sopMode;
             raw.userPinned = true;
             ev.set('name', `${raw.buyer} | ${raw.mbmOrder || raw.po}`);
-            pendingSwapIds.add(String(ev.id));
+            if (!savedSwap) pendingSwapIds.add(String(ev.id));
             layItemsAfter(ev, items, fullOrderQty);
             n++;
         });
@@ -14320,6 +14331,17 @@ function repairPeakRateCut(s, ev, lid, made, dayRec) {
 // the followers right away, while the planner is looking.
 // cut:false (board load) = annotate only: made / progress on the bar, no
 // start or end changes — a reload shows the saved plan exactly
+// A production entry shortens its strip (and may push the strips behind it).
+// That is the production update's doing, not a change of the planner: the
+// baseline follows it, exactly as it does for the cut applied when a board
+// loads — so a saved production figure never leaves the board "unsaved" and
+// never blocks the next production entry (planner, 2026-12-24, GSL-251384:
+// "1 unsaved change — save the plan first" with the Save button grey). The
+// next Save still writes those positions (derivedUnsavedIds).
+function applyProdAbsorbed(s) {
+    try { withAutoAbsorb(s, () => applyProdUpdates(s)); }
+    finally { scheduleUnsavedRefresh(); }
+}
 function applyProdUpdates(s, { push = true, cut = true } = {}) {
     if (!s) return;
     // up to yesterday — today's production never touches a strip (boardProdStore)
@@ -15013,7 +15035,7 @@ function saveProdUpdate() {
     localStorage.setItem('mbm-prod-updates', JSON.stringify(store));
     if (s) {
         pushUndo(s, `production update ${puDate.value}`);
-        applyProdUpdates(s);
+        applyProdAbsorbed(s);
         autoCompleteFinished(s).then(() => buildPuRows());
     }
     else {
@@ -15453,7 +15475,7 @@ async function spSave() {
         // — known here at once: the curve lag judges the day against it
         for (const r of changed) if (r.planQ > 0 && !(Number(savedPlanStore[r.stripId]?.[r.d]) > 0)) (savedPlanStore[r.stripId] ||= {})[r.d] = r.planQ;
         pushUndo(s, `production update ${head.order}`);
-        applyProdUpdates(s);
+        applyProdAbsorbed(s);
         const payload = saveRows.map(r => {
             const h = heads[r.stripId];
             return {
