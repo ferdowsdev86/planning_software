@@ -330,6 +330,8 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
     // clamp stale group quantities left over from before groups were persisted
     // (split strips keep their smaller planned quantity untouched)
     const noteGroup = parseEventNotes(e.notes);
+    // an order figure read from saved notes / mirrored rows, held to the ERP order quantity when the server sent it
+    const capNow = v => (v != null && Number(e.order_qty_now) > 0 ? Math.min(Number(v), Number(e.order_qty_now)) : v);
     // Plan qty (+3%): bars saved before the rule carry the ERP qty — apply it
     // once on load; bars saved with the rule (notes.pq3) already hold it
     let baseQty = Number(noteGroup.baseQty) > 0 ? Number(noteGroup.baseQty) : null;
@@ -378,8 +380,10 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
         // parked by hand → the Holding Row's lower lane
         holdManual : !!noteGroup.holdManual,
         // whole-order quantity of a colour piece (all colour groups together)
-        fullOrderQty : Number(noteGroup.fullOrderQty) > 0 ? Number(noteGroup.fullOrderQty)
-            : (orderId && Number(e.order_total_qty) > 0 ? Number(e.order_total_qty) : undefined),
+        // …never more than the ERP order holds now (orderCeiling.mjs: rows of
+        // deleted POs made the saved figure 13,508 for an order of 6,754)
+        fullOrderQty : capNow(Number(noteGroup.fullOrderQty) > 0 ? Number(noteGroup.fullOrderQty)
+            : (orderId && Number(e.order_total_qty) > 0 ? Number(e.order_total_qty) : undefined)),
         id       : projId || orderRowId(orderId),
         buyer    : e.buyer_name || projBuyer || (projId ? 'Projection' : ''),
         style    : e.style_no || '',
@@ -443,7 +447,14 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
         // the whole order's quantity in planning_orders NOW (every confirm PO
         // of the order code) — the saved fullOrderQty above is what it was
         // when the bar was planned; the duplicate check takes the larger
-        orderTotalQty : orderId && Number(e.order_total_qty) > 0 ? Number(e.order_total_qty) : undefined,
+        orderTotalQty : capNow(orderId && Number(e.order_total_qty) > 0 ? Number(e.order_total_qty) : undefined),
+        // the ERP order quantity NOW — the Orders list's Order Qty; the order's
+        // strips never hold more (server orderCeiling.mjs). rowsDead: the
+        // strip stands only on rows whose PO left the ERP (it gives first);
+        // orderElse: plan pieces of the order on living strips of other boards
+        orderQtyNow : Number(e.order_qty_now) > 0 ? Number(e.order_qty_now) : undefined,
+        rowsDead    : !!e.rows_dead,
+        orderElse   : Number(e.order_else) > 0 ? Number(e.order_else) : undefined,
         // ERP pieces of this MBM order that its GSL order's strips carry
         // (server osTwin.mjs) — the MBM strips may not hold them as well
         osTakenOrder : orderId && Number(e.os_taken_order) > 0 ? Number(e.os_taken_order) : undefined,

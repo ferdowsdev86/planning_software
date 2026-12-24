@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planDedupe, uncoveredRows, dupTol } from './dedupeService.mjs';
+import { planDedupe, uncoveredRows, dupTol, applyCeiling } from './dedupeService.mjs';
 
 const d = s => new Date(s).getTime();
 
@@ -144,4 +144,27 @@ test('order mode: the cut-down bar keeps the rows no other bar holds — when th
     assert.equal(uncoveredRows({ idList, others, rowQty, base : 1000 }).apply, false);
     assert.deepEqual(uncoveredRows({ idList, others, base : 318 }), { ids : [37235805], apply : true });
     assert.equal(uncoveredRows({ idList, others : [], base : 5080 }).apply, false);
+});
+
+test('27SPJCP024: rows of deleted POs carry nothing — the order comes down to the list\'s Order Qty', () => {
+    // order 6,754 (plan 6,957); the MBM board held 13,913: a merged strip still
+    // standing on three rows whose PO the ERP had deleted (cap 0), a top-up and
+    // the two group strips of the re-created POs
+    const d = Date.parse;
+    const bars = [
+        { key : '51586', qty : 2823, start : d('2027-01-19'), rows : [{ id : 644, qty : 3612 }] },
+        { key : '50152', qty : 207,  start : d('2027-01-21'), rows : [{ id : 645, qty : 201 }] },
+        { key : '50158', qty : 3927, start : d('2027-01-25'), rows : [{ id : 644, qty : 3612 }, { id : 643, qty : 201 }] },
+        { key : '12943', qty : 6956, start : d('2027-01-26'), rows : [{ id : 468, qty : 3612, cap : 0 }, { id : 642, qty : 2740 }, { id : 669, qty : 201, cap : 0 }, { id : 668, qty : 201, cap : 0 }] }
+    ];
+    const need = 6957;
+    const p = planDedupe({ need, bars });
+    const c = applyCeiling({ need, bars, changes : p.changes });
+    assert.deepEqual(c.changes, [{ key : '12943', qty : 2822, rows : [642] }, { key : '50158', qty : 1105, rows : [644, 643] }]);
+    assert.equal(2823 + 207 + 1105 + 2822, 6957);
+    // CEIL's Holding Row: three strips on dead rows only, the order is planned on MBM — nothing of it is left for them
+    const deadBars = [{ key : 'a', qty : 3927, hold : true, stale : true, start : 3 }, { key : 'b', qty : 207, hold : true, stale : true, start : 2 }, { key : 'c', qty : 207, hold : true, stale : true, start : 1 }];
+    assert.deepEqual(applyCeiling({ need : 0, bars : deadBars }).changes.map(x => x.qty), [0, 0, 0]);
+    // the same strips while the order has no living strip anywhere keep the order's quantity
+    assert.deepEqual(applyCeiling({ need : 6957, bars : deadBars }).changes, []);
 });

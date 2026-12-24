@@ -25,6 +25,7 @@ import { MR_BOARD_UNITS, mrSourceOkSql, mrSourceOkRow, LIST_ORDER_TYPES, listTyp
 import { osPlannedByPo, takeFromMrRows } from './osTwin.mjs';
 import { listCeilingOf, isGslCode } from './listCeiling.mjs';
 import { scopeToList } from './osListScope.mjs';
+import { orderCeilings, topUpGap } from './orderCeiling.mjs';
 
 const {
     DB_HOST = '10.135.50.27',
@@ -513,6 +514,53 @@ async function attachListCeiling(events, boardUnit = null) {
     }
 }
 
+// The ERP order quantity behind every bar (orderCeiling.mjs): e.order_qty_now
+// (the Orders list's Order Qty), e.rows_dead on a bar that stands only on rows
+// whose PO left the ERP, e.order_else = plan pieces of the order on living
+// strips of the other boards, and `dead` on the dead rows of e.group_row_qty.
+// A row is dead the way the hygiene reads it: cancelled, or no longer
+// refreshed by the sync (synced_at an hour behind the newest).
+async function attachOrderCeiling(staying, events) {
+    const noteOf = e => { try { return JSON.parse(e.notes || '{}') || {}; } catch { return {}; } };
+    const codeOf = e => String(e.order_code || (String(e.event_code || '').startsWith('ev-proj:') ? String(e.event_code).slice(8).replace(/-\d{1,2}$/, '') : '')).trim();
+    const rowsOf = e => { const n = noteOf(e); return [...new Set([e.planning_order_id, ...(Array.isArray(n.idList) ? n.idList : [])].map(Number).filter(i => i > 0))]; };
+    const codes = [...new Set(staying.map(codeOf).filter(c => c && !isGslCode(c)))];
+    if (!codes.length) return;
+    const [hdr] = await pool.query(`SELECT order_code, MAX(order_qty) AS q FROM \`${ERP_DB}\`.mr_order_entry WHERE order_code IN (?) GROUP BY order_code`, [codes]);
+    const orderQty = new Map(hdr.filter(h => Number(h.q) > 0).map(h => [String(h.order_code), Number(h.q)]));
+    if (!orderQty.size) return;
+    const [all] = await pool.query(
+        `SELECT e.id, e.planning_order_id, e.notes, e.planned_quantity, o.order_code, COALESCE(o.prod_unit, o.unit_id) AS pu
+           FROM planning_events e JOIN planning_orders o ON o.id = e.planning_order_id
+          WHERE o.order_code IN (?) AND e.production_stage = 'sewing' AND e.event_status NOT IN ('cancelled', 'completed')`, [[...orderQty.keys()]]);
+    const hereIds = new Set(staying.map(e => Number(e.id)));
+    const mineIds = new Set(events.map(e => Number(e.id)));
+    const strips = all.map(e => ({ id : Number(e.id), code : String(e.order_code), rows : rowsOf(e), qty : Number(e.planned_quantity) || 0,
+        here : hereIds.has(Number(e.id)), board : !mineIds.has(Number(e.id)) && isBoardUnit(e.pu) }));
+    const known = new Set(strips.map(s => s.id));
+    for (const e of staying) {
+        if (!known.has(Number(e.id))) strips.push({ id : Number(e.id), code : codeOf(e), rows : rowsOf(e), qty : Number(e.planned_quantity) || 0, here : true, board : true });
+    }
+    const rowIds = [...new Set(strips.flatMap(s => s.rows))];
+    const [deadRows] = rowIds.length
+        ? await pool.query(
+            `SELECT id FROM planning_orders
+              WHERE id IN (?) AND erp_po_id REGEXP '^[0-9]+$'
+                AND (planning_status = 'cancelled'
+                     OR (synced_at IS NOT NULL AND synced_at < (SELECT MAX(x.synced_at) FROM planning_orders x) - INTERVAL 1 HOUR))`, [rowIds])
+        : [[]];
+    const dead = new Set(deadRows.map(r => Number(r.id)));
+    const caps = orderCeilings({ strips, orderQty, dead });
+    for (const e of staying) {
+        const c = caps.get(Number(e.id));
+        if (!c) continue;
+        e.order_qty_now = c.orderQty;
+        e.order_else    = c.elsewhere;
+        if (c.dead) e.rows_dead = true;
+        if (Array.isArray(e.group_row_qty) && dead.size) e.group_row_qty = e.group_row_qty.map(r => (dead.has(Number(r.id)) ? { ...r, dead : 1 } : r));
+    }
+}
+
 // A confirm bar stands for PO rows (its anchor row, or the rows of its colour
 // group in notes.idList); several bars — the pieces of a split order — share
 // one anchor. Every bar gets the quantity those rows hold NOW (group_qty, ERP
@@ -901,6 +949,8 @@ app.get(`${BASE}/projects/:id/scheduler-data`, async (req, res) => {
             catch (e) { console.warn(`[scheduler-data] projection totals skipped: ${e.message}`); }
             try { await attachListCeiling(staying, effUnit); }
             catch (e) { console.warn(`[scheduler-data] list ceiling skipped: ${e.message}`); }
+            try { await attachOrderCeiling(staying, events); }
+            catch (e) { console.warn(`[scheduler-data] order ceiling skipped: ${e.message}`); }
         }
 
         // ERP labels for the bars on this board (Item / Buyer colour modes)
@@ -3071,6 +3121,9 @@ async function topUpOrderGaps(conn) {
            FROM planning_orders po
           WHERE po.erp_po_id IS NOT NULL AND po.erp_po_id NOT LIKE 'proj-%'
             AND po.planning_status NOT IN ('completed', 'cancelled')
+            /* a row whose PO left the ERP (the sync no longer refreshes it) holds nothing to plan */
+            AND NOT (po.erp_po_id REGEXP '^[0-9]+$' AND po.synced_at IS NOT NULL
+                     AND po.synced_at < (SELECT MAX(x.synced_at) FROM planning_orders x) - INTERVAL 1 HOUR)
           GROUP BY po.order_code`);
     // the top-up bars still PARKED on the Holding Row do not count as plan:
     // counted, the very gap they fill reads closed and the next run cancels
@@ -3081,10 +3134,16 @@ async function topUpOrderGaps(conn) {
                 SUM((SELECT COALESCE(SUM(d.prod_qty), 0) FROM day_production_update_plan d WHERE d.event_id = e.id)) AS madeQty
            FROM planning_events e
            JOIN planning_orders po ON po.id = e.planning_order_id
-           JOIN planning_assignments a ON a.event_id = e.id
-           JOIN planning_resources r ON r.id = a.resource_id
-          WHERE e.event_status != 'cancelled'
-            AND NOT (e.event_code LIKE '%-SEW-TOPUP' AND r.resource_code LIKE 'HOLD-%')
+           LEFT JOIN planning_assignments a ON a.event_id = e.id
+           LEFT JOIN planning_resources r ON r.id = a.resource_id
+          /* EVERY live strip counts, the Holding Row's too: a strip the board
+             saved there has NO assignment row, and the inner joins that stood
+             here left all of them out — whatever was parked read as "on no
+             bar" and came back a second time as a top-up (27H1LEV052,
+             2026-12-24: 6,973 parked + a 7,615-pc top-up for an order of
+             10,719; 42 live orders stood over their quantity) */
+          WHERE e.event_status != 'cancelled' AND e.production_stage = 'sewing'
+            AND NOT (e.event_code LIKE '%-SEW-TOPUP' AND (r.id IS NULL OR r.resource_code LIKE 'HOLD-%'))
           GROUP BY po.order_code`);
     const barOf = new Map(bars.map(b => [b.order_code, b]));
     const short = rows
@@ -3094,6 +3153,14 @@ async function topUpOrderGaps(conn) {
         .filter(r => r.gap0 >= FLOOR)
         .slice(0, CAP * 3);
     if (!short.length) return { topped : 0, toppedQty : 0 };
+    // never above the ERP order quantity (the Orders list's Order Qty)
+    const erpQty = new Map();
+    try {
+        const [hdr] = await conn.query(`SELECT order_code, MAX(order_qty) AS q FROM \`${ERP_DB}\`.mr_order_entry WHERE order_code IN (?) GROUP BY order_code`,
+            [short.slice(0, CAP).map(o => o.order_code)]);
+        for (const h of hdr) if (Number(h.q) > 0) erpQty.set(String(h.order_code), Number(h.q));
+    }
+    catch (e) { console.warn(`[order-status] top-up: ERP order quantities skipped — ${e.message}`); }
     let topped = 0, toppedQty = 0;
     for (const o of short.slice(0, CAP)) {
       try {
@@ -3109,7 +3176,7 @@ async function topUpOrderGaps(conn) {
         }
         catch { /* no output data — the bars alone decide */ }
         const offBoardSewn = Math.max(0, rawSewn - (Number(o.bar.madeQty) || 0));
-        const gap = Math.round(Number(o.planQty) - Number(o.bar.barQty) - offBoardSewn);
+        const gap = topUpGap({ rowsPlan : Number(o.planQty), orderQty : erpQty.get(String(o.order_code)) ?? null, barQty : Number(o.bar.barQty), offBoardSewn });
         // the row the top-up anchors on: the largest row with no live bar of
         // its own, else the largest row
         const [anch] = await conn.query(
@@ -3127,7 +3194,8 @@ async function topUpOrderGaps(conn) {
               LEFT JOIN planning_assignments a ON a.event_id = e.id
               LEFT JOIN planning_resources r ON r.id = a.resource_id
              WHERE e.event_code = ? AND e.event_status != 'cancelled' LIMIT 1`, [code]);
-        if (ex && !String(ex.resource_code || '').startsWith('HOLD-')) continue;   // the planner took it to a line
+        // (no assignment row = saved by the board on the Holding Row)
+        if (ex && ex.resource_code && !String(ex.resource_code).startsWith('HOLD-')) continue;   // the planner took it to a line
         if (gap < FLOOR) {
             // the gap closed (bars placed / output caught up): a top-up still
             // parked on the Holding Row goes again
@@ -3184,6 +3252,9 @@ async function strandedConfirmRows(conn) {
            FROM planning_orders po
           WHERE po.planning_status = 'unplanned'
             AND po.erp_po_id IS NOT NULL AND po.erp_po_id NOT LIKE 'proj-%'
+            /* a row whose PO left the ERP is never put back on the board (27SPJCP024: a rest strip for a PO deleted on 27/11) */
+            AND NOT (po.erp_po_id REGEXP '^[0-9]+$' AND po.synced_at IS NOT NULL
+                     AND po.synced_at < (SELECT MAX(x.synced_at) FROM planning_orders x) - INTERVAL 1 HOUR)
             AND NOT EXISTS (SELECT 1 FROM planning_events e
                              WHERE e.planning_order_id = po.id AND e.event_status != 'cancelled')
             AND EXISTS (SELECT 1 FROM planning_events e2

@@ -10462,7 +10462,9 @@ function barRowsOf(raw) {
     }
     // a row's pieces handed to the GSL order are not this bar's to hold (cap)
     const os = new Map((Array.isArray(raw.rowQty) ? raw.rowQty : []).filter(r => Number(r?.os) > 0).map(r => [Number(r.id), Number(r.os)]));
-    const rows = ids.filter(i => q.has(i)).map(i => ({ id : i, qty : q.get(i), ...(os.has(i) ? { cap : Math.max(0, q.get(i) - os.get(i)) } : {}) }));
+    // …and a row whose PO left the ERP carries nothing (orderCeiling.mjs, 27SPJCP024)
+    const dead = new Set((Array.isArray(raw.rowQty) ? raw.rowQty : []).filter(r => r?.dead).map(r => Number(r.id)));
+    const rows = ids.filter(i => q.has(i)).map(i => ({ id : i, qty : q.get(i), ...(dead.has(i) ? { cap : 0 } : os.has(i) ? { cap : Math.max(0, q.get(i) - os.get(i)) } : {}) }));
     return { ids, rows : rows.length && rows.length === ids.length ? rows : [] };
 }
 function dedupeConfirmBars(s) {
@@ -10482,7 +10484,10 @@ function dedupeConfirmBars(s) {
         const lid = lineIdOf(s, ev, idx);
         if (!lid) continue;
         let g = groups.get(code);
-        if (!g) { g = { code : String(raw.mbmOrder).trim(), total : 0, os : 0, list : null, listGsl : 0, bars : [] }; groups.set(code, g); }
+        if (!g) { g = { code : String(raw.mbmOrder).trim(), total : 0, os : 0, list : null, listGsl : 0, now : 0, other : 0, bars : [] }; groups.set(code, g); }
+        // the ERP order quantity now and what the order's living strips hold on other boards
+        g.now   = Math.max(g.now, Number(raw.orderQtyNow) || 0);
+        g.other = Math.max(g.other, Number(raw.orderElse) || 0);
         g.os = Math.max(g.os, Number(raw.osTakenOrder) || 0);
         if (raw.listQty != null) { g.list = Math.max(g.list ?? 0, Number(raw.listQty) || 0); g.listGsl = Math.max(g.listGsl, Number(raw.listGsl) || 0); }
         // the order's quantity: the confirm rows behind its bars (NOW), what a
@@ -10502,9 +10507,15 @@ function dedupeConfirmBars(s) {
     }
     const factor = planQtyOf(1000) / 1000;
     const todo = [];
-    const asInput = b => ({ key : String(b.ev.id), qty : Number(b.raw.qty) || 0, hold : b.hold, fixed : b.fixed, past : b.past, stale : !!b.raw.osDead, min : b.min, start : +b.ev.startDate, rows : b.proj ? [] : b.rows });
+    const asInput = b => ({ key : String(b.ev.id), qty : Number(b.raw.qty) || 0, hold : b.hold, fixed : b.fixed, past : b.past, stale : !!b.raw.osDead || !!b.raw.rowsDead, min : b.min, start : +b.ev.startDate, rows : b.proj ? [] : b.rows });
     for (const g of groups.values()) {
         const conf = g.bars.filter(b => !b.proj), proj = g.bars.filter(b => b.proj);
+        // THE ORDER'S QUANTITY IS THE ORDERS LIST'S ORDER QTY — what the ERP
+        // order holds now — whenever the server knows it, never the sum of
+        // mirrored rows or a figure saved with a strip (planner, 2026-12-24,
+        // 27SPJCP024: rows of POs the ERP had deleted and created again made
+        // the order read 13,508 instead of 6,754, and the board held 13,913)
+        if (g.now > 0) g.total = g.now;
         // a lone projection piece with no order figure: its own planned order quantity
         if (!(g.total > 0) && proj.length === 1 && !conf.length) g.total = Number(proj[0].raw.orderQty) || 0;
         // …less what the order's GSL strips carry of it (26FAJCP050: 9,784,
@@ -10527,11 +10538,28 @@ function dedupeConfirmBars(s) {
         let excess = (planC?.excess || 0) + (planP?.excess || 0);
         // …and never more than the Orders list shows of the order (planner,
         // 2026-12-05, 26FAJCP050: list 6,552, board 9,784)
-        if (g.list != null) {
-            const cap = applyCeiling({ need : planQtyOf(Math.max(0, g.list - g.listGsl)), factor, bars : g.bars.map(asInput), changes });
+        // …nor more than the ERP order quantity, projection and confirm strips together
+        const ceilings = [];
+        if (g.list != null) ceilings.push(planQtyOf(Math.max(0, g.list - g.listGsl)));
+        if (g.now > 0)      ceilings.push(planQtyOf(Math.max(0, g.now - g.os)));
+        if (ceilings.length) {
+            const cap = applyCeiling({ need : Math.min(...ceilings), factor, bars : g.bars.map(asInput), changes });
             changes = cap.changes;
             excess += cap.excess;
             left = cap.left;
+        }
+        // …and the strips that stand only on rows of deleted POs keep what the
+        // order's living strips — here and on the other boards — leave of it
+        // (27SPJCP024: three such strips on CEIL's Holding Row, the order
+        // itself planned on MBM). A living strip is never cut for another board.
+        const deadBars = g.now > 0 ? g.bars.filter(b => b.raw.rowsDead) : [];
+        if (deadBars.length) {
+            const qtyNow = b => { const c = changes.find(x => String(x.key) === String(b.ev.id)); return c ? c.qty : (Number(b.raw.qty) || 0); };
+            const living = g.bars.filter(b => !b.raw.rowsDead).reduce((t, b) => t + qtyNow(b), 0);
+            const cap = applyCeiling({ need : Math.max(0, planQtyOf(Math.max(0, g.now - g.os)) - g.other - living), factor, bars : deadBars.map(asInput), changes });
+            changes = cap.changes;
+            excess += cap.excess;
+            left += cap.left;
         }
         if (excess > 0 || left > 0) {
             (out.detail ||= []).push({ order : g.code, mode : [planC?.mode, planP?.mode].filter(Boolean).join('+'), total, have : g.bars.reduce((t, b) => t + (Number(b.raw.qty) || 0), 0), excess, left,
