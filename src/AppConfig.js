@@ -1870,7 +1870,7 @@ export function splitBar(scheduler, rec, { dur1 = null, qty2 = null }) {
         // 7,924-pc piece copied the parent's madeBase 6,576 and production
         // anchor, so it counted as 6,576 sewn, got cut to one day, showed
         // "remaining 1,348" and a schedule of 272 + 7,652 pcs in one day)
-        made : 0, erpMade : 0, erpAhead : 0, madeBase : 0, origStart : undefined,
+        made : 0, erpMade : 0, erpAhead : 0, erpSeen : 0, erpSeenAhead : 0, madeBase : 0, origStart : undefined,
         _cutStart : undefined, _cutMade : undefined, _lcBase : undefined, _prodCut : undefined,
         lcT : undefined, lcLag : undefined, fc : undefined, actDays : undefined, forecastLate : undefined,
         eventCode : strip2Code,
@@ -3991,6 +3991,19 @@ function renderTip4(e, r, { detail, poSummary, pending = false }) {
           ${r.erpFlag ? R('ERP check', `<b style="color:#c62828">${enc(r.erpFlag)}</b> <span class="t4dim">— the ERP sync no longer finds this order as a plannable order; the bar stays until you remove it or run Auto plan</span>`) : ''}
           ${r.parked && r.holdReason ? R('Holding Row', `<b style="color:#b45309" title="the Auto plan parked this order here instead of planning it late — split it, subcontract, or agree a new delivery, then plan it by hand">⏸ ${enc(r.holdReason)}</b>`, 't4-full') : ''}
           ${R('SMV / Eff', `${enc(String(smv))}${r.smvMissing ? ' <span class="t4dim" title="ERP has no SMV for this style — placeholder; right-click → Recalculate duration to enter the real SMV">(est.)</span>' : (Number(r.smvManual) > 0 ? ' <span class="t4dim">(entered)</span>' : '')} / ${enc(String(eff ?? '—'))}`)}
+          ${(() => {
+              // CM per piece from the ERP order info (pre-costing) — the figure
+              // the Orders list and the Cost-Benefit report use; a GSL order:
+              // its own row first. Strip CM = CM × the strip's plan quantity.
+              let cm = 0;
+              for (const code of [r.mbmOrder, mbmOrderNo(r.po, r.mbmOrder), barOrderNo(r)]) {
+                  cm = Number(erpOrderInfo[String(code || '').trim()]?.cm) || 0;
+                  if (cm > 0) break;
+              }
+              if (!(cm > 0)) return R('CM / Pc', '<span class="t4dim" title="the ERP has no CM (pre-costing) for this order">—</span>');
+              const total = Math.round(cm * (Number(r.qty) || 0));
+              return R('CM / Pc', `<b>$ ${enc(cm.toFixed(2))}</b>${total > 0 ? ` <span class="t4dim" title="CM × this strip's plan qty">· strip $ ${enc(fmtQty(total))}</span>` : ''}`);
+          })()}
           ${stage !== 'Sew' ? R('Stage', enc(stage)) : ''}
         </div>
         ${(() => {
@@ -4018,7 +4031,11 @@ function renderTip4(e, r, { detail, poSummary, pending = false }) {
             // erpAhead: the ERP shows sewing for a strip that is not due yet
             const ahead = run ? 0 : Math.max(0, Number(r.erpAhead) || 0);
             const made = run ? run.made : (Number(r.made) || 0) + ahead;
-            if (!(made > 0)) return '';
+            // ERP output is information only (2026-12-20): shown, never
+            // deducted — the strip changes when production is updated by hand
+            const seen = run ? 0 : (Number(r.erpSeen) || 0) + (Number(r.erpSeenAhead) || 0);
+            const seenRow = seen > 0 ? R('ERP output', `<span class="t4dim" title="actual sewing output of the ERP (Daily Production, sewing out) for this strip's PO rows — information only: the strip is NOT shortened by it. Update production by hand (Daily production update / Sync ERP now) to take it off the strip">ERP shows <b>${enc(fmtQty(seen))}</b> more sewn than entered — not deducted (update production to apply)</span>`, 't4-full') : '';
+            if (!(made > 0)) return seenRow;
             const plan = run ? run.plan : (Number(r.qty) || 0);
             const left = run ? run.left : Math.max(0, plan - made);
             const erp  = run ? run.erp : (Number(r.erpMade) || 0) + ahead;
@@ -4028,7 +4045,7 @@ function renderTip4(e, r, { detail, poSummary, pending = false }) {
                     `<span class="t4-done" title="quantity produced (production update / ERP)${run ? ' — all bars of the consolidated run' : ''}">✔ Done <b>${enc(fmtQty(made))}</b>${erp > 0 ? ` <span class="t4dim" title="actual sewing output of the ERP (Daily Production, sewing out) for this bar's PO — not entered on the board">· ERP ${enc(fmtQty(erp))}</span>` : ''}</span>` +
                     `<span class="t4-left${left <= 0 ? ' t4-left-zero' : ''}" title="quantity still to be sewn — the bar now stands for this">⏳ Remaining <b>${enc(fmtQty(left))}</b></span>` +
                     `<span class="t4-bar" title="${pct}% of plan qty made"><i style="width:${pct}%"></i></span><span class="t4-pct">${pct}%</span>` +
-                `</span>`, 't4-full t4-prodrow');
+                `</span>`, 't4-full t4-prodrow') + seenRow;
         })()}
         ${(() => {
             // Daily progress + actual-based forecast (forecastService): where
