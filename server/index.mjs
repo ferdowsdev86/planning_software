@@ -1078,6 +1078,17 @@ function unplannedQuery(unitId, limit, offset, loserCodes = []) {
                                 AND (COALESCE(uoe.is_tba, 0) = 1 OR NOT (COALESCE(uoe.prod_unit, 0) IN (${MR_BOARD_UNITS.join(',')}))))
                        AND NOT EXISTS (SELECT 1 FROM \`${OS_DB}\`.os_orders uos WHERE uos.status = 1
                                         AND (uos.os_order_code = planning_orders.order_code OR uos.mr_order_code = planning_orders.order_code)))`
+        // …nor a GSL row whose order the OS system holds in ANOTHER unit than
+        // the row's (a unit without a board, or another board's): this board's
+        // list holds nothing of it (listCeiling.mjs — ceiling 0), so its strip
+        // was parked on one open and removed as a duplicate on the next
+        // (sandbox GSL-251029, os unit 37, row still under AQL — 2026-12-24)
+        + `
+              AND NOT (planning_orders.erp_po_id LIKE 'os-c-%'
+                       AND EXISTS (SELECT 1 FROM \`${OS_DB}\`.os_orders gos WHERE gos.status = 1 AND gos.os_order_code = planning_orders.order_code)
+                       AND NOT EXISTS (SELECT 1 FROM \`${OS_DB}\`.os_orders gos2 WHERE gos2.status = 1 AND gos2.os_order_code = planning_orders.order_code
+                                        AND (CASE gos2.os_unit_id ${Object.entries(OS_UNIT_MAP).map(([o, u]) => `WHEN ${Number(o)} THEN ${Number(u)}`).join(' ')} ELSE 0 END)
+                                            = COALESCE(planning_orders.prod_unit, planning_orders.unit_id)))`
         + (codes.length ? ` AND (order_code IS NULL OR order_code NOT IN (${codes.map(c => pool.escape(c)).join(',')}))` : '');
     const uf   = (unitId ? 'AND COALESCE(prod_unit, unit_id) = ?' : '') + `\n              ${sf}`;
     const base = unitId ? [unitId] : [];
