@@ -3991,6 +3991,19 @@ function renderTip4(e, r, { detail, poSummary, pending = false }) {
           ${r.erpFlag ? R('ERP check', `<b style="color:#c62828">${enc(r.erpFlag)}</b> <span class="t4dim">— the ERP sync no longer finds this order as a plannable order; the bar stays until you remove it or run Auto plan</span>`) : ''}
           ${r.parked && r.holdReason ? R('Holding Row', `<b style="color:#b45309" title="the Auto plan parked this order here instead of planning it late — split it, subcontract, or agree a new delivery, then plan it by hand">⏸ ${enc(r.holdReason)}</b>`, 't4-full') : ''}
           ${R('SMV / Eff', `${enc(String(smv))}${r.smvMissing ? ' <span class="t4dim" title="ERP has no SMV for this style — placeholder; right-click → Recalculate duration to enter the real SMV">(est.)</span>' : (Number(r.smvManual) > 0 ? ' <span class="t4dim">(entered)</span>' : '')} / ${enc(String(eff ?? '—'))}`)}
+          ${(() => {
+              // CM per piece from the ERP order info (pre-costing) — the figure
+              // the Orders list and the Cost-Benefit report use; a GSL order:
+              // its own row first. Strip CM = CM × the strip's plan quantity.
+              let cm = 0;
+              for (const code of [r.mbmOrder, mbmOrderNo(r.po, r.mbmOrder), barOrderNo(r)]) {
+                  cm = Number(erpOrderInfo[String(code || '').trim()]?.cm) || 0;
+                  if (cm > 0) break;
+              }
+              if (!(cm > 0)) return R('CM / Pc', '<span class="t4dim" title="the ERP has no CM (pre-costing) for this order">—</span>');
+              const total = Math.round(cm * (Number(r.qty) || 0));
+              return R('CM / Pc', `<b>$ ${enc(cm.toFixed(2))}</b>${total > 0 ? ` <span class="t4dim" title="CM × this strip's plan qty">· strip $ ${enc(fmtQty(total))}</span>` : ''}`);
+          })()}
           ${stage !== 'Sew' ? R('Stage', enc(stage)) : ''}
         </div>
         ${(() => {

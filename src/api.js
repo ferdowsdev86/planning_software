@@ -392,6 +392,10 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
         // itself never does, so strip it back off
         mbmOrder : e.order_code || (projId ? projId.slice(5).replace(/-\d{1,2}$/, '') : ((osSnap && osSnap.code) || nameCode || '')),
         eventCode : e.event_code || null,
+        // a strip a confirm order took over in place keeps its 'ev-proj:' code;
+        // the PO row its saved row stands for (never saved from here — the
+        // board uses it to see that the swap is already in the DB)
+        swapAnchor : projId && e.planning_order_id ? Number(e.planning_order_id) : undefined,
         productType : productTypeFor(e.po_number, e.product_category),
         qty, orderQty : orderQty || qty, baseQty : baseQty || undefined, pq3 : true, smv,
         // production already cut off the saved start: explicit (saved by this

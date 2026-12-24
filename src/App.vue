@@ -36,6 +36,10 @@ import { planDedupe, uncoveredRows, applyCeiling } from './dedupeService.mjs';
 import { orderLineRows, lineDayRows, prodBaseRef } from './orderLines.mjs';
 import { groupOffBoard, poolOffBoard, capToList, spillDone } from './findOffBoard.mjs';
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
+import { sahOfDays, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
+import { sameBarState, editedSince, keepEditsPending } from './savePending.mjs';
+import { savedStripId, splitUnsavedEntries, isSessionStripId } from './stripRef.mjs';
+import { spillSurplus } from './prodSpill.mjs';
 import { splitByDelivery, mergeSameSource } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
 import {
@@ -189,6 +193,21 @@ function refreshUnsavedState() {
     const s = getInstance();
     unsavedCount.value = s ? collectPendingChanges(s).length : 0;
 }
+// PRODUCTION NEEDS A SAVED BOARD (planner, 2026-12-22: "while any strip of
+// the board is not saved, production update cannot be given — show a
+// message"): production rows are keyed by the strip's DB row, and a figure
+// entered on an unsaved plan lands on a strip the next load does not have
+// (26H1LEV1034, stripRef.mjs). true = blocked, the message is on screen.
+function prodNeedsSavedBoard(s) {
+    if (!s) return false;                       // no board open: other boards' saved strips
+    const n = collectPendingChanges(s).length;
+    // the Save button shows this very count — never grey while this message
+    // says the board holds unsaved changes (planner, 2026-12-24)
+    unsavedCount.value = n;
+    if (!n) return false;
+    toast(`⚠ Board-এ ${n} টা strip / change এখনো Save হয়নি — আগে plan Save করুন, তারপর production update দিন (${n} unsaved change(s): Save the plan first)`, 'warn');
+    return true;
+}
 function scheduleUnsavedRefresh() {
     clearTimeout(unsavedTimer);
     unsavedTimer = setTimeout(() => prof.time('dirty:refreshUnsavedState', refreshUnsavedState), 250);
@@ -310,8 +329,6 @@ function derivedUnsavedIds(s) {
 // must never show up in the Save dialog. Run the adjustment through this and
 // the baseline follows every bar the adjustment moved — unless the planner
 // had already changed that bar, which stays a change.
-const sameBarState = (a, b) => !!a && !!b && a.line === b.line && a.start === b.start && a.end === b.end
-    && a.qty === b.qty && a.eff === b.eff && a.peff === b.peff && a.lcm === b.lcm;
 function absorbAuto(s, before) {
     if (!s || !boardBaseline || !before) return;
     const after = snapshotBoardState(s);
@@ -622,11 +639,16 @@ async function verifySavedPlan(s) {
         const db = new Map();
         for (const e of data.events || []) { if (e.dbId != null && !e.raw?.stage) db.set(String(e.dbId), e); }
         const missing = [], moved = [], movedRows = [], seen = new Set();
+        // a bar the planner changed AFTER the save was built (the request and
+        // this read-back take seconds) is an unsaved change, not a difference
+        // of the save: it is neither reported nor put back (savePending.mjs)
+        const pending = new Set(collectPendingChanges(s).map(c => String(c.eventId)));
         for (const ev of s.eventStore.records) {
             const raw = ev.data?.raw;
             if (!raw || raw.stage) continue;
             const id = String(ev.id);
             const dbId = ev.data?.dbId != null ? String(ev.data.dbId) : (id.startsWith('db-') ? id.slice(3).split('-')[0] : null);
+            if (pending.has(id)) { if (dbId && id === `db-${dbId}`) seen.add(dbId); continue; }
             const row = dbId ? db.get(dbId) : null;
             if (!row) { missing.push(`${ev.name} ${raw.qty} (${id})`); continue; }
             seen.add(dbId);
@@ -636,7 +658,7 @@ async function verifySavedPlan(s) {
                 movedRows.push({ id, start : ds, end : de, line : row.resourceId || null });
             }
         }
-        const extra = [...db.values()].filter(e => !seen.has(String(e.dbId))).map(e => `${e.name} ${e.raw?.qty} (db-${e.dbId})`);
+        const extra = [...db.values()].filter(e => !seen.has(String(e.dbId)) && !pending.has(`db-${e.dbId}`)).map(e => `${e.name} ${e.raw?.qty} (db-${e.dbId})`);
         return { missing, moved, movedRows, extra, dbBars : db.size };
     }
     catch (e) { return { error : e.message, missing : [], moved : [], extra : [] }; }
@@ -647,12 +669,14 @@ async function verifySavedPlan(s) {
 function applyStoredPositions(s, rows) {
     if (!s || !Array.isArray(rows) || !rows.length) return 0;
     let n = 0;
+    const done = [];
     beginBoardInteraction(s, 'batch');
     try {
         for (const r of rows) {
             const rec = s.eventStore.getById(r.id);
             if (!rec) continue;
             const raw = rec.data?.raw;
+            done.push(String(rec.id));
             rec.set({ startDate : new Date(r.start), endDate : new Date(r.end), duration : elapsedDays(r.start, r.end) });
             if (raw) { raw.start = new Date(r.start); raw.end = new Date(r.end); }
             if (r.line && lineIdOf(s, rec) !== r.line) assignEventToLine(s, rec, r.line);
@@ -662,7 +686,16 @@ function applyStoredPositions(s, rows) {
     }
     finally { endBoardInteraction(s); }
     invalidateBarsByLine();
-    setBoardBaseline(s);
+    // the baseline follows THESE bars only — taking it anew for the whole
+    // board made whatever the planner changed meanwhile read as saved
+    const now = snapshotBoardState(s);
+    for (const id of done) {
+        if (!now[id]) continue;
+        if (boardBaseline) boardBaseline[id] = now[id];
+        if (boardDbState) boardDbState[id] = now[id];
+    }
+    if (!boardBaseline) setBoardBaseline(s);
+    scheduleUnsavedRefresh();
     try { s.refreshRows?.(); } catch { /* repaint on the next change */ }
     return n;
 }
@@ -7386,8 +7419,23 @@ function lsBoardName(unitId) {
     return b?.name || `Unit ${unitId}`;
 }
 
+// Who may end a session (planner, 2026-12-22: "a user with write permission on
+// the planning board — the planner — has the session kill option"; same day:
+// "Kill on EVERY session, only for those who have write permission on a
+// board"): the Planning Manager, and every user with WRITE access to at
+// least one board, may end any session. Never one's own; Management and
+// users with read access only: none.
+function lsCanKill(row) {
+    if (!row || row.sid === mySid) return false;
+    if (canManageUsers.value) return true;
+    const u = currentUser.value || authUser.value;
+    if (!u || (u.role || authUser.value?.role) === 'Management') return false;
+    return boards.value.some(b => boardAccessOf(u, b.id) === 'write');
+}
+const lsAnyKill = computed(() => lsRows.value.some(lsCanKill));
+
 async function lsKill(row) {
-    if (!canManageUsers.value) return;
+    if (!lsCanKill(row)) return;
     const who = row.name || row.username;
     if (!confirm(`End the login session of "${who}"?\n\nThey are signed out within ~25s and any board lock they hold is released immediately.`)) return;
     try {
@@ -11372,6 +11420,14 @@ function replaceProjectionsWithConfirms(s, { complete = false, onlyComplete = fa
             delete raw.confirmMismatch;
             const c = items[0].g;
             const { eventCode } = codeFor(c);
+            // ALREADY SWAPPED AND SAVED (planner, 2026-12-24: "after Save, a
+            // reload shows unsaved changes again"): a strip swapped in place
+            // keeps its 'ev-proj:' code, so it loads as a projection and is
+            // swapped here on every load. When its saved row already stands
+            // for this very confirm row with this quantity, the swap changes
+            // nothing in the DB — it is no unsaved change.
+            const savedSwap = raw.swapAnchor != null && Number(raw.swapAnchor) === Number(c.dbId)
+                && Math.round(Number(raw.qty) || 0) === Math.round(Number(items[0].qty) || 0);
             raw.fullOrderQty = fullOrderQty || undefined;
             raw.baseQty      = items[0].qty;              // this piece's confirmed quantity
             raw.orderType = 'confirm';
@@ -11401,7 +11457,7 @@ function replaceProjectionsWithConfirms(s, { complete = false, onlyComplete = fa
             delete raw.sopMode;
             raw.userPinned = true;
             ev.set('name', `${raw.buyer} | ${raw.mbmOrder || raw.po}`);
-            pendingSwapIds.add(String(ev.id));
+            if (!savedSwap) pendingSwapIds.add(String(ev.id));
             layItemsAfter(ev, items, fullOrderQty);
             n++;
         });
@@ -12517,9 +12573,10 @@ const dpSummary = computed(() => {
     const buyers  = new Map();
     for (const r of rows) {
         const k = r.buyer || '—';
-        if (!buyers.has(k)) buyers.set(k, { qty : 0, sah : 0 });
+        if (!buyers.has(k)) buyers.set(k, { qty : 0, sah : 0, effW : 0 });
         const b = buyers.get(k);
         b.qty += r.planQty;
+        b.effW += r.planEff * r.planQty;
         b.sah += r.planQty * (Number(r.smv) || 0) / 60;
     }
     // Working days = the board calendar's working days in the report range
@@ -12572,7 +12629,8 @@ const dpSummary = computed(() => {
         lines    : lineGroups.length,
         manpower : lineGroups.reduce((a, g) => a + g.totals.manpower, 0),
         cm       : lineGroups.reduce((a, g) => a + g.totals.totalCm, 0),
-        buyers   : [...buyers.entries()].map(([buyer, b]) => ({ buyer, qty : b.qty, sah : Math.round(b.sah) })).sort((a, b) => b.qty - a.qty),
+        // Avg Eff = the buyer's plan efficiency weighted by plan qty (as Plan Efficiency above)
+        buyers   : [...buyers.entries()].map(([buyer, b]) => ({ buyer, qty : b.qty, sah : Math.round(b.sah), eff : b.qty ? Math.round(b.effW / b.qty) : 0 })).sort((a, b) => b.qty - a.qty),
         floors   : floorRows
     };
 });
@@ -12620,13 +12678,23 @@ const dpLoadCap = computed(() => {
     const rows = dpGroups.value.filter(g => !isHoldId(g.lineId)).flatMap(g => g.rows);
     const effs = lines.map(r => Number(r.data.eff) || 0).filter(e => e > 0);
     const ftyEff = effs.length ? effs.reduce((a, b) => a + b, 0) / effs.length : 0;
+    // Occupied % of a buyer (planner, 2026-12-20: "how many % of the total man
+    // hours is planned for which buyer's orders") = the buyer's Load SAH ÷
+    // Capacity SAH — the buyers add up to Load %
     let loadSah = 0;
+    const buyerLoad = {};
     for (const r of rows) {
         const eff = Number(r.planEff) > 0 ? Number(r.planEff) : (sm.eff || ftyEff || 50);
-        loadSah += (r.planQty * (Number(r.smv) || 0) / 60) / (eff / 100);
+        const h = (r.planQty * (Number(r.smv) || 0) / 60) / (eff / 100);
+        loadSah += h;
+        const k = r.buyer || '—';
+        buyerLoad[k] = (buyerLoad[k] || 0) + h;
     }
     const loadPct = capSah > 0 ? loadSah / capSah * 100 : 0;
+    const occ = {};
+    for (const [k, h] of Object.entries(buyerLoad)) occ[k] = capSah > 0 ? Math.round(h / capSah * 1000) / 10 : null;
     return {
+        occ, occTotal : capSah > 0 ? Math.round(loadPct * 10) / 10 : null,
         unit : dpUnitName.value, to : fmtDdMmYy(to), ftyEff : Math.round(ftyEff * 100) / 100,
         workDays, avgHours : lineDays ? Math.round(lineHours / lineDays * 100) / 100 : 0,
         capSah : Math.round(capSah), loadSah : Math.round(loadSah), loadPct : Math.round(loadPct),
@@ -12634,6 +12702,13 @@ const dpLoadCap = computed(() => {
         planQty : sm.planQty, planSah : sm.sah, avgSmv : sm.avgSmv, planEff : sm.eff
     };
 });
+
+// Buyer wise plan qty: Occupied % as text ('—' where the capacity is not known — all units)
+function dpOccLabel(buyer) {
+    const lc = dpLoadCap.value;
+    const v = !lc ? null : buyer == null ? lc.occTotal : lc.occ[buyer];
+    return v == null ? '—' : `${v.toFixed(1)}%`;
+}
 
 // Floor Target: click a floor → its lines open underneath with their own
 // day targets (click again to fold); nothing is saved, view only
@@ -12860,6 +12935,44 @@ const dpEffMatrix = computed(() => {
     return { rows : rows.map(({ _g, ...x }) => x), avg, manpower : rows.reduce((a, x) => a + x.manpower, 0) };
 });
 
+// Daily SAH matrix (the factory's "Daily SAH" sheet): every sewing line ×
+// date with the SAH planned on that day (Σ strips: day pieces × SMV ÷ 60), a
+// Sub-Total per floor, the grand total, Total SAH and AVG daily SAH (÷ the
+// working days of the columns — the line's own off days excluded for a line).
+// Off-day columns stay in the sheet, marked and blank. All units: the lines
+// that carry a plan (each unit's board is read in turn), named unit · floor.
+const dpSahMatrix = computed(() => {
+    const s = getInstance();
+    const cols = dpDates.value;
+    const keys = cols.map(d => dpColKey(d));
+    // every calendar day the columns cover (a month column = its whole month)
+    const span = [];
+    for (const d of cols) {
+        if (dpMode.value !== 'month') { span.push(d); continue; }
+        for (const x = new Date(d.getFullYear(), d.getMonth(), 1); x.getMonth() === d.getMonth(); x.setDate(x.getDate() + 1)) span.push(new Date(x));
+    }
+    const work = span.filter(d => !isOffDay(d));
+    const off = new Set(dpMode.value === 'month' ? [] : cols.filter(d => isOffDay(d)).map(d => dpColKey(d)));
+    let lines;
+    if (dpAllUnits.value || !s?.resourceStore) {
+        lines = dpGroups.value.filter(g => !isHoldId(g.lineId)).map(g => ({
+            floor    : dpAllUnits.value && g.unit && g.unit !== g.floor ? `${g.unit} · ${g.floor}` : g.floor,
+            line     : g.line, manpower : g.totals.manpower, days : g.totals.daySah || {}
+        }));
+    }
+    else {
+        const byLine = new Map(dpGroups.value.map(g => [g.lineId, g]));
+        lines = dpReportLines(s).map(r => ({
+            floor    : dpFloorLabel(r, LINE_BY_ID[r.id]),
+            line     : dpLineCode(r),
+            manpower : Number(r.data?.manpower) || 0,
+            days     : byLine.get(r.id)?.totals?.daySah || {},
+            workDays : work.filter(d => !isLineOffDay(d, r.id)).length
+        }));
+    }
+    return { ...dailySahMatrix({ lines, keys, workDays : work.length }), off, workDays : work.length };
+});
+
 // Click a day column (Floor Target view) → single-day Day Plan report
 function dpPickDay(d) {
     if (dpMode.value === 'month') return;
@@ -13047,7 +13160,7 @@ function generateDayPlan({ quiet = false } = {}) {
                 totals    : {
                     poQty : 0, planQty : 0, allocQty : 0, totalCm : 0,
                     manpower : row.manpower, avgEff : 0, effSum : 0, effW : 0,
-                    days : {}, dayEffW : {}, dayEffQ : {}
+                    days : {}, dayEffW : {}, dayEffQ : {}, daySah : {}
                 }
             });
         }
@@ -13062,6 +13175,10 @@ function generateDayPlan({ quiet = false } = {}) {
         g.totals.avgEff = g.totals.effW ? Math.round(g.totals.effSum / g.totals.effW) : 0;
         for (const [k, v] of Object.entries(row.days)) {
             g.totals.days[k] = (g.totals.days[k] || 0) + v;
+        }
+        // Daily SAH tab: the day's planned pieces × this strip's SMV ÷ 60
+        for (const [k, v] of Object.entries(sahOfDays(row.days, smv))) {
+            g.totals.daySah[k] = (g.totals.daySah[k] || 0) + v;
         }
         // Day-wise applied efficiency, plan-qty weighted (Eff % summary row)
         for (const [k, e] of Object.entries(dailyEff)) {
@@ -13195,9 +13312,9 @@ function dpBuildSummaryHtml() {
 <tr><td>CM Plan (Pre-costing)</td><td style="text-align:right">$ ${fmtQty(Math.round(s.cm))}</td></tr>
 </tbody></table>`;
     const buyers = `<table border="1" cellspacing="0" cellpadding="3">
-<thead><tr><th colspan="3">BUYER WISE PLAN QTY</th></tr><tr><th>Buyer</th><th>Plan Qty</th><th>Plan SAH</th></tr></thead><tbody>
-${s.buyers.map(b => `<tr><td>${dpEsc(b.buyer)}</td><td style="text-align:right">${fmtQty(b.qty)}</td><td style="text-align:right">${fmtQty(b.sah)}</td></tr>`).join('')}
-<tr class="dp-grand"><td>Total</td><td style="text-align:right">${fmtQty(s.planQty)}</td><td style="text-align:right">${fmtQty(s.sah)}</td></tr>
+<thead><tr><th colspan="5">BUYER WISE PLAN QTY</th></tr><tr><th>Buyer</th><th>Plan Qty</th><th>Plan SAH</th><th>Avg Eff %</th><th>Occupied %</th></tr></thead><tbody>
+${s.buyers.map(b => `<tr><td>${dpEsc(b.buyer)}</td><td style="text-align:right">${fmtQty(b.qty)}</td><td style="text-align:right">${fmtQty(b.sah)}</td><td style="text-align:right">${b.eff}%</td><td style="text-align:right">${dpOccLabel(b.buyer)}</td></tr>`).join('')}
+<tr class="dp-grand"><td>Total</td><td style="text-align:right">${fmtQty(s.planQty)}</td><td style="text-align:right">${fmtQty(s.sah)}</td><td style="text-align:right">${s.eff}%</td><td style="text-align:right">${dpOccLabel(null)}</td></tr>
 </tbody></table>`;
     const fl = s.floors;
     const frow = (label, fn) =>
@@ -13259,6 +13376,27 @@ function dpBuildEffHtml() {
     return `<table border="1" cellspacing="0" cellpadding="3"><thead>${th}</thead><tbody>${rows}${avg}</tbody></table>`;
 }
 
+// Daily SAH sheet for Excel / PDF — the layout of the screen: floor cell
+// merged over its lines, off-day columns yellow, sub-totals and grand total
+function dpBuildSahHtml() {
+    const m = dpSahMatrix.value;
+    const R = 'text-align:right', OFF = 'background:#fff2a8';
+    const dayTds = (days, bold) => dpDates.value.map(d => {
+        const k = dpColKey(d);
+        return `<td style="${R}${bold ? ';font-weight:bold' : ''}${m.off.has(k) ? ';' + OFF : ''}">${m.off.has(k) ? '' : sahCell(days[k])}</td>`;
+    }).join('');
+    const tail = x => `<td style="${R};font-weight:bold;background:#ffe9a8">${sahTotal(x.total)}</td><td style="${R};font-weight:bold;background:#ffe9a8">${sahTotal(x.avg)}</td><td></td>`;
+    const th = `<tr><th>Unit</th><th>Line</th><th>MP</th>${dpDates.value.map(d => `<th${m.off.has(dpColKey(d)) ? ` style="${OFF};color:#17356b"` : ''}>${dpColLabel(d)}</th>`).join('')}<th>Total SAH</th><th>AVG daily SAH</th><th>Remarks</th></tr>`;
+    const body = m.floors.map(f =>
+        f.lines.map((l, i) =>
+            `<tr>${i ? '' : `<td rowspan="${f.lines.length}" style="font-weight:bold;vertical-align:middle">${dpEsc(f.floor)}</td>`}<td style="font-weight:bold">${dpEsc(l.line)}</td><td style="${R};font-weight:bold;background:#c6f0a8">${l.manpower}</td>${dayTds(l.days)}${tail(l)}</tr>`).join('')
+        + (m.floors.length > 1
+            ? `<tr class="dp-total"><td colspan="2" style="text-align:center">${dpEsc(f.floor)} Sub-Total</td><td style="${R}">${fmtQty(f.sub.manpower)}</td>${dayTds(f.sub.days, true)}${tail(f.sub)}</tr>`
+            : '')).join('');
+    const grand = `<tr class="dp-grand"><td colspan="2" style="text-align:center">${dpEsc(dpUnitName.value)} Total</td><td style="${R}">${fmtQty(m.grand.manpower)}</td>${dayTds(m.grand.days, true)}${tail(m.grand)}</tr>`;
+    return `<table border="1" cellspacing="0" cellpadding="3"><thead>${th}</thead><tbody>${body}${grand}</tbody></table>`;
+}
+
 function dpBuildManHourHtml() {
     const m = dpManHourMatrix.value;
     const R = 'text-align:right', Y = 'background:#ffff00';
@@ -13294,7 +13432,7 @@ function dpBuildCostBenefitHtml() {
     return `${note}<table border="1" cellspacing="0" cellpadding="3"><thead>${th}</thead><tbody>${body}${grand}</tbody></table>`;
 }
 
-const DP_VIEW_NAMES = { report : '', summary : 'Summary', floors : 'Floor Target', hours : 'Plan Hours', eff : 'Plan Efficiency', manhour : 'Day Man Hour', costben : 'Cost-Benefit analysis' };
+const DP_VIEW_NAMES = { report : '', summary : 'Summary', floors : 'Floor Target', hours : 'Plan Hours', eff : 'Plan Efficiency', manhour : 'Day Man Hour', costben : 'Cost-Benefit analysis', sah : 'Daily SAH' };
 
 function dpBuildViewHtml() {
     const base = dpBuildTableHtml();
@@ -13303,6 +13441,7 @@ function dpBuildViewHtml() {
     if (dpView.value === 'floors')  return { ...base, table : dpBuildFloorsHtml(),  viewName };
     if (dpView.value === 'hours')   return { ...base, table : dpBuildHoursHtml(),   viewName };
     if (dpView.value === 'eff')     return { ...base, table : dpBuildEffHtml(),     viewName };
+    if (dpView.value === 'sah')     return { ...base, table : dpBuildSahHtml(),     viewName };
     if (dpView.value === 'manhour') return { ...base, table : dpBuildManHourHtml(), viewName };
     if (dpView.value === 'costben') return { ...base, table : dpBuildCostBenefitHtml(), viewName };
     return { ...base, viewName };
@@ -14220,6 +14359,17 @@ function repairPeakRateCut(s, ev, lid, made, dayRec) {
 // the followers right away, while the planner is looking.
 // cut:false (board load) = annotate only: made / progress on the bar, no
 // start or end changes — a reload shows the saved plan exactly
+// A production entry shortens its strip (and may push the strips behind it).
+// That is the production update's doing, not a change of the planner: the
+// baseline follows it, exactly as it does for the cut applied when a board
+// loads — so a saved production figure never leaves the board "unsaved" and
+// never blocks the next production entry (planner, 2026-12-24, GSL-251384:
+// "1 unsaved change — save the plan first" with the Save button grey). The
+// next Save still writes those positions (derivedUnsavedIds).
+function applyProdAbsorbed(s) {
+    try { withAutoAbsorb(s, () => applyProdUpdates(s)); }
+    finally { scheduleUnsavedRefresh(); }
+}
 function applyProdUpdates(s, { push = true, cut = true } = {}) {
     if (!s) return;
     // up to yesterday — today's production never touches a strip (boardProdStore)
@@ -14894,12 +15044,18 @@ function saveProdUpdate() {
     // no board open: the rows are other boards' bars — the DB save alone
     // (their strips pick the figures up when that board loads)
     const s = getInstance();
+    if (prodNeedsSavedBoard(s)) return;
     const store = loadProdStore();
-    const entries = puRows.value.filter(r => !r.fromErp && r.prodQty !== '' && r.prodQty != null);
-    if (!entries.length) {
+    const typed = puRows.value.filter(r => !r.fromErp && r.prodQty !== '' && r.prodQty != null);
+    if (!typed.length) {
         toast('Prod Qty ঘরে actual production দিন — তারপর Save', 'warn');
         return;
     }
+    // a strip that is on the board but not saved yet has no DB row: its
+    // production would be written under an id no strip keeps (stripRef.mjs)
+    const { ok : entries, held } = splitUnsavedEntries(typed, r => r.evId, id => !!s?.eventStore.getById(id));
+    if (held.length) toast(`⚠ ${held.length} strip(s) are not saved yet (${[...new Set(held.map(r => r.order || r.po))].slice(0, 3).join(', ')}) — press Save (plan) first, then enter their production`, 'warn');
+    if (!entries.length) return;
     for (const r of entries) {
         if (!store[r.evId]) store[r.evId] = {};
         store[r.evId][puDate.value] = Math.max(0, Number(r.prodQty) || 0);
@@ -14907,7 +15063,7 @@ function saveProdUpdate() {
     localStorage.setItem('mbm-prod-updates', JSON.stringify(store));
     if (s) {
         pushUndo(s, `production update ${puDate.value}`);
-        applyProdUpdates(s);
+        applyProdAbsorbed(s);
         autoCompleteFinished(s).then(() => buildPuRows());
     }
     else {
@@ -15317,21 +15473,38 @@ async function spSave() {
     const s = getInstance();
     const head = spHead.value;
     if (!s || !head) return;
+    if (prodNeedsSavedBoard(s)) return;
     // days whose figure was typed / changed — a blank stays unreported, 0 is a real zero
     // (each row is a day of ITS strip: the line shown can hold several strips of the order)
     const heads = spData.heads || {};
-    const changed = spRows.value.filter(r => r.editable && r.stripId && heads[r.stripId] && r.prodQty !== '' && r.prodQty != null && Number(r.prodQty) !== Number(r.saved));
+    const typedRows = spRows.value.filter(r => r.editable && r.stripId && heads[r.stripId] && r.prodQty !== '' && r.prodQty != null && Number(r.prodQty) !== Number(r.saved));
+    // a strip not saved yet has no DB row — the plan is saved first (stripRef.mjs)
+    const { ok : changed, held : heldRows } = splitUnsavedEntries(typedRows, r => r.stripId, id => !!s.eventStore.getById(id));
+    if (heldRows.length) {
+        toast(`⚠ This strip is not saved yet — press Save (plan) first, then enter its production`, 'warn');
+        if (!changed.length) return;
+    }
     if (!changed.length && !spComplete.value) { toast('কোনো দিনের Prod qty বদলায়নি', 'warn'); return; }
     if (changed.length) {
         const store = loadProdStore();
-        for (const r of changed) (store[r.stripId] ||= {})[r.d] = Math.max(0, Number(r.prodQty) || 0);
+        // a figure beyond what its strip still has to make goes to the order's
+        // other strips on that line (prodSpill.mjs — 2627G-S145)
+        const planOf = new Map(changed.map(r => [`${r.stripId}|${r.d}`, r.planQ]));
+        const spill = spillSurplus({
+            entries : changed.map(r => ({ stripId : r.stripId, d : r.d, qty : Math.max(0, Number(r.prodQty) || 0) })),
+            strips  : Object.values(heads).filter(h => s.eventStore.getById(h.evId) && !isSessionStripId(h.evId)).map(h => ({
+                id : h.evId, qty : h.orderQty, lineKey : h.lineKey, hold : isHoldId(h.lineKey), start : +s.eventStore.getById(h.evId).startDate })),
+            store
+        });
+        const saveRows = spill.rows.map(x => ({ stripId : x.stripId, d : x.d, prodQty : x.qty, planQ : planOf.get(`${x.stripId}|${x.d}`) || 0 }));
+        for (const r of saveRows) (store[r.stripId] ||= {})[r.d] = r.prodQty;
         localStorage.setItem('mbm-prod-updates', JSON.stringify(store));
         // the day's plan figure goes to the DB with the entry (day_plan_qty)
         // — known here at once: the curve lag judges the day against it
         for (const r of changed) if (r.planQ > 0 && !(Number(savedPlanStore[r.stripId]?.[r.d]) > 0)) (savedPlanStore[r.stripId] ||= {})[r.d] = r.planQ;
         pushUndo(s, `production update ${head.order}`);
-        applyProdUpdates(s);
-        const payload = changed.map(r => {
+        applyProdAbsorbed(s);
+        const payload = saveRows.map(r => {
             const h = heads[r.stripId];
             return {
                 eventId : h.dbId, eventRef : h.evId, unit : h.unit, floor : h.floor, line : h.line,
@@ -15342,6 +15515,10 @@ async function spSave() {
         try {
             const res = await saveProdUpdatesDb(payload);
             toast(`Production saved — ${res.saved} day(s) of ${head.order} on ${spSelLine.value?.line || head.line} (day_production_update_plan), strip updated`, 'ok');
+            if (spill.moved.length) {
+                const q = spill.moved.reduce((t, m) => t + m.qty, 0);
+                toast(`${fmtQty(q)} pcs ছিল ওই strip-এর বাকি qty-র বেশি — ${head.order}-এর এই line-এর অন্য strip-এ ধরা হয়েছে (${fmtQty(q)} pcs beyond that strip went to the order's other strip on the line)`, 'ok');
+            }
         }
         catch (e) { toast(`DB save failed (${e.message}) — saved locally only`, 'warn'); }
         // production saved → a strip with nothing left to make leaves the
@@ -18320,6 +18497,10 @@ async function saveToDbInner(s) {
         toast('Cannot save — sewing line is not linked to the database. Reload the board and try again.', 'error');
         return;
     }
+    // the board as this save is built from — whatever the planner changes
+    // while the request is on its way is not in it (savePending.mjs)
+    const sentState = snapshotBoardState(s);
+    const sentIdOf  = new Map(s.eventStore.records.map(ev => [ev, String(ev.id)]));
     try {
         const res = await syncToApi(s, { eventIds, unitId : currentUnitId.value, planLock : lockIds, by : authUser.value?.username,
             onProgress : (done, total) => toast(`Saving ${fmtQty(done)} / ${fmtQty(total)} change(s)…`, 'ok') });
@@ -18336,7 +18517,12 @@ async function saveToDbInner(s) {
                         ev.data.dbId = m.eventId;
                         ev.set?.('dbId', m.eventId);
                         raw.eventCode = m.eventCode || raw.eventCode;
-                        if (!String(ev.id).startsWith('db-')) ev.id = `db-${m.eventId}`;
+                        // a strip made in this session (ev-…, a split piece
+                        // db-4137-sp1) now IS that DB row: it takes the row's
+                        // id, so production entered on it is saved under the
+                        // id the next load knows (stripRef.mjs)
+                        const nid = savedStripId(ev.id, m.eventId);
+                        if (nid !== String(ev.id) && !s.eventStore.getById(nid)) ev.id = nid;
                     }
                 }
             }
@@ -18349,6 +18535,25 @@ async function saveToDbInner(s) {
             boardSaveGen++;   // a board load answered after this point is stale (loadBoardWithRetry)
             setBoardBaseline(s);
             boardDbState = snapshotBoardState(s);
+            // RULE (planner, 2026-12-20, 26H1LEV1034): a bar split / moved /
+            // added while the save was on its way was NOT saved — it stays an
+            // unsaved change (the baseline keeps it as it was sent), so the
+            // read-back below leaves it alone and the next Save writes it
+            const nowByOld = {}, idNow = {};
+            for (const ev of s.eventStore.records) {
+                const nid = String(ev.id);
+                if (!boardDbState[nid]) continue;
+                const oid = sentIdOf.get(ev) ?? nid;
+                nowByOld[oid] = boardDbState[nid];
+                idNow[oid] = nid;
+            }
+            const late = editedSince(sentState, nowByOld);
+            if (late.any) {
+                keepEditsPending(boardBaseline, sentState, late, id => idNow[id] || id);
+                keepEditsPending(boardDbState, sentState, late, id => idNow[id] || id);
+                if (uid && boardUnitCache[uid]) boardUnitCache[uid].dirty = true;
+                console.warn('[save] changed on the board while the save ran — kept as unsaved', late);
+            }
             skippedDbEvents.length = 0;
             pendingSwapIds.clear();
             pendingRepairIds.clear();
@@ -18361,6 +18566,7 @@ async function saveToDbInner(s) {
             toast(whatIfActive.value
                 ? `🗄 Saved into the What-if copy "${whatIfActive.value.name}" (${changes.length} change${changes.length === 1 ? '' : 's'}) — the live plan is untouched`
                 : `Plan saved (${changes.length} change${changes.length === 1 ? '' : 's'}${synced > 0 ? ` + ${synced} bar(s) synced to the schedule` : ''})`, 'ok');
+            if (late.any) toast(`⚠ ${late.changed.length + late.added.length + late.removed.length} bar(s) were changed while the save was running — those changes are NOT saved yet: press Save again`, 'warn');
             // The server moved something it found overlapping (another planner's
             // bar saved meanwhile) — show what is really stored
             // RULE (planner, 2026-11-17 — "after Save a reload must never show a
@@ -20464,6 +20670,9 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         @click="dpView = dpView === 'hours' ? 'report' : 'hours'">🕐 Plan Hours</button>
                     <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'eff' }"
                         @click="dpView = dpView === 'eff' ? 'report' : 'eff'">📈 Plan Efficiency</button>
+                    <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'sah' }"
+                        title="Line × day planned SAH (pieces × SMV ÷ 60), sub-totals, Total and AVG daily SAH"
+                        @click="dpView = dpView === 'sah' ? 'report' : 'sah'">⏱ Daily SAH</button>
                     <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'manhour' }"
                         title="Daily OT man hours per line: man power × hours beyond the normal day"
                         @click="dpView = dpView === 'manhour' ? 'report' : 'manhour'">👷 Day Man Hour</button>
@@ -20505,16 +20714,21 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                         <tr><td>CM Plan (Pre-costing)</td><td class="od-num">$ {{ fmtQty(Math.round(dpSummary.cm)) }}</td></tr>
                                     </tbody>
                                 </table>
-                                <table class="st-table dp-table dps-buyers" style="width:300px;flex:0 0 auto">
+                                <table class="st-table dp-table dps-buyers" style="flex:0 0 auto">
                                     <thead>
-                                        <tr><th colspan="3">BUYER WISE PLAN QTY</th></tr>
-                                        <tr><th>Buyer</th><th class="od-num">Plan Qty</th><th class="od-num">Plan SAH</th></tr>
+                                        <tr><th colspan="5">BUYER WISE PLAN QTY</th></tr>
+                                        <tr>
+                                            <th>Buyer</th><th class="od-num">Plan Qty</th><th class="od-num">Plan SAH</th>
+                                            <th class="od-num" title="The buyer's plan efficiency, weighted by plan qty">Avg Eff %</th>
+                                            <th class="od-num" title="The buyer's share of the total man hours of the range: its Load SAH (Plan SAH ÷ plan efficiency) ÷ Capacity SAH — the buyers add up to Load %">Occupied %</th>
+                                        </tr>
                                     </thead>
                                     <tbody>
                                         <tr v-for="b in dpSummary.buyers" :key="b.buyer">
                                             <td>{{ b.buyer }}</td><td class="od-num">{{ fmtQty(b.qty) }}</td><td class="od-num">{{ fmtQty(b.sah) }}</td>
+                                            <td class="od-num">{{ b.eff }}%</td><td class="od-num">{{ dpOccLabel(b.buyer) }}</td>
                                         </tr>
-                                        <tr class="dp-grand"><td>Total</td><td class="od-num">{{ fmtQty(dpSummary.planQty) }}</td><td class="od-num">{{ fmtQty(dpSummary.sah) }}</td></tr>
+                                        <tr class="dp-grand"><td>Total</td><td class="od-num">{{ fmtQty(dpSummary.planQty) }}</td><td class="od-num">{{ fmtQty(dpSummary.sah) }}</td><td class="od-num">{{ dpSummary.eff }}%</td><td class="od-num">{{ dpOccLabel(null) }}</td></tr>
                                     </tbody>
                                 </table>
                                 <table v-if="dpLoadCap" class="st-table dp-table dps-loadcap" style="flex:0 0 auto">
@@ -20600,6 +20814,46 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             </tbody>
                         </table>
 
+                        <!-- Daily SAH view: line × day planned SAH, floor sub-totals, Total / AVG -->
+                        <table v-else-if="dpView === 'sah'" class="st-table dp-table dp-sah">
+                            <thead>
+                                <tr>
+                                    <th>Unit</th><th>Line</th><th class="od-num">MP</th>
+                                    <th v-for="d in dpDates" :key="dpDayKey(d)" class="od-num dp-dayh dp-day-click" :class="{ 'dp-sah-off' : dpSahMatrix.off.has(dpColKey(d)) }"
+                                        :title="dpSahMatrix.off.has(dpColKey(d)) ? 'Off day' : 'Click: Day Plan report for this day'" @click="dpPickDay(d)">{{ dpColLabel(d) }}</th>
+                                    <th class="od-num">Total SAH</th><th class="od-num">AVG daily SAH</th><th>Remarks</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <template v-for="f in dpSahMatrix.floors" :key="'sf' + f.floor">
+                                    <tr v-for="(l, i) in f.lines" :key="'sl' + f.floor + l.line">
+                                        <td v-if="!i" :rowspan="f.lines.length" class="dp-sah-unit">{{ f.floor }}</td>
+                                        <td class="dp-sah-line">{{ l.line }}</td>
+                                        <td class="od-num dp-sah-mp">{{ l.manpower }}</td>
+                                        <td v-for="d in dpDates" :key="l.line + dpDayKey(d)" class="od-num" :class="{ 'dp-sah-off' : dpSahMatrix.off.has(dpColKey(d)) }">{{ dpSahMatrix.off.has(dpColKey(d)) ? '' : sahCell(l.days[dpColKey(d)]) }}</td>
+                                        <td class="od-num dp-sah-tot">{{ sahTotal(l.total) }}</td>
+                                        <td class="od-num dp-sah-tot">{{ sahTotal(l.avg) }}</td>
+                                        <td></td>
+                                    </tr>
+                                    <tr v-if="dpSahMatrix.floors.length > 1" class="dp-total dp-sah-sub">
+                                        <td colspan="2">{{ f.floor }} Sub-Total</td>
+                                        <td class="od-num">{{ fmtQty(f.sub.manpower) }}</td>
+                                        <td v-for="d in dpDates" :key="'ss' + f.floor + dpDayKey(d)" class="od-num" :class="{ 'dp-sah-off' : dpSahMatrix.off.has(dpColKey(d)) }">{{ dpSahMatrix.off.has(dpColKey(d)) ? '' : sahCell(f.sub.days[dpColKey(d)]) }}</td>
+                                        <td class="od-num">{{ sahTotal(f.sub.total) }}</td>
+                                        <td class="od-num">{{ sahTotal(f.sub.avg) }}</td>
+                                        <td></td>
+                                    </tr>
+                                </template>
+                                <tr class="dp-grand dp-sah-sub">
+                                    <td colspan="2">{{ dpUnitName }} Total</td>
+                                    <td class="od-num">{{ fmtQty(dpSahMatrix.grand.manpower) }}</td>
+                                    <td v-for="d in dpDates" :key="'sg' + dpDayKey(d)" class="od-num" :class="{ 'dp-sah-off' : dpSahMatrix.off.has(dpColKey(d)) }">{{ dpSahMatrix.off.has(dpColKey(d)) ? '' : sahCell(dpSahMatrix.grand.days[dpColKey(d)]) }}</td>
+                                    <td class="od-num">{{ sahTotal(dpSahMatrix.grand.total) }}</td>
+                                    <td class="od-num">{{ sahTotal(dpSahMatrix.grand.avg) }}</td>
+                                    <td></td>
+                                </tr>
+                            </tbody>
+                        </table>
                         <!-- Day Man Hour view: line × day OT man hours (the factory's "Daily OT Man hour" sheet) -->
                         <template v-else-if="dpView === 'manhour'">
                             <div class="dp-mh-bar">
@@ -21962,7 +22216,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             <tr>
                                 <th>User</th><th>Role</th><th>Login</th><th>Last seen</th>
                                 <th>Board editing</th>
-                                <th v-if="canManageUsers"></th>
+                                <th v-if="lsAnyKill"></th>
                             </tr>
                         </thead>
                         <tbody>
@@ -21980,9 +22234,9 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                     <span v-if="s.boardUnit != null" class="ls-lock">🔒 {{ lsBoardName(s.boardUnit) }}</span>
                                     <span v-else class="ls-dim">—</span>
                                 </td>
-                                <td v-if="canManageUsers">
+                                <td v-if="lsAnyKill">
                                     <button
-                                        v-if="s.sid !== mySid"
+                                        v-if="lsCanKill(s)"
                                         class="ls-kill"
                                         title="Sign this user out and release their board lock"
                                         @click="lsKill(s)"
@@ -21992,7 +22246,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         </tbody>
                     </table>
                     <div class="st-hint">
-                        List updates every ~25s per user · <b>Kill</b> (Planning Manager only) signs the user out
+                        List updates every ~25s per user · <b>Kill</b> (Planning Manager and users with write access to a board) signs the user out
                         and releases their board lock instantly — use it when a board shows
                         "in use by X" but X actually left
                     </div>
@@ -23823,10 +24077,10 @@ body {
 .dps-wrap { display : flex; gap : 18px; align-items : flex-start; margin : 8px 0 14px; }
 /* dp-table sets min-width:100% — the compact summary tables must undo it */
 .dp-table.dps-kv     { min-width : 320px; width : 380px; }
-.dp-table.dps-buyers { min-width : 300px; width : 380px; }
+.dp-table.dps-buyers { min-width : 300px; width : 470px; }
 .dp-table.dps-floors { min-width : 0; width : auto; max-width : 860px; }
 .dps-kv td:first-child { font-weight : 600; }
-.dps-buyers { max-width : 400px; }
+.dps-buyers { max-width : 560px; }
 .dps-buyers thead th { background : #cfd8ea; }
 .dps-floors { max-width : 720px; margin-bottom : 10px; }
 /* Load vs Capacity (FastReact colour bands) */
@@ -23842,6 +24096,16 @@ body {
 .dps-loadcap .lc-lav   { background : #d9d4f7; }
 .dps-floors thead th { background : #a5d6a7; }
 .dp-day-click { cursor : pointer; }
+/* Daily SAH tab: the factory sheet's colours — MP green, totals amber, off
+   days yellow (selectors outweigh the table's zebra striping) */
+.dp-table.dp-sah tbody tr td.dp-sah-unit { background : #fff; font-weight : 700; text-align : center; vertical-align : middle; }
+.dp-table.dp-sah tbody tr td.dp-sah-line { font-weight : 600; text-align : right; white-space : nowrap; }
+.dp-table.dp-sah tbody tr td.dp-sah-mp   { background : #c6f0a8; font-weight : 700; }
+.dp-table.dp-sah tbody tr td.dp-sah-tot  { background : #ffe9a8; font-weight : 700; }
+.dp-table.dp-sah thead tr th.dp-sah-off,
+.dp-table.dp-sah tbody tr td.dp-sah-off,
+.dp-table.dp-sah tbody tr.dp-sah-sub td.dp-sah-off { background : #fff2a8; color : #17356b; }
+.dp-table.dp-sah tbody tr.dp-sah-sub td:first-child { text-align : center; }
 .dp-floor-row { cursor : pointer; }
 .dp-floor-row:hover td { background : #fff3c4; }
 .dp-floor-name { font-weight : 600; }
@@ -24206,6 +24470,24 @@ body {
 .sp-line-mark { width : 16px; text-align : center; color : #1b52ad; padding-left : 2px !important; padding-right : 2px !important; }
 .sp-day-cap { font-size : 12px; margin : 2px 0 4px; }
 .sp-strip { max-width : 190px; overflow : hidden; text-overflow : ellipsis; font-size : 11px; color : #33415c; }
+/* 2026-12-20 (planner: the whole form inside the window, Save reachable without
+   scrolling the page): the window is a column that never passes the viewport —
+   head, hints, the tick and the buttons keep their place, only the two tables
+   give way (the dates first, then the line list), each scrolling inside its own
+   box under a fixed header; the dates keep their Total row in view */
+.sp-dialog > .st-body { display : flex; flex-direction : column; padding : 8px 10px; }
+.sp-dialog > .st-body > * { flex : none; }
+.sp-dialog .sp-head { margin-bottom : 6px; gap : 4px 16px; }
+.sp-dialog .sp-lines-wrap { max-height : min(190px, 26vh); margin-bottom : 6px; }
+.sp-dialog .sp-wrap { flex : 1 1 auto; min-height : 96px; max-height : none; }
+.sp-dialog .sp-table th, .sp-dialog .sp-table td { padding : 1px 6px; }
+.sp-dialog .sp-in { height : 20px; padding : 0 4px; }
+.sp-lines-wrap .sp-table thead th { position : sticky; top : 0; z-index : 6; background-clip : padding-box; box-shadow : inset 0 -1px 0 #c9c5b8; }
+.sp-wrap .sp-table tfoot th, .sp-lines-wrap .sp-table tfoot th { position : sticky; bottom : 0; z-index : 6; background-clip : padding-box; box-shadow : inset 0 1px 0 #c9c5b8; }
+.sp-dialog .st-hint { margin-top : 4px; font-size : 10.5px; line-height : 1.3; }
+.sp-dialog .sp-complete { display : block; margin : 6px 0 0; font-size : 11.5px; line-height : 1.35; }
+.sp-dialog .sp-complete input { vertical-align : -2px; margin : 0 5px 0 0; }
+.sp-dialog .st-btn { padding : 4px 16px; }
 
 /* Late plan report */
 .lp-dialog { width : min(1180px, 96vw); }
@@ -27075,6 +27357,40 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
     border     : 1px solid #7a7a7a;
     box-shadow : 3px 4px 12px rgba(0, 0, 0, 0.45);
     font-size  : 12px;
+}
+
+/* 2026-12-20 (planner: every window stays inside the browser window, its buttons
+   reachable): a popup is a column no taller than the viewport — title, tabs and
+   toolbars keep their height, the body takes what is left and scrolls inside
+   itself, and the Save / Close row of a body that has to scroll stays stuck to
+   its bottom edge. :where() keeps these at zero specificity, so a window with a
+   layout of its own (Orders list, the reports) is untouched. */
+:where(.cal-dialog) { display : flex; flex-direction : column; box-sizing : border-box; }
+/* the taskbar of open windows (32 px, above every overlay) covers the bottom of
+   the screen: a popup is centred in what is left above it and ends above it.
+   The full-screen reports and lists (.od-dialog) fill that space exactly. */
+.cal-overlay { padding-bottom : 32px; box-sizing : border-box; }
+.cal-overlay > .cal-dialog { max-height : calc(100vh - 42px); }
+.cal-overlay > .cal-dialog.od-dialog { height : calc(100vh - 42px); }
+:where(.cal-dialog) > :where(*) { flex : none; }
+:where(.cal-dialog) > :where(.st-body, .av-body, .cal-body, .sx-body) { flex : 0 1 auto; min-height : 0; overflow : auto; }
+.cal-dialog > .st-body > .st-actions {
+    position   : sticky;
+    bottom     : 0;
+    z-index    : 7;
+    background : #f0efe8;
+    margin-top : 6px;
+    padding    : 6px 0;
+    margin-bottom : -6px;
+    box-shadow : 0 -6px 6px -6px rgba(0, 0, 0, 0.25);
+}
+/* a short browser window (laptop, 125 % Windows scaling): tighter windows */
+@media (max-height : 800px) {
+    .cal-dialog > .st-body { padding : 8px 10px; }
+    .cal-dialog > .st-body > .st-actions { margin-top : 2px; }
+    .cal-dialog .st-hint { margin-top : 5px; line-height : 1.3; }
+    .cal-dialog > .cal-title { padding : 4px 10px; }
+    .cal-dialog > .cal-tabs { padding : 3px 6px; }
 }
 
 .cal-title {

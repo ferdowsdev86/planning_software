@@ -1118,6 +1118,27 @@ function unplannedQuery(unitId, limit, offset, loserCodes = []) {
                    OR EXISTS (SELECT 1 FROM \`${OS_DB}\`.os_orders kos WHERE kos.status = 1
                                AND (kos.os_order_code = planning_orders.order_code OR kos.mr_order_code = planning_orders.order_code))
                    OR NOT EXISTS (SELECT 1 FROM \`${OS_DB}\`.os_orders kz WHERE kz.status = 1))`
+        // …nor a row of an order the ERP holds as TBA or in a unit that is no
+        // board's while the OS system does not hold it (goneOrderRule.mjs
+        // 'unlisted' — the hygiene's own test). Offered here, the board planned
+        // it on one open and took its strips off on the next, for ever
+        // (planner, 2026-12-24: "after Save, a reload shows unsaved changes").
+        + `
+              AND NOT (EXISTS (SELECT 1 FROM \`${ERP_DB}\`.mr_order_entry uoe WHERE uoe.order_code = planning_orders.order_code
+                                AND (COALESCE(uoe.is_tba, 0) = 1 OR NOT (COALESCE(uoe.prod_unit, 0) IN (${MR_BOARD_UNITS.join(',')}))))
+                       AND NOT EXISTS (SELECT 1 FROM \`${OS_DB}\`.os_orders uos WHERE uos.status = 1
+                                        AND (uos.os_order_code = planning_orders.order_code OR uos.mr_order_code = planning_orders.order_code)))`
+        // …nor a GSL row whose order the OS system holds in ANOTHER unit than
+        // the row's (a unit without a board, or another board's): this board's
+        // list holds nothing of it (listCeiling.mjs — ceiling 0), so its strip
+        // was parked on one open and removed as a duplicate on the next
+        // (sandbox GSL-251029, os unit 37, row still under AQL — 2026-12-24)
+        + `
+              AND NOT (planning_orders.erp_po_id LIKE 'os-c-%'
+                       AND EXISTS (SELECT 1 FROM \`${OS_DB}\`.os_orders gos WHERE gos.status = 1 AND gos.os_order_code = planning_orders.order_code)
+                       AND NOT EXISTS (SELECT 1 FROM \`${OS_DB}\`.os_orders gos2 WHERE gos2.status = 1 AND gos2.os_order_code = planning_orders.order_code
+                                        AND (CASE gos2.os_unit_id ${Object.entries(OS_UNIT_MAP).map(([o, u]) => `WHEN ${Number(o)} THEN ${Number(u)}`).join(' ')} ELSE 0 END)
+                                            = COALESCE(planning_orders.prod_unit, planning_orders.unit_id)))`
         + (codes.length ? ` AND (order_code IS NULL OR order_code NOT IN (${codes.map(c => pool.escape(c)).join(',')}))` : '');
     const uf   = (unitId ? 'AND COALESCE(prod_unit, unit_id) = ?' : '') + `\n              ${sf}`;
     const base = unitId ? [unitId] : [];
@@ -5502,7 +5523,12 @@ async function repairLegacyProjectionLinks() {
         }
     };
     const [rows] = await pool.query(
-        `SELECT id, planning_order_id FROM planning_events WHERE event_code LIKE 'ev-proj:%' AND planning_order_id IS NOT NULL`);
+        // …written before the fix only (2026-11-23). A row saved since carries
+        // its link on purpose: a confirm order took the strip over in place
+        // and it keeps its 'ev-proj:' code. Unlinking those at every start-up
+        // made each of them an unsaved "replaced" change on the next board
+        // open (planner, 2026-12-24) — 132 live strips at that date.
+        `SELECT id, planning_order_id FROM planning_events WHERE event_code LIKE 'ev-proj:%' AND planning_order_id IS NOT NULL AND updated_at < '2026-11-24'`);
     if (!rows.length) return;
     const ids = [...new Set(rows.map(r => Number(r.planning_order_id)).filter(Boolean))];
     for (let i = 0; i < rows.length; i += 100) {
