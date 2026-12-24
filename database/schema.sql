@@ -88,6 +88,10 @@ CREATE TABLE IF NOT EXISTS planning_orders (
     updated_at DATETIME NULL,
     INDEX idx_order_erp_order (erp_order_id),
     INDEX idx_order_po (po_number),
+    -- the board query looks every strip's order up by code (projection rows,
+    -- order total qty): without this the load scanned the table per strip
+    -- (60 s on live, 2026-12-24)
+    INDEX idx_order_code (order_code),
     INDEX idx_order_shipment (shipment_date),
     INDEX idx_order_status (planning_status)
 );
@@ -257,7 +261,8 @@ CREATE TABLE IF NOT EXISTS day_production_update_plan (
     updated_at DATETIME NULL,
     UNIQUE KEY uq_dpu_event_date (event_ref, save_date),
     INDEX idx_dpu_date (save_date),
-    INDEX idx_dpu_po (po_number)
+    INDEX idx_dpu_po (po_number),
+    INDEX idx_dpu_event (event_id)
 );
 
 -- 4.12 efficiency_profile: per line + product type efficiency (and the
