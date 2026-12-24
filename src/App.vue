@@ -14366,8 +14366,51 @@ function repairPeakRateCut(s, ev, lid, made, dayRec) {
 // never blocks the next production entry (planner, 2026-12-24, GSL-251384:
 // "1 unsaved change — save the plan first" with the Save button grey). The
 // next Save still writes those positions (derivedUnsavedIds).
+// Returns the saved strips the entry moved (the cut strip, the strips it
+// pushed) — persistProdCut writes their positions once the figures are in.
 function applyProdAbsorbed(s) {
+    const before = snapshotBoardState(s);
     try { withAutoAbsorb(s, () => applyProdUpdates(s)); }
+    finally { scheduleUnsavedRefresh(); }
+    const after = snapshotBoardState(s);
+    return Object.keys(after).filter(id => id.startsWith('db-') && !id.includes('-sp') && before[id] && !sameBarState(before[id], after[id]));
+}
+// PRODUCTION SAVE = THE STRIP IS SAVED (planner, 2026-12-24: "a click on Save
+// in the Production update window makes the strip shorter and saves it on
+// the board"). The positions the entry gave its strips go to the DB at once
+// — nothing is left for the plan's Save button. Only these strips are
+// written, and only while the board holds no change of the planner (the
+// production entry itself is refused otherwise). A failure costs nothing:
+// the board re-derives the cut on every open and the next Save writes it.
+async function persistProdCut(s, ids) {
+    try {
+        if (!s || !Array.isArray(ids) || !ids.length || getInstance() !== s) return;
+        if (whatIfActive.value || boardReadOnly.value) return;
+        const live = ids.filter(id => s.eventStore.getById(id));
+        if (!live.length || collectPendingChanges(s).length) return;
+        const sent = snapshotBoardState(s);
+        const res = await syncToApi(s, { eventIds : live, unitId : currentUnitId.value, by : authUser.value?.username });
+        if (!res?.success) throw new Error(res?.error || 'not saved');
+        const now = snapshotBoardState(s);
+        for (const id of live) {
+            // moved again meanwhile: that is the next save's
+            if (!now[id] || !sameBarState(sent[id], now[id])) continue;
+            if (boardDbState) boardDbState[id] = now[id];
+            const ev = s.eventStore.getById(id);
+            if (ev?.data) { ev.data.dbStart = now[id].start; ev.data.dbEnd = now[id].end; }
+        }
+        const uid = currentUnitId.value;
+        if (uid && boardUnitCache[uid]?.apiData) {
+            boardUnitCache[uid].apiData.events = serializeBoardEvents(s);
+            boardUnitCache[uid].apiData.assignments = serializeBoardAssignments(s);
+        }
+        boardSaveGen++;
+        if (res.adjusted?.length) console.warn('[production] the server stored some strips at another place:', res.adjusted);
+    }
+    catch (e) {
+        console.warn('[production] strip position not saved:', e.message);
+        toast(`Production saved — the strip's new position is not in the DB yet (${e.message}); the next plan Save writes it`, 'warn');
+    }
     finally { scheduleUnsavedRefresh(); }
 }
 function applyProdUpdates(s, { push = true, cut = true } = {}) {
@@ -15061,9 +15104,10 @@ function saveProdUpdate() {
         store[r.evId][puDate.value] = Math.max(0, Number(r.prodQty) || 0);
     }
     localStorage.setItem('mbm-prod-updates', JSON.stringify(store));
+    let cutIds = [];
     if (s) {
         pushUndo(s, `production update ${puDate.value}`);
-        applyProdAbsorbed(s);
+        cutIds = applyProdAbsorbed(s);
         autoCompleteFinished(s).then(() => buildPuRows());
     }
     else {
@@ -15088,6 +15132,7 @@ function saveProdUpdate() {
         saveDate      : puDate.value
     }));
     saveProdUpdatesDb(payload)
+        .then(res => { persistProdCut(s, cutIds); return res; })
         .then(res => toast(puDate.value >= isoInputDate(new Date())
             ? `Production of ${puDate.value} saved (${res.saved} row(s)) — a day still running: in the report only, the strips take it when the day is over`
             : `Production saved to fastreact DB (day_production_update_plan) — ${res.saved} row(s), strips updated`, 'ok'))
@@ -15503,7 +15548,7 @@ async function spSave() {
         // — known here at once: the curve lag judges the day against it
         for (const r of changed) if (r.planQ > 0 && !(Number(savedPlanStore[r.stripId]?.[r.d]) > 0)) (savedPlanStore[r.stripId] ||= {})[r.d] = r.planQ;
         pushUndo(s, `production update ${head.order}`);
-        applyProdAbsorbed(s);
+        const cutIds = applyProdAbsorbed(s);
         const payload = saveRows.map(r => {
             const h = heads[r.stripId];
             return {
@@ -15521,6 +15566,8 @@ async function spSave() {
             }
         }
         catch (e) { toast(`DB save failed (${e.message}) — saved locally only`, 'warn'); }
+        // …and the strip stands in the DB where the entry put it
+        await persistProdCut(s, cutIds);
         // production saved → a strip with nothing left to make leaves the
         // board, an order with no open strip left is completed
         await autoCompleteFinished(s);
@@ -18281,6 +18328,9 @@ onMounted(() => {
         s.eventStore.on({
             change() {
                 scheduleCapacityRefresh(s);
+                // the Save button's count follows EVERY change of the board —
+                // it is the same count the production update checks
+                scheduleUnsavedRefresh();
             }
         });
         installFrVScroll(s);
