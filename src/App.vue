@@ -24898,6 +24898,11 @@ body {
 
 /* Planned schedule dialog */
 .pl-dialog { width : 980px; max-width : 97vw; }
+/* 60 % of its former size (planner, 2026-12-26), like Strip / Order properties:
+   the window keeps real pixels (420 = 700 x 0.6, .cal-dialog's width won over the
+   980 above) so dragging still follows the pointer; its parts are scaled inside. */
+.cal-dialog.pl-dialog { width : 420px; }
+.pl-dialog > * { zoom : 0.6; }
 
 .pl-body { display : block; }
 
