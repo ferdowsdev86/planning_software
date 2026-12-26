@@ -22891,7 +22891,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
         <!-- Strip / Order properties dialog -->
         <Teleport to="body">
         <div v-if="propsOpen && !propsMin && propsRaw" class="cal-overlay" @click.self="propsOpen = false">
-            <div class="cal-dialog pr-dialog">
+            <div class="cal-dialog pr-dialog pr-props">
                 <div class="cal-title">
                     Strip / Order properties
                     <span class="cal-title-btns">
@@ -25299,6 +25299,11 @@ select.pl-groupby { width : 100%; max-width : 100%; font-size : 12px; text-align
 .st-btn { width : auto; padding : 6px 16px; }
 
 .pr-dialog { width : 920px; }
+/* Strip / Order properties: 60 % of its former size (planner, 2026-12-26). The
+   window itself keeps real pixels (552 = 920 x 0.6) so dragging by the title bar
+   still follows the pointer; its three parts are scaled inside it. */
+.cal-dialog.pr-props { width : 552px; }
+.pr-props > * { zoom : 0.6; }
 
 .pr-body {
     display : flex;
