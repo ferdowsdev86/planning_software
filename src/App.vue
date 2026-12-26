@@ -36,7 +36,7 @@ import { planDedupe, uncoveredRows, applyCeiling } from './dedupeService.mjs';
 import { orderLineRows, lineDayRows, prodBaseRef } from './orderLines.mjs';
 import { groupOffBoard, poolOffBoard, capToList, spillDone } from './findOffBoard.mjs';
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
-import { sahOfDays, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
+import { lineDaySah, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
 import { sameBarState, editedSince, keepEditsPending } from './savePending.mjs';
 import { savedStripId, splitUnsavedEntries, isSessionStripId } from './stripRef.mjs';
 import { spillSurplus } from './prodSpill.mjs';
@@ -12984,7 +12984,9 @@ const dpEffMatrix = computed(() => {
 });
 
 // Daily SAH matrix (the factory's "Daily SAH" sheet): every sewing line ×
-// date with the SAH planned on that day (Σ strips: day pieces × SMV ÷ 60), a
+// date with the SAH planned on that day (MP × the day's full plan hours × the
+// day's plan efficiency — the Day Man Hour, Plan Hours and Plan Efficiency
+// tabs' own figures; a day with no plan on the line carries nothing), a
 // Sub-Total per floor, the grand total, Total SAH and AVG daily SAH (÷ the
 // working days of the columns — the line's own off days excluded for a line).
 // Off-day columns stay in the sheet, marked and blank. All units: the lines
@@ -13224,10 +13226,6 @@ function generateDayPlan({ quiet = false } = {}) {
         for (const [k, v] of Object.entries(row.days)) {
             g.totals.days[k] = (g.totals.days[k] || 0) + v;
         }
-        // Daily SAH tab: the day's planned pieces × this strip's SMV ÷ 60
-        for (const [k, v] of Object.entries(sahOfDays(row.days, smv))) {
-            g.totals.daySah[k] = (g.totals.daySah[k] || 0) + v;
-        }
         // Day-wise applied efficiency, plan-qty weighted (Eff % summary row)
         for (const [k, e] of Object.entries(dailyEff)) {
             const q = dailyMap[k] || 0;
@@ -13235,6 +13233,22 @@ function generateDayPlan({ quiet = false } = {}) {
             g.totals.dayEffW[k] = (g.totals.dayEffW[k] || 0) + q * e;
             g.totals.dayEffQ[k] = (g.totals.dayEffQ[k] || 0) + q;
         }
+    }
+
+    // Daily SAH tab (planner, 2026-12-26: "man hour full hour × eff"): a line's
+    // SAH of a day = its MP × the day's FULL plan hours (the Plan Hours cell)
+    // × the day's plan efficiency (the Plan Efficiency cell) — dailySah.mjs.
+    // Worked out here, while this unit's board (its hours calendar) is loaded.
+    for (const g of byLine.values()) {
+        if (isHoldId(g.lineId)) continue;
+        const lineRef = { id : g.lineId, hours : s.resourceStore.getById(g.lineId)?.data?.hours };
+        const hours = {};
+        for (const k of Object.keys(g.totals.dayEffQ)) {
+            const d = new Date(k + 'T00:00:00');
+            hours[k] = (isOffDay(d) || isLineOffDay(d, g.lineId)) ? 0 : hmToHours(lineHoursLabel(lineRef, d));
+        }
+        const sah = lineDaySah({ manpower : g.totals.manpower, hours, effW : g.totals.dayEffW, effQ : g.totals.dayEffQ });
+        g.totals.daySah = dpMode.value === 'month' ? dpCollapseMonths(sah) : sah;
     }
 
     dpDates.value = dates;
@@ -20796,7 +20810,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'eff' }"
                         @click="dpView = dpView === 'eff' ? 'report' : 'eff'">📈 Plan Efficiency</button>
                     <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'sah' }"
-                        title="Line × day planned SAH (pieces × SMV ÷ 60), sub-totals, Total and AVG daily SAH"
+                        title="Line × day planned SAH (MP × the day's full plan hours × plan efficiency), sub-totals, Total and AVG daily SAH"
                         @click="dpView = dpView === 'sah' ? 'report' : 'sah'">⏱ Daily SAH</button>
                     <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'manhour' }"
                         title="Daily OT man hours per line: man power × hours beyond the normal day"

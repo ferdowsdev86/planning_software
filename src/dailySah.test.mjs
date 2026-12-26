@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sahOfDays, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
+import { sahOfDays, sahOfLineDay, lineDaySah, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
 
 test('sahOfDays: pieces × SMV ÷ 60 per day, empty days dropped', () => {
     assert.deepEqual(sahOfDays({ '2026-12-01' : 600, '2026-12-02' : 0 }, 12), { '2026-12-01' : 120 });
@@ -60,4 +60,30 @@ test('the sheet\'s own figures: Line 01+02, 23,373.1 SAH over 29 working days = 
     assert.equal(sahCell(783.6), '784');
     assert.equal(sahCell(0), '-');
     assert.equal(sahCell(undefined), '-');
+});
+
+test('sahOfLineDay: man power × full plan hours × efficiency', () => {
+    assert.equal(sahOfLineDay(47, 11, 80), 413.6);
+    assert.equal(sahOfLineDay(100, 11.5, 60), 690);
+    assert.equal(sahOfLineDay(47, 0, 80), 0, 'an off day carries nothing');
+    assert.equal(sahOfLineDay(47, 11, 0), 0, 'no plan, no SAH');
+    assert.equal(sahOfLineDay(null, 11, 80), 0);
+});
+
+test('lineDaySah: MP × the Plan Hours cell × the Plan Efficiency cell, day by day', () => {
+    const sah = lineDaySah({
+        manpower : 47,
+        hours    : { d1 : 11, d2 : 9, d3 : 0, d4 : 11, d5 : 11 },
+        // d1 one strip at 80 %; d2 two strips (300 pcs at 60 %, 100 pcs at 80 % → 65 %);
+        // d3 planned but an off day; d4 a learning-curve day at 32 %; d5 nothing planned
+        effW     : { d1 : 400 * 80, d2 : 300 * 60 + 100 * 80, d3 : 100 * 80, d4 : 150 * 32 },
+        effQ     : { d1 : 400, d2 : 400, d3 : 100, d4 : 150, d5 : 0 }
+    });
+    assert.deepEqual(Object.keys(sah), ['d1', 'd2', 'd4']);
+    assert.ok(Math.abs(sah.d1 - 413.6) < 1e-9);
+    assert.ok(Math.abs(sah.d2 - 47 * 9 * 0.65) < 1e-9);
+    assert.ok(Math.abs(sah.d4 - 47 * 11 * 0.32) < 1e-9);
+    // never more than the line's man hours while the efficiency is ≤ 100 %
+    for (const [k, v] of Object.entries(sah)) assert.ok(v <= 47 * 11, k);
+    assert.deepEqual(lineDaySah(), {});
 });

@@ -1,5 +1,15 @@
 // Daily SAH (Day Plan Report tab — the factory's "Daily SAH" sheet):
-//   line × day  planned SAH = Σ strips  pieces planned that day × SMV ÷ 60
+//   line × day  planned SAH = the line's man hours of the day × the day's plan
+//                efficiency = MP × the day's FULL plan hours × Eff % ÷ 100
+//                (planner, 2026-12-26: "man hour full hour × eff" — not the
+//                pieces × SMV ÷ 60 of the strips, which counted a strip's
+//                left-over pieces lumped on one day and over-lapping strips,
+//                so a 47-people line showed 540 / 1,396 SAH on an 11.5-h day).
+//                MP = the MP column, hours = the Plan Hours tab's cell, Eff =
+//                the Plan Efficiency tab's cell (plan-qty weighted over the
+//                day's strips, learning-curve days at their ramp figure) — so
+//                the three tabs agree cell by cell. A day with no plan on the
+//                line (no efficiency) or an off day (no hours) carries nothing.
 //   per floor ("Unit-1", "Unit-2") a Sub-Total row, then the grand total
 //   Total SAH     = the row's SAH over the columns shown
 //   AVG daily SAH = Total SAH ÷ WORKING days (an off day is not a day the
@@ -15,6 +25,31 @@ export function sahOfDays(days, smv) {
     const m = num(smv);
     for (const [k, q] of Object.entries(days || {})) {
         const v = num(q) * m / 60;
+        if (v > 0) out[k] = v;
+    }
+    return out;
+}
+
+/** One line, one day: man power × the day's full plan hours × efficiency % */
+export function sahOfLineDay(manpower, hours, effPct) {
+    const v = num(manpower) * num(hours) * num(effPct) / 100;
+    return v > 0 ? v : 0;
+}
+
+/**
+ * A line's day SAH from the report's own figures.
+ * @param {{ manpower : number, hours : Object<string, number>,
+ *           effW : Object<string, number>, effQ : Object<string, number> }} p
+ *   hours — { day : the line's full plan hours (0 / missing = off) }
+ *   effW / effQ — the Plan Efficiency tab's sums: Σ qty × eff and Σ qty per
+ *   day; the day's efficiency is their ratio, rounded as the tab prints it
+ * @returns {Object<string, number>} { day : SAH } — only days with a figure
+ */
+export function lineDaySah({ manpower, hours = {}, effW = {}, effQ = {} } = {}) {
+    const out = {};
+    for (const [k, q] of Object.entries(effQ || {})) {
+        if (!(num(q) > 0)) continue;
+        const v = sahOfLineDay(manpower, hours?.[k], Math.round(num(effW?.[k]) / num(q)));
         if (v > 0) out[k] = v;
     }
     return out;
