@@ -12880,6 +12880,29 @@ function dpErpCmOf(raw) {
     }
     return null;
 }
+// Group Qty = the MBM order's quantity, the figure the Orders list shows as
+// Order Qty (planner, 2026-12-26: 27SUJCP007 read 589 / 5,310 / 637 … — each
+// strip's own PO Qty — on rows of ONE order of 32,694). Same source as the
+// list, never a second calculation: the ERP order header the server sends
+// with every bar (raw.orderQtyNow = mr_order_entry.order_qty, orderCeiling.mjs),
+// a GSL (OS) order's own quantity (os_orders.order_qty), else the Orders list
+// row itself when the list is loaded. Only a bar the server has not seen yet
+// (dropped, not saved) with no list loaded falls back to what the bar knows.
+// An order-level figure repeated on every row of the order: never totalled.
+function dpOrderQtyOf(raw, fallback = 0) {
+    const now = Number(raw?.orderQtyNow);
+    if (now > 0) return now;
+    const code = String(mbmOrderNo(raw?.po, raw?.mbmOrder) || '').trim();
+    const os = erpOrderInfo[code]?.os || (raw?.os?.code === code ? raw.os : null);
+    if (Number(os?.qty) > 0) return Number(os.qty);
+    if (code) {
+        const hit = erpAllBase.find(r => r.mbmOrder === code && Number(r.orderQty) > 0);
+        if (hit) return Number(hit.orderQty);
+    }
+    if (Number(raw?.erpQty) > 0) return Number(raw.erpQty);
+    if (Number(raw?.fullOrderQty) > 0) return Number(raw.fullOrderQty);
+    return fallback;
+}
 const dpCostBenefit = computed(() => {
     void dpFilterTick.value;
     const s = getInstance();
@@ -13141,7 +13164,7 @@ function generateDayPlan({ quiet = false } = {}) {
             buyer       : dpBuyerOf(raw),
             mbm         : barOrderNo(raw) || raw.mbmOrder || mbmOrderNo(raw.po),
             pcd         : raw.pcd ? fmtDdMmYy(raw.pcd) : '—',
-            groupQty    : poQty,
+            groupQty    : dpOrderQtyOf(raw, poQty),
             style       : dpStyleOf(raw) || '—',
             itemName    : pType,
             code        : String(raw.po || '').replace(/\D/g, '').slice(-6) || '—',
