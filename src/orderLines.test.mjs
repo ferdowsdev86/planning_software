@@ -79,7 +79,7 @@ test('a line\'s dates: strip after strip, running plan, status by date', () => {
         ['2026-11-28', 'a', 0, 500, '', 'Pending', true, true],
         ['2026-11-29', 'a', 500, 1000, '', 'Today — pending', true, false],
         ['2026-11-29', 'b', 100, 1100, 80, 'Updated', true, false],
-        ['2026-11-30', 'b', 600, 1700, '', 'Future', true, false]
+        ['2026-11-30', 'b', 600, 1700, '', 'Future', false, false]
     ]);
     assert.equal(rows[0].wd, 'Fri');
     assert.equal(rows[0].lines, 'Line 1');
@@ -112,4 +112,48 @@ test('production of strips off the board: read-only rows, one per date', () => {
         ['2026-11-28', false, '', true, '', 'Pending']
     ]);
     assert.deepEqual(lineDayRows(), []);
+});
+
+test('a strip planned ahead of today: the last working days take its production, a future day does not', () => {
+    // CEIL Line 01, 26H1LEV636 on 25/12: planned 26 → 27/12, already sewn on the line
+    const rows = lineDayRows({
+        today : '2026-12-25', recent : ['2026-12-24', '2026-12-23', '2026-12-22'],
+        strips : [{ id : 'db-18999', plan : { '2026-12-26' : { q : 1885 }, '2026-12-27' : { q : 1466 } }, actual : {} }]
+    });
+    assert.deepEqual(rows.map(r => [r.d, r.planQ, r.status, r.editable]), [
+        ['2026-12-22', 0, 'Pending — before the plan', true],
+        ['2026-12-23', 0, 'Pending — before the plan', true],
+        ['2026-12-24', 0, 'Pending — before the plan', true],
+        ['2026-12-26', 1885, 'Future', false],
+        ['2026-12-27', 1466, 'Future', false]
+    ]);
+    assert.equal(rows[2].cumPlan, 0);
+    assert.equal(rows[4].cumPlan, 3351);
+});
+
+test('a figure already saved on a future day can still be corrected', () => {
+    const rows = lineDayRows({
+        today : '2026-12-26', recent : ['2026-12-24'],
+        strips : [{ id : 'a', plan : { '2026-12-26' : { q : 900 }, '2026-12-27' : { q : 900 } }, actual : { '2026-12-27' : { qty : 1000, manual : true } } }]
+    });
+    assert.deepEqual(rows.map(r => [r.d, r.status, r.editable]), [
+        ['2026-12-24', 'Pending — before the plan', true],
+        ['2026-12-26', 'Today — pending', true],
+        ['2026-12-27', 'Updated', true]
+    ]);
+});
+
+test('recent days: under the line\'s first strip only, not when a strip has a day before today, never on the Holding Row', () => {
+    const ahead = [
+        { id : 'h', hold : true, plan : { '2026-12-28' : { q : 500 } }, actual : {} },
+        { id : 'b', plan : { '2026-12-27' : { q : 500 } }, actual : {} },
+        { id : 'c', plan : { '2026-12-28' : { q : 500 } }, actual : {} }
+    ];
+    const rows = lineDayRows({ today : '2026-12-26', recent : ['2026-12-24', '2026-12-23', '2026-12-24'], strips : ahead });
+    assert.deepEqual(rows.filter(r => r.early).map(r => [r.d, r.stripId]), [['2026-12-23', 'b'], ['2026-12-24', 'b']]);
+    // a strip of the line already has 24/12: its days are the days to type on
+    const running = [{ id : 'a', plan : { '2026-12-24' : { q : 300 }, '2026-12-26' : { q : 300 } }, actual : {} }, ...ahead];
+    assert.equal(lineDayRows({ today : '2026-12-26', recent : ['2026-12-24', '2026-12-23'], strips : running }).filter(r => r.early).length, 0);
+    // a Holding Row lane has no days at all
+    assert.equal(lineDayRows({ today : '2026-12-26', recent : ['2026-12-24'], strips : [ahead[0]] }).filter(r => r.early).length, 0);
 });

@@ -4,7 +4,7 @@ import { BryntumSchedulerPro } from '@bryntum/schedulerpro-vue-3';
 import HighLevelBoard from './HighLevelBoard.vue';
 import {
     schedulerProConfig, uiHooks, colorState, searchState, stripNotesFor, noteKeyOf, stripNotesOf, setStripNotes, tipPoQuery, tipKeyOf, tipDataFromCache, warmTipCache, fetchBarHistory, barHistoryIds, invalidateBarHistory, buyerColorOf, autoBuyerColor, buyerKey, textOnColor, BUYER_PALETTE, styleColorOf, productTypeColor, PLAN_STATE_COLORS, recalcCapacity, planOrderDrop,
-    pushFollowers, pullFlushFollowers, packBoardGaps, enforceSequentialLines, buildLineIndex, computeInsertStart, invalidateBarsByLine, barsOnLine, tryMergeAdjacent, keptApart, joinSideBySide, splitBarIntoPieces, mergeBars, nextStripEventCode, noteManualGap, lineIdOf, isHoldingRes, isSewingRes, isHoldId, firstHoldId, pickHoldId, floorLabelOf, setBarTooltipEnabled, removedDbEventIds, applyLearningCurves, deriveLcForPlacement, invalidateWorkDayCache,
+    pushFollowers, pullFlushFollowers, packBoardGaps, enforceSequentialLines, buildLineIndex, computeInsertStart, invalidateBarsByLine, barsOnLine, tryMergeAdjacent, keptApart, joinSideBySide, splitBarIntoPieces, mergeBars, nextStripEventCode, noteManualGap, lineIdOf, isHoldingRes, isSewingRes, isHoldId, firstHoldId, pickHoldId, floorLabelOf, setBarTooltipEnabled, removedDbEventIds, finishedDbEventIds, applyLearningCurves, deriveLcForPlacement, invalidateWorkDayCache,
     refreshGrandTotals, beginBoardInteraction, endBoardInteraction, isBoardInteracting, BAR_H_RATIO,
     applyLineFormulaDuration, sopForRaw, lineCalcParams, tooltipEfficiency, simulateStrip, lcAtDone, rampDaysRun, holdCapacitySet, itemLabelOf, headerDayQty, prof, splitTargetAt, splitRunKeeping
 } from './AppConfig.js';
@@ -2434,6 +2434,7 @@ function applyApiBoardData(s, data) {
     // The board is rebuilt from the DB: a removal noted on the previous
     // picture but never saved is void — its bar is back on the screen
     removedDbEventIds.clear();
+    finishedDbEventIds.clear();
     resetUndoHistory();   // the history belongs to the picture that was on screen
     clearDayPlanChips();
     // Every board open (fresh or cached) refreshes the shared efficiency
@@ -9648,7 +9649,10 @@ async function removeFinishedStrips(s, pieces, note) {
         const sid = String(ev.id);
         if (sid.startsWith('db-') && !sid.includes('-sp')) {
             const dbId = Number(sid.slice(3).split('-')[0]);
-            if (dbId) removedDbEventIds.add(dbId);
+            // FINISHED, not unplanned: the save tells the server, which closes
+            // the PO rows this strip alone stood for — its unsewn rest never
+            // comes back as a pool row / rest strip / top-up (stripDone.mjs)
+            if (dbId) { removedDbEventIds.add(dbId); finishedDbEventIds.add(dbId); }
         }
         const asgn = s.assignmentStore?.records?.filter(a => String(a.eventId ?? a.event?.id) === sid) || [];
         if (asgn.length) s.assignmentStore.remove(asgn);
@@ -9679,13 +9683,20 @@ async function finishStrip(s, ev) {
     const erpChk = orderErpOpen(code ? s.eventStore.records.map(e => e.data?.raw)
         .filter(r => r && !r.stage && String(r.mbmOrder || '') === code)
         .map(r => ({ id : r.id, qty : Number(r.groupQty) > 0 ? Number(r.groupQty) : (Number(r.orderQty) > 0 ? Number(r.orderQty) : (Number(r.baseQty) || Number(r.qty) || 0)), sewn : Number(r.groupSewn) || 0 })) : []);
+    // a projection strip has no PO rows of its own to close: finished as the
+    // order's last strip, the ORDER is what the planner completed (left open,
+    // the board planned the projection again on its next open)
+    const isProj = orderTypeOf(raw.po, raw.orderType) !== 'confirm';
     await removeFinishedStrips(s, [ev], null);
     const othersOpen = code && s.eventStore.records.some(e => {
         const r = e.data?.raw;
         return r && !r.stage && String(r.mbmOrder || '') === code && r.status !== 'completed';
     });
-    if (code && !othersOpen && erpChk.open) {
-        toast(`Strip ${label} completed and removed — order ${code} stays OPEN: the ERP shows ${fmtQty(erpChk.sewn)} of ${fmtQty(erpChk.planQty)} plan pcs sewn (${fmtQty(erpChk.short)} to go). Tick it complete in the Orders list if it really is finished`, 'warn');
+    if (code && !othersOpen && erpChk.open && !isProj) {
+        // the strip's own quantity is closed with it (its PO rows are completed
+        // — stripDone.mjs): nothing of it returns to the board; what stays to
+        // plan is the order's OTHER quantity, if it has any
+        toast(`Strip ${label} completed and removed — its quantity is closed and will not come back to the board. Order ${code} stays OPEN: the ERP shows ${fmtQty(erpChk.sewn)} of ${fmtQty(erpChk.planQty)} plan pcs sewn. Tick it complete in the Orders list if the whole order is finished`, 'warn');
     }
     else if (code && !othersOpen) {
         try {
@@ -9714,7 +9725,7 @@ async function completeOrders(codes) {
                 const sid = String(ev.id);
                 if (sid.startsWith('db-') && !sid.includes('-sp')) {
                     const dbId = Number(sid.slice(3).split('-')[0]);
-                    if (dbId) removedDbEventIds.add(dbId);
+                    if (dbId) { removedDbEventIds.add(dbId); finishedDbEventIds.add(dbId); }
                 }
             }
             if (drop.length) {
@@ -15087,6 +15098,12 @@ function saveProdUpdate() {
     // no board open: the rows are other boards' bars — the DB save alone
     // (their strips pick the figures up when that board loads)
     const s = getInstance();
+    // a day that has not come has no production: the board would never count
+    // it (it counts up to yesterday) and the strip would stay as long as it is
+    if (String(puDate.value || '') > ymdOf(new Date())) {
+        toast(`⚠ ${puDate.value} এখনো আসেনি — ভবিষ্যতের তারিখে production save হয় না। যে দিনের production, সেই তারিখ বেছে নিন (a future date takes no production)`, 'warn');
+        return;
+    }
     if (prodNeedsSavedBoard(s)) return;
     const store = loadProdStore();
     const typed = puRows.value.filter(r => !r.fromErp && r.prodQty !== '' && r.prodQty != null);
@@ -15156,6 +15173,7 @@ const spRec  = shallowRef(null);
 const spRows = ref([]);
 const spHead = ref(null);
 const spBusy = ref(false);
+const spTodayYmd = computed(() => ymdOf(new Date()));
 const spComplete = ref(false);   // "Mark strip complete" tick — Save then finishes THIS strip (order completes when it was the last open one)
 // The ORDER's Sew rows, one per line (FastReact "Update Progress": Updated ·
 // Balance · Allocated Quantity · Group · Row — planner, 2026-11-29): a click
@@ -15174,7 +15192,21 @@ function spShowLine(key) {
     const d = spData.lines.get(key);
     spSel.value = key;
     spUndated.value = d ? Math.round(d.undated || 0) : 0;
-    spRows.value = d ? lineDayRows({ strips : d.strips, finished : d.finished, today : ymdOf(new Date()) }) : [];
+    spRows.value = d ? lineDayRows({ strips : d.strips, finished : d.finished, today : ymdOf(new Date()), recent : spRecentDays() }) : [];
+}
+// the last working days before today (5 calendar days back): where a strip
+// planned ahead of today takes the production its line already made
+// (orderLines.mjs lineDayRows — a figure on a future day never reaches the board)
+function spRecentDays() {
+    const out = [], d = new Date();
+    d.setHours(0, 0, 0, 0);
+    for (let i = 0; i < 5; i++) {
+        d.setDate(d.getDate() - 1);
+        let off = false;
+        try { off = !!isOffDay(d); } catch { off = false; }
+        if (!off) out.push(ymdOf(d));
+    }
+    return out;
 }
 function spSelectLine(key) {
     if (key === spSel.value) return;
@@ -15464,7 +15496,7 @@ async function spBuild() {
             // part of the line's Updated, without a date to show it on
             const dated = Object.values(actual).reduce((t, a) => t + (Number(a.qty) || 0), 0);
             L.undated += Math.max(0, Math.min(st.qty, Math.max(0, st.made)) - dated);
-            L.strips.push({ id : st.id, plan : dayPlanMap(s, st.ev, st.lid),
+            L.strips.push({ id : st.id, hold : st.hold, plan : dayPlanMap(s, st.ev, st.lid),
                 label : manyOn(st.lineKey) ? `${h.po}${h.color && h.color !== '—' ? ' · ' + h.color : ''} · ${fmtQty(h.orderQty)}` : '', actual });
             lines.set(st.lineKey, L);
         }
@@ -15559,7 +15591,13 @@ async function spSave() {
         });
         try {
             const res = await saveProdUpdatesDb(payload);
-            toast(`Production saved — ${res.saved} day(s) of ${head.order} on ${spSelLine.value?.line || head.line} (day_production_update_plan), strip updated`, 'ok');
+            const todayY = ymdOf(new Date());
+            const later = saveRows.filter(r => r.d >= todayY && r.prodQty > 0);
+            if (later.length === saveRows.length && later.length) {
+                // the running day is not the board's (prodDayRules): no cut today
+                toast(`Production saved — ${head.order}: আজকের (${fmtDate(new Date())}) figure report-এ আছে; board-এর strip কাল থেকে ছোট হবে (চলতি দিনের production board থেকে বাদ যায় না)। গতকাল পর্যন্ত production হলে সেই তারিখের ঘরে লিখুন`, 'warn');
+            }
+            else toast(`Production saved — ${res.saved} day(s) of ${head.order} on ${spSelLine.value?.line || head.line} (day_production_update_plan), strip updated`, 'ok');
             if (spill.moved.length) {
                 const q = spill.moved.reduce((t, m) => t + m.qty, 0);
                 toast(`${fmtQty(q)} pcs ছিল ওই strip-এর বাকি qty-র বেশি — ${head.order}-এর এই line-এর অন্য strip-এ ধরা হয়েছে (${fmtQty(q)} pcs beyond that strip went to the order's other strip on the line)`, 'ok');
@@ -21305,9 +21343,10 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     </div>
                     <div v-if="spUndated > 0" class="st-hint sp-undated">ℹ এই line-এর strip-এ ERP-র sewing output আরও <b>{{ fmtQty(spUndated) }}</b> pcs আছে যার দিন production table-এ save করা নেই — উপরের Updated-এ ধরা আছে, নিচের তারিখের ঘরে নেই</div>
                     <div v-if="spOutside > 0" class="st-hint sp-undated">ℹ এই order-এর strip-গুলোর PO-তে ERP-র আরও <b>{{ fmtQty(spOutside) }}</b> pcs sewing আছে যা কোনো line-এর strip-এ ধরা নেই (strip plan হওয়ার আগে sewn) — ERP মোট = Updated {{ fmtQty(spLineTotal.updated) }} + {{ fmtQty(spOutside) }}</div>
+                    <div v-if="spRows.some(r => r.early || r.d >= spTodayYmd)" class="st-hint sp-undated">ℹ Board গতকাল পর্যন্ত production গোনে: <b>আজকের</b> ঘরের figure report-এ থাকে, strip ছোট হয় কাল; <b>Future</b> তারিখে লেখা যায় না<template v-if="spRows.some(r => r.early)"> · এই strip-এর plan আজকের পরে — line আগেই sew করে থাকলে উপরের <b>“Pending — before the plan”</b> তারিখগুলোতে লিখুন, strip তখনই ছোট হবে</template></div>
                     <label v-if="spHead && spSel === spHead.lineKey" class="sp-complete">
                         <input v-model="spComplete" type="checkbox">
-                        Mark strip complete — Save করলে এই strip টা finished হয়ে board থেকে সরে যাবে · order-এর আর কোনো open strip না থাকলে order complete হবে, Orders list-এ completed দেখাবে
+                        Mark strip complete — Save করলে এই strip টা finished হয়ে board থেকে সরে যাবে (production পুরো update না থাকলেও — বাকি qty আর board-এ ফিরবে না) · order-এর আর কোনো open strip না থাকলে order complete হবে, Orders list-এ completed দেখাবে
                         <span class="ls-dim">({{ spHead.mbmOrder || spHead.order }} · PO {{ spHead.po }} · {{ fmtQty(spHead.orderQty) }} pcs · {{ spHead.line }} — যে strip-এ right-click করেছেন)</span>
                     </label>
                     <div class="st-actions">

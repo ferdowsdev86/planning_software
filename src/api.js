@@ -10,7 +10,7 @@ import {
     addCalDays, randSmv, productTypeFor, LINES, LINE_BY_ID, STAGE_RESOURCES,
     workingMinutesBetween, planQtyOf, planLeftOf, mergeErpInfo, isLateVsTarget, erpOrderInfo, osSnapshotOf, mbmOrderNo
 } from './planningData.js';
-import { lineIdOf, removedDbEventIds, isHoldId, floorLabelOf } from './AppConfig.js';
+import { lineIdOf, removedDbEventIds, finishedDbEventIds, isHoldId, floorLabelOf } from './AppConfig.js';
 
 // API base resolution with a Local / AWS switch.
 //
@@ -1811,9 +1811,12 @@ export async function syncToApi(scheduler, { eventIds = null, unitId = null, pla
     // board) must be cancelled in the DB or they resurrect on reload
     // — and never a bar that is on the screen (a removal noted before a
     // reload brought the bar back must not delete it now)
+    // (a strip that is back on the screen — Undo — is not finished either)
+    for (const id of finishedDbEventIds) if (scheduler.eventStore.getById(`db-${id}`)) finishedDbEventIds.delete(id);
     const removed = [...removedDbEventIds]
         .filter(id => !scheduler.eventStore.getById(`db-${id}`))
-        .map(id => ({ id }));
+        // complete : the strip left the board FINISHED (server/stripDone.mjs)
+        .map(id => (finishedDbEventIds.has(id) ? { id, complete : true } : { id }));
     // A dead connection must fail fast with a clear error, not hang the save
     const ctrl = new AbortController();
     // A whole-board save (auto plan: 400+ bars, ~5 DB round trips each over
@@ -1829,7 +1832,7 @@ export async function syncToApi(scheduler, { eventIds = null, unitId = null, pla
         });
         clearTimeout(timer);
         const outW = await resW.json();
-        if (outW?.success) removedDbEventIds.clear();
+        if (outW?.success) { removedDbEventIds.clear(); finishedDbEventIds.clear(); }
         return outW;
     }
     // Every DB bar on THIS board: the server's overlap check may only treat
@@ -1887,7 +1890,7 @@ export async function syncToApi(scheduler, { eventIds = null, unitId = null, pla
     if (total <= SYNC_CHUNK) {
         const out = await postSync({ updated, added, removed }, allVisible);
         clearTimeout(timer);
-        if (out?.success) removedDbEventIds.clear();
+        if (out?.success) { removedDbEventIds.clear(); finishedDbEventIds.clear(); }
         return out;
     }
     const pendingUpd = new Set(updated.map(u => String(u.id)));
@@ -1916,6 +1919,7 @@ export async function syncToApi(scheduler, { eventIds = null, unitId = null, pla
     }
     clearTimeout(timer);
     removedDbEventIds.clear();
+    finishedDbEventIds.clear();
     return merged;
 }
 

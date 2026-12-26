@@ -26,6 +26,7 @@ import { osPlannedByPo, takeFromMrRows } from './osTwin.mjs';
 import { listCeilingOf, isGslCode } from './listCeiling.mjs';
 import { scopeToList } from './osListScope.mjs';
 import { orderCeilings, topUpGap } from './orderCeiling.mjs';
+import { STRIP_DONE_KEY, STRIP_DONE_REASON, STRIP_DONE_SQL, stripDoneNotes, finishedStripRows, groupRowsDone } from './stripDone.mjs';
 
 const {
     DB_HOST = '10.135.50.27',
@@ -586,12 +587,13 @@ async function attachGroupTotals(events) {
         pool.query(`SELECT id, order_quantity, erp_po_id, po_number, prod_unit, unit_id, shipment_date, order_code FROM planning_orders
                      WHERE id IN (${ph}) AND (erp_po_id IS NULL OR erp_po_id NOT LIKE 'proj-%')
                        AND planning_status != 'cancelled'`, all),
-        pool.query(`SELECT e.planning_order_id, MAX(e.planned_quantity) AS planned_quantity, SUM(d.prod_qty) AS made
+        /* …and a strip the planner marked complete counts whatever was entered on it */
+        pool.query(`SELECT e.planning_order_id, MAX(e.planned_quantity) AS planned_quantity, COALESCE(SUM(d.prod_qty), 0) AS made
                       FROM planning_events e
-                      JOIN day_production_update_plan d ON d.event_id = e.id
+                      LEFT JOIN day_production_update_plan d ON d.event_id = e.id
                      WHERE e.event_status = 'cancelled' AND e.planning_order_id IN (${ph})
                      GROUP BY e.id, e.planning_order_id
-                    HAVING SUM(d.prod_qty) > 0`, all)
+                    HAVING COALESCE(SUM(d.prod_qty), 0) > 0 OR MAX(${STRIP_DONE_SQL('e')}) = 1`, all)
     ]);
     const qtyOf = new Map(rows.map(r => [Number(r.id), Number(r.order_quantity) || 0]));
     const doneOf = new Map();
@@ -1657,18 +1659,27 @@ app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
         const reusedIds = new Set(mapped.filter(m => m.eventId != null && addedCodes.has(String(m.eventCode || ''))).map(m => Number(m.eventId)));
         for (const ev of events.removed || []) {
             if (reusedIds.has(Number(ev.id))) continue;
-            const [[gone]] = await conn.query('SELECT planning_order_id, notes, event_code FROM planning_events WHERE id = ?', [ev.id]);
+            const [[gone]] = await conn.query('SELECT planning_order_id, notes, event_code, planned_quantity FROM planning_events WHERE id = ?', [ev.id]);
             if (gone && addedCodes.has(String(gone.event_code || ''))) continue;
-            await conn.query("UPDATE planning_events SET event_status = 'cancelled', updated_at = NOW() WHERE id = ?", [ev.id]);
+            let ng = {};
+            try { ng = JSON.parse(gone?.notes || '{}') || {}; } catch { /* no group */ }
+            // a strip that left the board FINISHED (Mark strip complete, or its
+            // production reached the plan quantity) — not one the planner unplanned
+            const done = !!ev.complete && !!gone;
+            if (done) {
+                await conn.query("UPDATE planning_events SET event_status = 'cancelled', notes = ?, updated_at = NOW() WHERE id = ?",
+                    [JSON.stringify(stripDoneNotes(ng, { by : savedBy, at : new Date().toISOString(), qty : gone.planned_quantity })), ev.id]);
+            }
+            else await conn.query("UPDATE planning_events SET event_status = 'cancelled', updated_at = NOW() WHERE id = ?", [ev.id]);
             if (gone) {
-                let ng = {};
-                try { ng = JSON.parse(gone.notes || '{}') || {}; } catch { /* no group */ }
-                await releaseOrderRows(conn, [gone.planning_order_id, ...(Array.isArray(ng.idList) ? ng.idList : [])]);
+                const rowIds = [gone.planning_order_id, ...(Array.isArray(ng.idList) ? ng.idList : [])];
+                if (done) await completeStripRows(conn, rowIds);
+                else await releaseOrderRows(conn, rowIds);
             }
             await conn.query(
-                `INSERT INTO planning_change_logs (project_id, event_id, action_type, new_data, changed_by, changed_at, ip_address)
-                 VALUES (?, ?, 'remove', ?, 1, NOW(), ?)`,
-                [projectId, ev.id, savedBy ? JSON.stringify({ _by : savedBy }) : null, req.ip]
+                `INSERT INTO planning_change_logs (project_id, event_id, action_type, new_data, reason, changed_by, changed_at, ip_address)
+                 VALUES (?, ?, 'remove', ?, ?, 1, NOW(), ?)`,
+                [projectId, ev.id, savedBy ? JSON.stringify({ _by : savedBy }) : null, done ? STRIP_DONE_REASON : null, req.ip]
             );
         }
 
@@ -2719,6 +2730,12 @@ app.post(`${BASE}/orders/reopen`, async (req, res) => {
             await conn.beginTransaction();
             const ph = codes.map(() => '?').join(',');
             await conn.query(`DELETE FROM planning_completed_orders WHERE order_code IN (${ph})`, codes);
+            // …and its finished strips no longer stand for their quantity: the
+            // re-opened rows are to plan in full again (completeStripRows)
+            await conn.query(
+                `UPDATE planning_events e JOIN planning_orders po ON po.id = e.planning_order_id
+                    SET e.notes = REPLACE(e.notes, '"${STRIP_DONE_KEY}"', '"${STRIP_DONE_KEY}Reopened"')
+                  WHERE po.order_code IN (${ph}) AND e.event_status = 'cancelled' AND ${STRIP_DONE_SQL('e')}`, codes);
             await conn.query(
                 `UPDATE planning_orders SET planning_status = 'unplanned', updated_at = NOW()
                  WHERE order_code IN (${ph}) AND planning_status = 'completed'`, codes);
@@ -3052,6 +3069,40 @@ async function releaseOrderRows(conn, ids) {
         free);
 }
 
+// A FINISHED STRIP'S QUANTITY NEVER COMES BACK (planner, 2026-12-26: "a strip
+// marked complete must leave the board even when its production is not
+// updated in full — it does not"). Live that day: 27H1LEV037's strip (3,780
+// pcs, 1,045 entered) was completed at 10:50 and stood on the Holding Row
+// again at 11:01 with 110 pcs; 26SPJCP100's completed strips came back as
+// …-SEW-REST strips with the very same quantity at the next 15-minute sync.
+// The cancel released the strip's PO rows to 'unplanned' like any unplanned
+// strip, so everything that puts "quantity planned nowhere" on the board —
+// the pool (the board plans new pool rows by itself), the stranded-row
+// parking, the order top-up — brought it back for what the ERP had not sewn.
+// Now the rows the finished strip alone stood for are COMPLETED (the status
+// the pool, the parking, the top-up and the ERP sync all leave alone; Re-open
+// in the Orders list brings them back). A row another live strip still
+// carries — on a line or parked — is that strip's and stays as it is.
+async function completeStripRows(conn, ids) {
+    const list = [...new Set(ids.map(Number).filter(Boolean))];
+    if (!list.length) return [];
+    const onLine = await coveredRowIds(conn, list);
+    const held   = await anchoredRowIds(conn, list);
+    const { complete, release } = finishedStripRows(list, { onLine, held });
+    if (complete.length) {
+        await conn.query(
+            `UPDATE planning_orders po
+                SET po.planning_status = 'completed', po.updated_at = NOW()
+              WHERE po.id IN (${complete.map(() => '?').join(',')})
+                AND po.planning_status IN ('fully_planned', 'partially_planned', 'unplanned')
+                AND (po.erp_po_id IS NULL OR po.erp_po_id NOT LIKE 'proj-%')`,
+            complete);
+    }
+    // (a projection row has no quantity of its own to close: it follows its bar)
+    await releaseOrderRows(conn, [...complete, ...release]);
+    return complete;
+}
+
 // Order-status reconciliation: a confirm PO row that reads planned
 // (fully_planned / partially_planned) while NO live bar on a line stands for
 // it is a row the pool cannot see — its quantity is planned nowhere and no
@@ -3163,8 +3214,13 @@ async function topUpOrderGaps(conn) {
              bar" and came back a second time as a top-up (27H1LEV052,
              2026-12-24: 6,973 parked + a 7,615-pc top-up for an order of
              10,719; 42 live orders stood over their quantity) */
-          WHERE e.event_status != 'cancelled' AND e.production_stage = 'sewing'
-            AND NOT (e.event_code LIKE '%-SEW-TOPUP' AND (r.id IS NULL OR r.resource_code LIKE 'HOLD-%'))
+          /* …and a strip that left the board FINISHED still stands for its plan
+             quantity while its row is open (a piece of a split row: the other
+             pieces keep the row) — else its unsewn part came back as a top-up */
+          WHERE e.production_stage = 'sewing'
+            AND ((e.event_status != 'cancelled'
+                  AND NOT (e.event_code LIKE '%-SEW-TOPUP' AND (r.id IS NULL OR r.resource_code LIKE 'HOLD-%')))
+              OR (e.event_status = 'cancelled' AND ${STRIP_DONE_SQL('e')} AND po.planning_status NOT IN ('completed', 'cancelled')))
           GROUP BY po.order_code`);
     const barOf = new Map(bars.map(b => [b.order_code, b]));
     const short = rows
@@ -4349,7 +4405,10 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
                     unit_id          : first.unit_id,
                     // fully planned = every PO on a line (or every PO parked: the
                     // list shows that as "holding"); a mix is partly planned
-                    planning_status  : allPlanned && (lineRows.length === memberRows.length || !lineRows.length) ? 'fully_planned'
+                    // (every PO row closed with its finished strip: a completed row
+                    // of the list, not quantity still to plan — stripDone.mjs)
+                    planning_status  : groupRowsDone(memberRows) ? 'completed'
+                                     : allPlanned && (lineRows.length === memberRows.length || !lineRows.length) ? 'fully_planned'
                                      : somePlanned ? 'partially_planned' : 'unplanned',
                     planned_qty     : lineRows.reduce((t, m) => t + (Number(m.po_qty) || 0), 0),
                     planned_lines    : lineNames.join(', '),
@@ -4386,6 +4445,10 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
             if (completedSet.has(r.order_code)) {
                 r.planning_status = 'completed';
                 r.board_note = 'Order marked complete - removed from the board.';
+                r.start_date = null; r.end_date = null; r.resource_name = null;
+            }
+            else if (r.planning_status === 'completed') {
+                r.board_note = 'Strip marked complete - these PO rows are closed (Re-open brings them back).';
                 r.start_date = null; r.end_date = null; r.resource_name = null;
             }
         });
