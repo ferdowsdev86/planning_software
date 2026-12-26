@@ -22212,7 +22212,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <button class="cal-btn cal-btn-primary st-btn ch-apply" @click="chApply">✔ Apply</button>
                         <span class="ch-note">these changes to calendar ⇒ <b>{{ chTargetLabel }}</b></span>
                     </div>
-                    <div class="st-hint">Zero hours / নতুন hours 00:00 = ওই তারিখ ছুটি (bar গুলো টপকে যাবে) · Add time = overtime · Reset = আবার সাপ্তাহিক নিয়মে (Selected lines: ওই line আবার unit calendar অনুযায়ী) · Selected lines = শুধু ওই line-গুলোর hours বদলায়, বাকি board আগের মতো · বিদ্যমান bar move/re-plan করলে নতুন hours ধরবে · Save করলে position স্থায়ী হয়</div>
+                    <div class="st-hint ch-help">Zero hours / নতুন hours 00:00 = ওই তারিখ ছুটি (bar গুলো টপকে যাবে) · Add time = overtime · Reset = আবার সাপ্তাহিক নিয়মে (Selected lines: ওই line আবার unit calendar অনুযায়ী) · Selected lines = শুধু ওই line-গুলোর hours বদলায়, বাকি board আগের মতো · বিদ্যমান bar move/re-plan করলে নতুন hours ধরবে · Save করলে position স্থায়ী হয়</div>
                     <div class="st-hint ch-legend">Board-এ রং (Normal hours-এর সাথে তুলনা): <span class="ch-sw ch-sw-normal"></span> normal = সাদা · <span class="ch-sw ch-sw-off"></span> Friday / 0 ঘণ্টা = গাঢ় ছাই + cross · <span class="ch-sw ch-sw-fri"></span> Friday-তে কাজের ঘণ্টা = হালকা হলুদ + cross · <span class="ch-sw ch-sw-more"></span> Normal-এর বেশি = ছাই · <span class="ch-sw ch-sw-less"></span> Normal-এর কম = হালকা লাল</div>
                 </div>
             </div>
@@ -26027,6 +26027,8 @@ body.mb-dq-header .mb-hdr-dq.mb-hdr-dq-off { color : #888; font-weight : normal;
 .ch-apply { width : auto; margin : 0; padding : 7px 26px; }
 .ch-note  { color : #333; }
 /* colour legend of the line × day marks (same paints as the board) */
+/* help line under Apply: 60 % of the hint size (11px), planner 2026-12-26 */
+.ch-help { font-size : 6.6px; line-height : 1.35; }
 .ch-legend { margin-top : 4px; }
 .ch-sw { display : inline-block; width : 14px; height : 11px; vertical-align : -2px; border : 1px solid #999; margin : 0 2px 0 4px; }
 .ch-sw-normal { background : #fff; }
