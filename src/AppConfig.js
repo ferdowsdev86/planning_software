@@ -2209,6 +2209,12 @@ export function joinSideBySide(scheduler, lineIds) {
 // its order) must be cancelled server-side on the next save, otherwise they
 // resurrect on reload and the quantity doubles.
 export const removedDbEventIds = new Set();
+// …and those of them that left FINISHED — "Mark strip complete", production
+// reached the plan quantity, order marked complete — not unplanned. The save
+// says so (removed[].complete): the server closes the PO rows such a strip
+// alone stood for, so its unsewn rest is never put back on the board
+// (planner, 2026-12-26; server/stripDone.mjs).
+export const finishedDbEventIds = new Set();
 
 function noteRemovedDbEvent(ev) {
     const sid = String(ev?.id ?? '');
@@ -3222,8 +3228,12 @@ export const schedulerProConfig = {
             r.status === 'completed' ? 'grey'
           : pastDelivery ? 'late'
           : r.latePlan || r.forecastLate ? 'yellow'
-          : r.risk.level === 'draft' || r.status === 'draft' ? 'blue'
-          : { low : 'green', moderate : 'yellow', high : 'orange', critical : 'red' }[r.risk.level] || 'green';
+          // r.risk?. — a strip that carries no risk record (planner, 2026-12-26:
+          // "Cannot read properties of undefined (reading 'level')" right after
+          // a split, the cut-off piece then did not ride on the pointer) is
+          // painted by its status, never an error
+          : r.risk?.level === 'draft' || r.status === 'draft' ? 'blue'
+          : { low : 'green', moderate : 'yellow', high : 'orange', critical : 'red' }[r.risk?.level] || 'green';
 
         renderData.cls.add(`mb-risk-${colorKey}`);
         if (orderTypeOf(r.po, r.orderType) === 'confirm') renderData.cls.add('mb-confirm-order');
