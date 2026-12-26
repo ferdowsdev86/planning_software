@@ -25343,17 +25343,33 @@ select.pl-groupby { width : 100%; max-width : 100%; font-size : 12px; text-align
 .st-btn { width : auto; padding : 6px 16px; }
 
 .pr-dialog { width : 920px; }
-/* Strip / Order properties: a small window (552 px, 60 % of the former 920) with
-   text and fields at the standard size (planner, 2026-12-26). Two equal columns,
-   read-only fields as wide as their cell so nothing is cut ("JCP :: 3001"). */
-.cal-dialog.pr-props { width : 552px; }
+/* Strip / Order properties: a compact window with text at the standard 12 px
+   (planner, 2026-12-26: first 60 % of the former 920 px, then "keep the text size,
+   make the form smaller, change its layout if needed"). The room is taken from the
+   padding, the gaps and the field heights, never from the text; read-only fields are
+   as wide as their cell so nothing is cut ("JCP :: 3001"); Update is a normal button. */
+.cal-dialog.pr-props { width : 520px; }
+.cal-dialog.pr-props > .cal-title { padding : 3px 8px; }
+.cal-dialog.pr-props > .cal-tabs  { padding : 2px 6px; }
+.pr-props .cal-tab { padding : 2px 8px; }
+.cal-dialog.pr-props > .st-body { padding : 6px 8px; }
+.pr-props .pr-box { padding : 2px 8px 5px; margin : 0 0 5px; min-width : 0; }
+.pr-props .pr-cols { gap : 8px; }
 .pr-props .pr-col { flex : 1 1 0; min-width : 0; }
-.pr-props .pr-grid { grid-template-columns : 62px minmax(0, 1fr) 70px minmax(0, 1fr); gap : 6px 8px; }
-.pr-props .pr-grid2 { grid-template-columns : 128px minmax(0, 1fr); }
+.pr-props .pr-col > .pr-box:last-child { flex : 1; }
+.pr-props .pr-grid { grid-template-columns : 58px minmax(0, 1fr) 66px minmax(0, 1fr); gap : 3px 6px; }
+.pr-props .pr-grid2 { grid-template-columns : 122px minmax(0, 1fr); }
+.pr-props .cal-in { padding : 1px 5px; height : 20px; box-sizing : border-box; }
 .pr-props .cal-in.pr-ro { width : 100%; }
-.pr-props .ef-row label { flex : 0 0 108px; }
+.pr-props .ef-row { gap : 6px; margin-bottom : 3px; }
+.pr-props .ef-row label { flex : 0 0 122px; }
+.pr-props .ef-in { width : 46px; }
+.pr-props .pr-keep { margin-top : 3px; }
 .pr-props .pr-dim { white-space : nowrap; }
 .pr-props .pr-datetable { font-size : 12px; }
+.pr-props .pr-datetable td { padding : 2px 4px; }
+.cal-dialog.pr-props > .st-body > .st-actions { margin-top : 0; padding : 4px 0 0; margin-bottom : 0; box-shadow : none; }
+.pr-props .pr-actions .cal-btn { width : auto; padding : 3px 34px; margin-bottom : 0; }
 
 .pr-body {
     display : flex;
