@@ -134,6 +134,15 @@ function flushWidth(scheduler, ev, renderData) {
     if (!(nextDay > endDay)) return;                       // same day: already touching or a real gap
     const lid = lineIdOf(scheduler, ev);
     if (!lid || isHoldId(lid)) return;
+    // …and the next bar must start on the line's NEXT working day: only then
+    // is the night (and an off day in between) all that separates the two.
+    // A strip that starts days or weeks later leaves a real idle gap — the
+    // bar keeps its own length (planner, 2026-12-26, 26SPJCP137 on CEIL Line
+    // 01: ended 06/01 18:48, the next strip stood at 06/02 08:00 and the bar
+    // was drawn across the five weeks between them, a 2-week plan read as 6)
+    const dayAfter = new Date(endDay); dayAfter.setDate(dayAfter.getDate() + 1);
+    const nextWork = nextLineWorkingDay(dayAfter, lid); nextWork.setHours(0, 0, 0, 0);
+    if (nextWork.getTime() !== nextDay.getTime()) return;
     // this bar must really run to its day's end (±20 min of snapping), and
     // the next must start at ITS day's first hour — then the only "gap" is
     // the night, which is not plannable time
