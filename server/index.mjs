@@ -4256,9 +4256,10 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
         }
 
         // Bucket POs by order_code + colour (stable colour key: name synced from ERP clr_id);
-        // groupAndSplit then makes ONE group per delivery date of the colour —
-        // the POs of one order with the same colour and the same delivery date
-        // are one list row, whether they are planned or not
+        // groupAndSplit makes ONE group of the colour — the POs of one order
+        // with the same colour are one list row with the colour's first PO
+        // delivery, whatever their delivery dates (planner, 2026-12-26),
+        // whether they are planned or not
         const buckets = new Map();
         for (const r of poRows) {
             const key = `${r.order_code}::${r.color || 'NO-COLOR'}`;

@@ -142,10 +142,48 @@ export function splitByDelivery(row, { toDate = v => new Date(v) } = {}) {
  * @param {object[]} members — in delivery order (earliest first)
  */
 export function mergeSameSource(members) {
+    return mergeRows(members, m => (m && m.srcId != null ? String(m.srcId) : null));
+}
+
+// ---------------------------------------------------------------------------
+// ONE COLOUR, ONE STRIP (planner, 2026-12-26): "at confirm stage the order is
+// split by counting its colours — one colour comes as one strip, four colours
+// as four strips; the strip shows the first PO delivery date of that colour".
+//
+// The planning row of a confirm order is therefore the COLOUR with every
+// delivery in it, never the colour cut by delivery date (the 2026-11-19 rule
+// above, splitByDelivery, is no longer applied). Strips that were planned
+// under that rule return to the pool as one row per delivery date; here they
+// become the one row of their colour again: quantities summed, PO rows
+// joined, the earliest delivery as the row's delivery and anchor row.
+//
+// A balance row (part of an order whose other strips stay on the board), a
+// projection and a row without order / colour stay as they are.
+// @param {object[]} rows — pool rows
+// @param {{isConfirm?:(row:object)=>boolean}} opts
+// @returns {object[]} rows; a joined row carries mergedIds (the ids it stands for)
+// ---------------------------------------------------------------------------
+export const colourKey = v => String(v == null ? '' : v).trim().replace(/\s+/g, ' ').toUpperCase();
+export function mergeColourRows(rows, { isConfirm = () => true } = {}) {
+    const list = (rows || []).map((r, i) => ({ r, i }));
+    const keyOf = r => (r && !r.balance && r.mbmOrder && colourKey(r.color) && isConfirm(r) ? `${String(r.mbmOrder).trim()}::${colourKey(r.color)}` : null);
+    // earliest delivery first inside a colour, so it anchors the joined row
+    const firstAt = new Map();
+    for (const { r, i } of list) { const k = keyOf(r); if (k != null && !firstAt.has(k)) firstAt.set(k, i); }
+    const at = v => (v ? +new Date(v) : Infinity);
+    const sorted = [...list].sort((a, b) => {
+        const ka = keyOf(a.r), kb = keyOf(b.r);
+        const pa = ka != null ? firstAt.get(ka) : a.i, pb = kb != null ? firstAt.get(kb) : b.i;
+        return pa - pb || at(a.r.ship) - at(b.r.ship) || a.i - b.i;
+    });
+    return mergeRows(sorted.map(x => x.r), keyOf, true);
+}
+
+function mergeRows(members, keyOf, track = false) {
     const out = [];
     const bySrc = new Map();
     for (const m of members || []) {
-        const k = m && m.srcId != null ? String(m.srcId) : null;
+        const k = keyOf(m);
         const prev = k != null ? bySrc.get(k) : null;
         if (!prev) {
             const c = { ...m };
@@ -153,6 +191,10 @@ export function mergeSameSource(members) {
             out.push(c);
             continue;
         }
+        if (track) prev.mergedIds = uniq([...(prev.mergedIds || [prev.id]), m.id]);
+        if (m.pcd && (!prev.pcd || +new Date(m.pcd) < +new Date(prev.pcd))) prev.pcd = m.pcd;
+        if (m.matReady && (!prev.matReady || +new Date(m.matReady) < +new Date(prev.matReady))) prev.matReady = m.matReady;
+        if (m.sewnDays != null || prev.sewnDays != null) prev.sewnDays = Math.max(num(prev.sewnDays), num(m.sewnDays));
         prev.qty      = num(prev.qty) + num(m.qty);
         prev.orderQty = num(prev.orderQty) + num(m.orderQty);
         if (prev.baseQty != null || m.baseQty != null) prev.baseQty = num(prev.baseQty) + num(m.baseQty);

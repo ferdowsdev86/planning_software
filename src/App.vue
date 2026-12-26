@@ -40,7 +40,7 @@ import { sahOfDays, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
 import { sameBarState, editedSince, keepEditsPending } from './savePending.mjs';
 import { savedStripId, splitUnsavedEntries, isSessionStripId } from './stripRef.mjs';
 import { spillSurplus } from './prodSpill.mjs';
-import { splitByDelivery, mergeSameSource } from './deliveryRows.mjs';
+import { mergeSameSource, mergeColourRows } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
 import {
     loadFromApi, syncToApi, pingApi, loadProdUpdatesDb, loadProdDayBars, loadProdReconcile, loadProdHistoryDb, runProdSync, saveProdUpdatesDb, saveLineEfficiencyDb, fetchBoardHygiene,
@@ -4637,7 +4637,16 @@ async function runAutoPlanV2(s, { from = null, to = null, horizonEnd = null, sta
     // later delivery is a group of its own with its own target. The quantity
     // rule stays the existing one (over 10,000 pcs several lines, 3,000 a
     // piece at least). A balance row and a projection are not cut.
-    const planRows = orders.flatMap(o => (orderTypeOf(o.po, o.orderType) === 'confirm' && o.mbmOrder ? splitByDelivery(o) : [o]));
+    // ONE COLOUR, ONE STRIP (planner, 2026-12-26 — this ends the cut by
+    // delivery date above): "at confirm stage the order is split by counting
+    // its colours: one colour = one strip, four colours = four strips; the
+    // strip shows the first PO delivery date of that colour". The pool row —
+    // order + colour with every delivery — IS the planning row; strips that
+    // were cut by delivery date before come back as the one row of their
+    // colour (mergeColourRows). The colours of an order are still planned as
+    // a group (10-day window of the first delivery) and the quantity rule
+    // (over 10,000 pcs several lines, 3,000 a piece at least) is unchanged.
+    const planRows = mergeColourRows(orders, { isConfirm : o => orderTypeOf(o.po, o.orderType) === 'confirm' });
     // earliest delivery first, so a group's first member holds its earliest ship
     const ordersByShip = [...planRows].sort((a, b) => (+new Date(a.ship || 0)) - (+new Date(b.ship || 0)));
     for (const o of ordersByShip) {
@@ -4739,7 +4748,7 @@ async function runAutoPlanV2(s, { from = null, to = null, horizonEnd = null, sta
     // every pool row this run gave a bar (on a line or parked) leaves the pool
     const doneIds = new Set();
     // (a row cut into its confirm order rows leaves as the pool row it came from)
-    const noteDone = o => { for (const x of [o, ...(o.members || [])]) { doneIds.add(String(x.id)); if (x.srcId != null) doneIds.add(String(x.srcId)); } };
+    const noteDone = o => { for (const x of [o, ...(o.members || [])]) { doneIds.add(String(x.id)); if (x.srcId != null) doneIds.add(String(x.srcId)); for (const i of x.mergedIds || []) doneIds.add(String(i)); } };
     const parkRow = (o, reason, floor, days = 1) => {
         if (!hid) return false;
         noteDone(o);

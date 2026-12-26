@@ -74,18 +74,16 @@ export function simulateCompletion({ qty, smv, manpower, efficiency, startDate, 
 }
 
 // ---------------------------------------------------------------------------
-// Grouping: one group per order + colour + delivery date
+// Grouping: one group per order + colour (2026-12-26; before: + delivery date)
 // ---------------------------------------------------------------------------
-// Planner rule (2026-11-14): the POs of one order that share the SAME colour
-// and the SAME delivery date are ONE group — always, whatever the line load;
-// POs of another delivery date are a group of their own. (Before, the POs of a
-// colour were joined across delivery dates and then cut apart again by a
-// capacity simulation that started at the END of the line's whole plan — so a
-// colour that was already planned fell apart into one row per PO, even its
-// POs of one delivery date.)
+// Planner rule (2026-12-26): a confirm order is counted by its COLOURS — the
+// POs of one order that share the same colour are ONE group, whatever their
+// delivery dates; the group carries the FIRST PO delivery of the colour.
+// (2026-11-14 … 2026-12-25 the delivery date was part of the key: another
+// delivery date was another row. Stopped by the planner.)
 // pos: [{ id, po_number, qty, remaining_qty, delivery, planned, cancelled }]
 // line: { name, manpower, efficiency, availableFrom } | null
-// Returns the groups in delivery order. The capacity simulation only dates
+// Returns the colour's one group (an array, [] when no valid PO). The capacity simulation only dates
 // the groups (planned_start_at / planned_complete_at / infeasible) — it never
 // decides which POs belong together.
 export function groupAndSplit({ orderCode, color, pos, smv, line, calendar = DEFAULT_CALENDAR }) {
@@ -117,19 +115,16 @@ export function groupAndSplit({ orderCode, color, pos, smv, line, calendar = DEF
 
     // the delivery-date groups of this colour, earliest first (POs without a
     // delivery date form one group at the end)
-    const byDay = new Map();
-    for (const p of valid) {
-        const d = toDate(p.delivery);
-        const k = d ? isoDay(d) : 'no-date';
-        if (!byDay.has(k)) byDay.set(k, []);
-        byDay.get(k).push(p);
-    }
-    const dayGroups = [...byDay.values()];
+    // ONE ROW PER ORDER + COLOUR (planner, 2026-12-26: "stop the rule — same
+    // order + colour + delivery date = one row, another delivery date another
+    // row"; a confirm order is counted by its colours, and the colour carries
+    // the first PO delivery date). Every valid PO of the colour is the one
+    // group, earliest delivery first.
+    const dayGroups = [valid];
 
     const mkGroup = (members, status, splitReason, feas) => ({
-        // the key carries the delivery date, so it stays the same row when a PO
-        // of another date joins the colour
-        group_key        : `${groupKey}::${toDate(members[0].delivery) ? isoDay(toDate(members[0].delivery)) : 'no-date'}`,
+        // one row per order + colour: the key carries no delivery date
+        group_key        : groupKey,
         parent_order_id  : orderCode,
         color            : color || null,
         pos              : members,

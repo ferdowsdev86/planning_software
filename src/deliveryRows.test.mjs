@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { splitByDelivery, mergeSameSource, shareOut } from './deliveryRows.mjs';
+import { splitByDelivery, mergeSameSource, mergeColourRows, shareOut } from './deliveryRows.mjs';
 
 const d = (id, po, qty, ship, extra = {}) => ({ id, po, qty, remaining : qty, ship, ...extra });
 const ymd = v => { const x = new Date(v); return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`; };
@@ -150,4 +150,40 @@ test('every row the pool row stands for stays covered — an id without a PO row
     assert.deepEqual(rows[0].idList, [1, 3, 99]);
     assert.deepEqual(rows[1].idList, [2]);
     assert.deepEqual(rows.map(r => r.qty), [1333, 667]);
+});
+
+// ONE COLOUR, ONE STRIP (planner, 2026-12-26)
+test('rows of one order + colour become ONE row: qty summed, earliest delivery anchors', () => {
+    const rows = [
+        { id : 'dbo-20', dbId : 20, mbmOrder : '2620BES060', color : 'Navy', qty : 3000, orderQty : 2900, baseQty : 2900, ship : '2027-01-13', idList : [20, 21], poList : ['P3'], po : 'P3', pcd : '2026-12-01' },
+        { id : 'dbo-10', dbId : 10, mbmOrder : '2620BES060', color : 'NAVY ', qty : 1000, orderQty : 970, baseQty : 970, ship : '2026-12-21', idList : [10], poList : ['P1'], po : 'P1', pcd : '2026-11-20' },
+        { id : 'dbo-30', dbId : 30, mbmOrder : '2620BES060', color : 'BLACK', qty : 500, orderQty : 485, ship : '2026-12-28', idList : [30], poList : ['P4'], po : 'P4' }
+    ];
+    const out = mergeColourRows(rows);
+    assert.equal(out.length, 2);                                   // two colours = two rows
+    const navy = out.find(r => r.dbId === 10);
+    assert.equal(navy.qty, 4000);
+    assert.equal(navy.orderQty, 3870);
+    assert.equal(navy.baseQty, 3870);
+    assert.equal(navy.ship, '2026-12-21');                          // first PO delivery of the colour
+    assert.equal(navy.id, 'dbo-10');
+    assert.equal(navy.pcd, '2026-11-20');
+    assert.deepEqual([...navy.idList].sort((a, b) => a - b), [10, 20, 21]);
+    assert.deepEqual([...navy.mergedIds].sort(), ['dbo-10', 'dbo-20']);
+    assert.equal(out.find(r => r.dbId === 30).qty, 500);
+});
+
+test('one colour = one row; balance rows, projections and other orders are left alone', () => {
+    const one = { id : 'dbo-1', mbmOrder : 'A', color : 'RED', qty : 10, ship : '2027-01-01' };
+    assert.deepEqual(mergeColourRows([one]), [one]);
+    const rows = [
+        { id : 'dbo-1', mbmOrder : 'A', color : 'RED', qty : 10, ship : '2027-01-01' },
+        { id : 'dbo-1~b', mbmOrder : 'A', color : 'RED', qty : 5, ship : '2027-01-05', balance : true },
+        { id : 'proj:A', mbmOrder : 'A', color : 'RED', qty : 7, ship : '2027-01-09', proj : true },
+        { id : 'dbo-2', mbmOrder : 'B', color : 'RED', qty : 3, ship : '2027-01-02' },
+        { id : 'dbo-3', mbmOrder : 'A', color : '', qty : 4, ship : '2027-01-03' },
+        { id : 'dbo-4', mbmOrder : 'A', color : '', qty : 4, ship : '2027-01-04' }
+    ];
+    const out = mergeColourRows(rows, { isConfirm : r => !r.proj });
+    assert.deepEqual(out.map(r => [r.id, r.qty]), [['dbo-1', 10], ['dbo-1~b', 5], ['proj:A', 7], ['dbo-2', 3], ['dbo-3', 4], ['dbo-4', 4]]);
 });
