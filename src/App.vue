@@ -25,7 +25,7 @@ import { boardProduction, lastWorkingDayBefore } from './prodDayRules.mjs';
 import { planRestore, projectionCodes } from './projectionRestore.mjs';
 import { mergeReportRows, poTotals, poKeyOf } from './prodReportRows.mjs';
 import { HOLD_AUTO_MANPOWER, HOLD_MANUAL_MANPOWER } from './holdManpower.mjs';
-import { buildManHourMatrix, NORMAL_DAY_HOURS } from './manHourService.mjs';
+import { buildManHourMatrix } from './manHourService.mjs';
 import { buildCostBenefit, changeoversOf, CPM_BUDGET, CM_ADJ_PCT } from './costBenefitService.mjs';
 import { groupAllocation } from './groupShares.mjs';
 import { orderErpOpen } from './orderCompleteRule.mjs';
@@ -12816,13 +12816,18 @@ const dpHoursMatrix = computed(() => {
 // (the same per-date hours as Plan Hours), a Total and an AVG daily figure per
 // line, a sub-total per floor / unit and a grand total — manHourService.mjs.
 // The normal day (8 h) is the planner's to set; 0 = total man hours.
-const DP_MH_NORMAL_KEY = 'mbm-dp-mh-normal';
+// 2026-12-26 (planner: "not minus the normal hours — the full hours"): the
+// figure is man power × the day's FULL plan hours. The box still lets a planner
+// take a normal day off (then it reads "OT Man hour"), but it starts at 0 — and
+// under a new key, so the 8 every browser had stored is not carried over.
+const DP_MH_NORMAL_KEY = 'mbm-dp-mh-normal-v2';
+const DP_MH_NORMAL_DEFAULT = 0;
 const dpMhNormal = ref((() => {
-    try { const v = localStorage.getItem(DP_MH_NORMAL_KEY); const n = Number(v); return v != null && v !== '' && n >= 0 && n <= 24 ? n : NORMAL_DAY_HOURS; }
-    catch { return NORMAL_DAY_HOURS; }
+    try { const v = localStorage.getItem(DP_MH_NORMAL_KEY); const n = Number(v); return v != null && v !== '' && n >= 0 && n <= 24 ? n : DP_MH_NORMAL_DEFAULT; }
+    catch { return DP_MH_NORMAL_DEFAULT; }
 })());
 watch(dpMhNormal, v => { try { localStorage.setItem(DP_MH_NORMAL_KEY, String(v)); } catch { /* quota */ } });
-const dpMhNormalHrs = computed(() => { const n = Number(dpMhNormal.value); return dpMhNormal.value !== '' && n >= 0 && n <= 24 ? n : NORMAL_DAY_HOURS; });
+const dpMhNormalHrs = computed(() => { const n = Number(dpMhNormal.value); return dpMhNormal.value !== '' && n >= 0 && n <= 24 ? n : DP_MH_NORMAL_DEFAULT; });
 const dpMhTitle = computed(() => dpMhNormalHrs.value > 0 ? 'Daily OT Man hour' : 'Daily Man hour');
 const dpManHourMatrix = computed(() => {
     void dpFilterTick.value;
