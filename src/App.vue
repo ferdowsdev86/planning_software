@@ -36,7 +36,7 @@ import { planDedupe, uncoveredRows, applyCeiling } from './dedupeService.mjs';
 import { orderLineRows, lineDayRows, prodBaseRef } from './orderLines.mjs';
 import { groupOffBoard, poolOffBoard, capToList, spillDone } from './findOffBoard.mjs';
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
-import { lineDaySah, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
+import { stripDaySah, lineDaySah, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
 import { sameBarState, editedSince, keepEditsPending } from './savePending.mjs';
 import { savedStripId, splitUnsavedEntries, isSessionStripId } from './stripRef.mjs';
 import { spillSurplus } from './prodSpill.mjs';
@@ -12278,14 +12278,20 @@ function dpStripDaily(ev, line, planEff = 0) {
     const s   = getInstance();
     const lid = s ? lineIdOf(s, ev) : line?.id;
     const sim = simulateStrip(s, ev.data.raw, lid, ev.startDate, ev.endDate);
-    const map = {}, effMap = {};
+    const map = {}, effMap = {}, sahMap = {};
+    // the efficiency the BOARD plans this strip with (the planner's own Plan
+    // Eff on the strip first, then buyer rule / product profile / line, × the
+    // strip efficiency) — the report must not work out a figure of its own
+    const eff = Number(sim.effPct) > 0 ? Number(sim.effPct) : (Number(planEff) || 0);
     for (const x of sim.days) {
         if (!x.q) continue;
         const k = dpDayKey(x.date);
         map[k]    = x.q;
-        effMap[k] = Math.round((Number(planEff) || 0) * x.factor);
+        effMap[k] = Math.round(eff * x.factor);
+        const v = stripDaySah({ manpower : sim.manpower, effPct : eff, effHrs : x.effHrs, dayEffHrs : x.dayHours * x.factor, q : x.q, cap : x.cap });
+        if (v > 0) sahMap[k] = v;
     }
-    return { map, effMap };
+    return { map, effMap, sahMap, effPct : eff };
 }
 
 const DP_META = [
@@ -12984,9 +12990,9 @@ const dpEffMatrix = computed(() => {
 });
 
 // Daily SAH matrix (the factory's "Daily SAH" sheet): every sewing line ×
-// date with the SAH planned on that day (MP × the day's full plan hours × the
-// day's plan efficiency — the Day Man Hour, Plan Hours and Plan Efficiency
-// tabs' own figures; a day with no plan on the line carries nothing), a
+// date with the SAH planned on that day (MP × the hours the line is planned
+// on that day × the board's efficiency for them — a full day = MP × Plan Hours
+// × Plan Efficiency; a day with no plan on the line carries nothing), a
 // Sub-Total per floor, the grand total, Total SAH and AVG daily SAH (÷ the
 // working days of the columns — the line's own off days excluded for a line).
 // Off-day columns stay in the sheet, marked and blank. All units: the lines
@@ -13141,19 +13147,14 @@ function generateDayPlan({ quiet = false } = {}) {
         const orderType = orderTypeOf(raw.po, raw.orderType);
         const status = raw.status === 'completed' ? 'Completed'
             : orderType === 'confirm' ? 'Confirmed' : 'Provisional';
-        const pid = lineProfileMap.value[lid];
-        const profile = (pid && effList.value.find(p => p.id === pid)) || effList.value[0];
-        // Same rule as the board: line efficiency is the floor — a product
-        // (profile) efficiency applies only when it is higher than the line's
-        const typeEff = Number(profile?.values?.[pType]);
-        const defEff  = Number(profile?.values?._Default);
-        const productEff = typeEff > 0 ? typeEff : (defEff > 0 ? defEff : 0);
-        const baseEff = buyerDefaultEff(raw.buyer) ?? Math.max(productEff, Number(line.eff) || 0);
-        const planEff = Math.round(baseEff * (raw.stripEff || 100) / 100);
-
         // Only the quantity actually planned INSIDE the range counts as
         // Plan Qty for the range report; Allocated Qty stays the full bar
-        const { map : dailyMap, effMap : dailyEff } = dpStripDaily(ev, line, planEff);
+        const { map : dailyMap, effMap : dailyEff, sahMap : dailySah, effPct : boardEff } = dpStripDaily(ev, line);
+        // Plan Eff % = the efficiency the board sized this strip with (planner,
+        // 2026-12-26: a G-Star strip planned at 45 % read 18 % here — the
+        // report took the buyer rule and skipped the strip's own Plan Eff, so
+        // Plan Efficiency and Daily SAH came out far below the plan)
+        const planEff = Math.round(boardEff);
         let inRangeQty = 0;
         if (dpScope.value !== 'board') {
             const fromKey = dpDayKey(from), toKey = dpDayKey(to);
@@ -13210,7 +13211,7 @@ function generateDayPlan({ quiet = false } = {}) {
                 totals    : {
                     poQty : 0, planQty : 0, allocQty : 0, totalCm : 0,
                     manpower : row.manpower, avgEff : 0, effSum : 0, effW : 0,
-                    days : {}, dayEffW : {}, dayEffQ : {}, daySah : {}
+                    days : {}, dayEffW : {}, dayEffQ : {}, daySah : {}, daySahRaw : {}, dayEffMax : {}
                 }
             });
         }
@@ -13233,21 +13234,30 @@ function generateDayPlan({ quiet = false } = {}) {
             g.totals.dayEffW[k] = (g.totals.dayEffW[k] || 0) + q * e;
             g.totals.dayEffQ[k] = (g.totals.dayEffQ[k] || 0) + q;
         }
+        // Daily SAH: this strip's man hours of the day × its efficiency
+        for (const [k, v] of Object.entries(dailySah)) {
+            g.totals.daySahRaw[k] = (g.totals.daySahRaw[k] || 0) + v;
+            g.totals.dayEffMax[k] = Math.max(g.totals.dayEffMax[k] || 0, boardEff);
+        }
     }
 
     // Daily SAH tab (planner, 2026-12-26: "man hour full hour × eff"): a line's
-    // SAH of a day = its MP × the day's FULL plan hours (the Plan Hours cell)
-    // × the day's plan efficiency (the Plan Efficiency cell) — dailySah.mjs.
-    // Worked out here, while this unit's board (its hours calendar) is loaded.
+    // SAH of a day = its MP × the hours the line is planned on that day × the
+    // efficiency the board plans those hours with — strip by strip (a line
+    // busy the whole day = MP × the Plan Hours cell × the Plan Efficiency
+    // cell; a line that sews one hour earns one hour). Never more than the
+    // line's full man hours of the day at its best strip's efficiency
+    // (over-lapping strips) — dailySah.mjs. Worked out here, while this
+    // unit's board (its hours calendar) is loaded.
     for (const g of byLine.values()) {
         if (isHoldId(g.lineId)) continue;
         const lineRef = { id : g.lineId, hours : s.resourceStore.getById(g.lineId)?.data?.hours };
         const hours = {};
-        for (const k of Object.keys(g.totals.dayEffQ)) {
+        for (const k of Object.keys(g.totals.daySahRaw)) {
             const d = new Date(k + 'T00:00:00');
             hours[k] = (isOffDay(d) || isLineOffDay(d, g.lineId)) ? 0 : hmToHours(lineHoursLabel(lineRef, d));
         }
-        const sah = lineDaySah({ manpower : g.totals.manpower, hours, effW : g.totals.dayEffW, effQ : g.totals.dayEffQ });
+        const sah = lineDaySah({ manpower : g.totals.manpower, hours, sah : g.totals.daySahRaw, effMax : g.totals.dayEffMax });
         g.totals.daySah = dpMode.value === 'month' ? dpCollapseMonths(sah) : sah;
     }
 
@@ -20810,7 +20820,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'eff' }"
                         @click="dpView = dpView === 'eff' ? 'report' : 'eff'">📈 Plan Efficiency</button>
                     <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'sah' }"
-                        title="Line × day planned SAH (MP × the day's full plan hours × plan efficiency), sub-totals, Total and AVG daily SAH"
+                        title="Line × day planned SAH (MP × the day's planned hours × plan efficiency), sub-totals, Total and AVG daily SAH"
                         @click="dpView = dpView === 'sah' ? 'report' : 'sah'">⏱ Daily SAH</button>
                     <button class="dp-act dp-act-view" :disabled="!dpGenerated" :class="{ 'dp-act-on' : dpView === 'manhour' }"
                         title="Daily OT man hours per line: man power × hours beyond the normal day"

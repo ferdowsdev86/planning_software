@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sahOfDays, sahOfLineDay, lineDaySah, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
+import { sahOfDays, sahOfLineDay, stripDaySah, lineDaySah, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
 
 test('sahOfDays: pieces × SMV ÷ 60 per day, empty days dropped', () => {
     assert.deepEqual(sahOfDays({ '2026-12-01' : 600, '2026-12-02' : 0 }, 12), { '2026-12-01' : 120 });
@@ -70,20 +70,39 @@ test('sahOfLineDay: man power × full plan hours × efficiency', () => {
     assert.equal(sahOfLineDay(null, 11, 80), 0);
 });
 
-test('lineDaySah: MP × the Plan Hours cell × the Plan Efficiency cell, day by day', () => {
+test('stripDaySah: MP × the hours the strip sews × the board efficiency', () => {
+    const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≠ ${b}`);
+    // CEIL Line 05, 64 people, 11 h, a G-Star strip planned at 45 %: a full day
+    near(stripDaySah({ manpower : 64, effPct : 45, effHrs : 11, q : 207, cap : 207 }), 64 * 11 * 0.45);
+    // a ramp day at 20 % of the hours
+    near(stripDaySah({ manpower : 64, effPct : 45, effHrs : 2.2, q : 41, cap : 41 }), 64 * 2.2 * 0.45);
+    // a 1-hour strip earns one hour, not the day
+    near(stripDaySah({ manpower : 64, effPct : 40, effHrs : 1, q : 56, cap : 57 }), 64 * 1 * 0.40 * 56 / 57);
+    // the strip ends before its window does: only the hours it sews
+    near(stripDaySah({ manpower : 64, effPct : 85, effHrs : 11, q : 300, cap : 600 }), 64 * 5.5 * 0.85);
+    // pieces left over at the bar's end stand on its last day (the bar covers 1.5 h,
+    // the day's Plan Qty is 744): their own hours, as the report's qty shows…
+    near(stripDaySah({ manpower : 64, effPct : 60, effHrs : 1.5, dayEffHrs : 12, q : 744, cap : 155 }), 64 * (1.5 * 744 / 155) * 0.60);
+    // …but never more than the whole day has (47 people, 11.5 h, 60 %)
+    near(stripDaySah({ manpower : 47, effPct : 60, effHrs : 11.5, dayEffHrs : 11.5, q : 2500, cap : 700 }), 47 * 11.5 * 0.60);
+    near(stripDaySah({ manpower : 47, effPct : 60, effHrs : 2, dayEffHrs : 11.5, q : 2500, cap : 120 }), 47 * 11.5 * 0.60);
+    assert.equal(stripDaySah({ manpower : 64, effPct : 45, effHrs : 11, q : 0, cap : 207 }), 0);
+    assert.equal(stripDaySah({ manpower : 64, effPct : 45, effHrs : 0, q : 10, cap : 0 }), 0);
+    assert.equal(stripDaySah(), 0);
+});
+
+test('lineDaySah: the strips of the day added up, held to the line\'s full man hours', () => {
     const sah = lineDaySah({
         manpower : 47,
         hours    : { d1 : 11, d2 : 9, d3 : 0, d4 : 11, d5 : 11 },
-        // d1 one strip at 80 %; d2 two strips (300 pcs at 60 %, 100 pcs at 80 % → 65 %);
-        // d3 planned but an off day; d4 a learning-curve day at 32 %; d5 nothing planned
-        effW     : { d1 : 400 * 80, d2 : 300 * 60 + 100 * 80, d3 : 100 * 80, d4 : 150 * 32 },
-        effQ     : { d1 : 400, d2 : 400, d3 : 100, d4 : 150, d5 : 0 }
+        // d1 one strip the whole day at 80 %; d2 two strips sharing the day;
+        // d3 planned on an off day; d4 two over-lapping strips; d5 nothing
+        sah      : { d1 : 47 * 11 * 0.8, d2 : 47 * 6 * 0.6 + 47 * 3 * 0.8, d3 : 100, d4 : 47 * 11 * 0.8 + 47 * 11 * 0.6, d5 : 0 },
+        effMax   : { d1 : 80, d2 : 80, d3 : 80, d4 : 80 }
     });
     assert.deepEqual(Object.keys(sah), ['d1', 'd2', 'd4']);
     assert.ok(Math.abs(sah.d1 - 413.6) < 1e-9);
-    assert.ok(Math.abs(sah.d2 - 47 * 9 * 0.65) < 1e-9);
-    assert.ok(Math.abs(sah.d4 - 47 * 11 * 0.32) < 1e-9);
-    // never more than the line's man hours while the efficiency is ≤ 100 %
-    for (const [k, v] of Object.entries(sah)) assert.ok(v <= 47 * 11, k);
+    assert.ok(Math.abs(sah.d2 - (47 * 6 * 0.6 + 47 * 3 * 0.8)) < 1e-9);
+    assert.ok(Math.abs(sah.d4 - 413.6) < 1e-9, 'over-lapping strips: not more than MP × hours × the best efficiency');
     assert.deepEqual(lineDaySah(), {});
 });

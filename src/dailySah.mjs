@@ -1,15 +1,22 @@
 // Daily SAH (Day Plan Report tab — the factory's "Daily SAH" sheet):
 //   line × day  planned SAH = the line's man hours of the day × the day's plan
-//                efficiency = MP × the day's FULL plan hours × Eff % ÷ 100
+//                efficiency = MP × the day's plan hours × Eff % ÷ 100
 //                (planner, 2026-12-26: "man hour full hour × eff" — not the
 //                pieces × SMV ÷ 60 of the strips, which counted a strip's
 //                left-over pieces lumped on one day and over-lapping strips,
 //                so a 47-people line showed 540 / 1,396 SAH on an 11.5-h day).
-//                MP = the MP column, hours = the Plan Hours tab's cell, Eff =
-//                the Plan Efficiency tab's cell (plan-qty weighted over the
-//                day's strips, learning-curve days at their ramp figure) — so
-//                the three tabs agree cell by cell. A day with no plan on the
-//                line (no efficiency) or an off day (no hours) carries nothing.
+//                Worked out strip by strip from the BOARD's own plan of the
+//                day (planner, 2026-12-26, "SAH not showing correctly": the
+//                report had an efficiency of its own — a G-Star strip the
+//                planner runs at 45 % read 18 %, 35 SAH on a 64-people line —
+//                and a 1-hour strip earned a full day):
+//                  strip × day = MP × the hours the strip sews that day (ramp
+//                  hours at their stage) × the strip's board efficiency
+//                A line busy the whole day on one strip = MP × Plan Hours ×
+//                Plan Efficiency, cell by cell; a line that sews one hour
+//                earns one hour — so the SAH agrees with the day's Plan Qty. A line's day never exceeds its full man
+//                hours at its best strip's efficiency (over-lapping strips).
+//                An off day or a day with no plan carries nothing.
 //   per floor ("Unit-1", "Unit-2") a Sub-Total row, then the grand total
 //   Total SAH     = the row's SAH over the columns shown
 //   AVG daily SAH = Total SAH ÷ WORKING days (an off day is not a day the
@@ -37,19 +44,40 @@ export function sahOfLineDay(manpower, hours, effPct) {
 }
 
 /**
- * A line's day SAH from the report's own figures.
+ * One strip, one day (the board's simulation of the day).
+ * @param {{ manpower, effPct, effHrs, dayEffHrs, q, cap }} p
+ *   effPct    — the efficiency the board plans the strip with
+ *   effHrs    — peak-equivalent hours of the part of the day the strip covers
+ *               (a ramp hour counts at its stage: 11 h at 20 % = 2.2)
+ *   dayEffHrs — the same for the line's WHOLE day (default: effHrs)
+ *   q / cap   — pieces planned on the day / the pieces the covered hours make.
+ *               The SAH follows the pieces the report shows for the day:
+ *               a strip that ends before its window does earns only the hours
+ *               it sews; pieces left over at the bar's end, which the plan
+ *               puts on its last day (q > cap), earn their own hours too —
+ *               but never more than the whole day has
+ */
+export function stripDaySah({ manpower, effPct, effHrs, dayEffHrs, q, cap } = {}) {
+    const c = num(cap), made = num(q), h = num(effHrs);
+    if (!(c > 0) || !(made > 0) || !(h > 0)) return 0;
+    const day = Math.max(h, num(dayEffHrs));
+    return sahOfLineDay(manpower, Math.min(h * made / c, day), effPct);
+}
+
+/**
+ * A line's day SAH: the sum of its strips, held to the line's full man hours.
  * @param {{ manpower : number, hours : Object<string, number>,
- *           effW : Object<string, number>, effQ : Object<string, number> }} p
- *   hours — { day : the line's full plan hours (0 / missing = off) }
- *   effW / effQ — the Plan Efficiency tab's sums: Σ qty × eff and Σ qty per
- *   day; the day's efficiency is their ratio, rounded as the tab prints it
+ *           sah : Object<string, number>, effMax : Object<string, number> }} p
+ *   hours  — { day : the line's full plan hours (0 / missing = off) }
+ *   sah    — { day : Σ stripDaySah of the line's strips }
+ *   effMax — { day : the highest board efficiency among those strips }
  * @returns {Object<string, number>} { day : SAH } — only days with a figure
  */
-export function lineDaySah({ manpower, hours = {}, effW = {}, effQ = {} } = {}) {
+export function lineDaySah({ manpower, hours = {}, sah = {}, effMax = {} } = {}) {
     const out = {};
-    for (const [k, q] of Object.entries(effQ || {})) {
-        if (!(num(q) > 0)) continue;
-        const v = sahOfLineDay(manpower, hours?.[k], Math.round(num(effW?.[k]) / num(q)));
+    for (const [k, raw] of Object.entries(sah || {})) {
+        const ceil = sahOfLineDay(manpower, hours?.[k], effMax?.[k]);
+        const v = Math.min(num(raw), ceil);
         if (v > 0) out[k] = v;
     }
     return out;

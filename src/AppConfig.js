@@ -371,7 +371,10 @@ export function simulateStrip(scheduler, raw, lineId, start, limitEnd = null) {
             remaining -= q;
             if (remaining <= 0) finish = new Date(ramping ? ws + (q / cap) * (we - ws) : ws + (q / fullTarget) * span);
         }
-        days.push({ date : new Date(d), off, q, cap, fullTarget, factor, winF, span, ws0 : ws0.getTime(), ramping,
+        // peak-equivalent hours of the part of the day the strip covers (ramp
+        // hours priced at their stage) — the Day Plan report's Daily SAH
+        const effHrs = winF <= 0 ? 0 : ramping ? rampEffHours(lc.pct, stdHours, atHour, dayHours * winF) : dayHours * winF;
+        days.push({ date : new Date(d), off, q, cap, fullTarget, factor, winF, span, ws0 : ws0.getTime(), ramping, effHrs, dayHours,
             lcDay : ramping && q > 0 ? Math.min(period, rampStageAt(lc.pct, stdHours, atHour)) : 0 });
         if (!off) lcHours += dayHours * winF;   // only hours the strip ran consume the curve
         d.setDate(d.getDate() + 1);
@@ -380,7 +383,7 @@ export function simulateStrip(scheduler, raw, lineId, start, limitEnd = null) {
         const lastW = [...days].reverse().find(x => !x.off);
         if (lastW) { lastW.q += remaining; remaining = 0; }
     }
-    return { days, finish, dailyTarget, effPct, lag };
+    return { days, finish, dailyTarget, effPct, lag, manpower };
 }
 
 export const holdCapacitySet = scheduler => !!scheduler?.resourceStore?.records?.some(r => r.data?.holdingRow && r.data.capSet);
