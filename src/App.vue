@@ -25351,11 +25351,17 @@ select.pl-groupby { width : 100%; max-width : 100%; font-size : 12px; text-align
 .st-btn { width : auto; padding : 6px 16px; }
 
 .pr-dialog { width : 920px; }
-/* Strip / Order properties: 60 % of its former size (planner, 2026-12-26). The
-   window itself keeps real pixels (552 = 920 x 0.6) so dragging by the title bar
-   still follows the pointer; its three parts are scaled inside it. */
+/* Strip / Order properties: a small window (552 px, 60 % of the former 920) with
+   text and fields at the standard size (planner, 2026-12-26). Two equal columns,
+   read-only fields as wide as their cell so nothing is cut ("JCP :: 3001"). */
 .cal-dialog.pr-props { width : 552px; }
-.pr-props > * { zoom : 0.6; }
+.pr-props .pr-col { flex : 1 1 0; min-width : 0; }
+.pr-props .pr-grid { grid-template-columns : 62px minmax(0, 1fr) 70px minmax(0, 1fr); gap : 6px 8px; }
+.pr-props .pr-grid2 { grid-template-columns : 128px minmax(0, 1fr); }
+.pr-props .cal-in.pr-ro { width : 100%; }
+.pr-props .ef-row label { flex : 0 0 108px; }
+.pr-props .pr-dim { white-space : nowrap; }
+.pr-props .pr-datetable { font-size : 12px; }
 
 .pr-body {
     display : flex;

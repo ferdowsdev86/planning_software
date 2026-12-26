@@ -27,6 +27,7 @@ import { listCeilingOf, isGslCode } from './listCeiling.mjs';
 import { scopeToList } from './osListScope.mjs';
 import { orderCeilings, topUpGap } from './orderCeiling.mjs';
 import { STRIP_DONE_KEY, STRIP_DONE_REASON, STRIP_DONE_SQL, stripDoneNotes, finishedStripRows, groupRowsDone } from './stripDone.mjs';
+import { idListOf, groupHeldRows } from './parkedGroupCover.mjs';
 
 const {
     DB_HOST = '10.135.50.27',
@@ -3341,7 +3342,39 @@ async function strandedConfirmRows(conn) {
                          WHERE e2.event_status != 'cancelled' AND po2.order_code = po.order_code)`);
     if (!cand.length) return [];
     const covered = await coveredRowIds(conn, cand.map(r => r.id));
-    return cand.filter(r => !covered.has(Number(r.id)));
+    const open = cand.filter(r => !covered.has(Number(r.id)));
+    if (!open.length) return [];
+    // …nor a row a PARKED group strip carries in its notes.idList (27SUNAU012:
+    // 12 member rows of one parked strip each got a -SEW-REST strip)
+    const held = await groupHeldRowIds(conn, open.map(r => r.id));
+    return open.filter(r => !held.has(Number(r.id)));
+}
+
+// The rows (of `ids`) that a standing PO group carries through notes.idList —
+// its strips on a line AND on the Holding Row together (parkedGroupCover.mjs)
+async function groupHeldRowIds(conn, ids) {
+    const want = new Set(ids.map(Number).filter(Boolean));
+    if (!want.size) return new Set();
+    const [evs] = await conn.query(
+        `SELECT e.planned_quantity, e.notes FROM planning_events e
+          WHERE e.event_status != 'cancelled' AND e.notes LIKE '%"idList"%'`);
+    // every strip of a group that names one of the rows
+    const keyOf = l => [...l].sort((x, y) => x - y).join(',');
+    const keys = new Set(evs.map(e => idListOf(e.notes)).filter(l => l.some(i => want.has(i))).map(keyOf));
+    const bars = evs.filter(e => keys.has(keyOf(idListOf(e.notes))));
+    if (!bars.length) return new Set();
+    const allIds = [...new Set(bars.flatMap(b => idListOf(b.notes)))];
+    const [qr] = await conn.query(
+        `SELECT id, order_quantity, erp_po_id, po_number, prod_unit, unit_id, shipment_date
+           FROM planning_orders WHERE id IN (${allIds.map(() => '?').join(',')})`, allIds);
+    let sew = new Map();
+    try { sew = await sewingOutputForRows(qr, conn); }
+    catch (e) { console.warn(`[order-status] sewing output skipped in group cover: ${e.message}`); }
+    const held = groupHeldRows(bars, {
+        qtyOf  : new Map(qr.map(r => [Number(r.id), Number(r.order_quantity) || 0])),
+        sewnOf : new Map(qr.map(r => [Number(r.id), Number(sew.get(Number(r.id))?.sewn) || 0]))
+    });
+    return new Set([...held].filter(i => want.has(i)));
 }
 
 // the rows a LIVE bar of any kind is anchored on, Holding Row included —
