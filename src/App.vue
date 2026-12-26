@@ -12885,6 +12885,29 @@ function dpErpCmOf(raw) {
     }
     return null;
 }
+// Group Qty = the MBM order's quantity, the figure the Orders list shows as
+// Order Qty (planner, 2026-12-26: 27SUJCP007 read 589 / 5,310 / 637 … — each
+// strip's own PO Qty — on rows of ONE order of 32,694). Same source as the
+// list, never a second calculation: the ERP order header the server sends
+// with every bar (raw.orderQtyNow = mr_order_entry.order_qty, orderCeiling.mjs),
+// a GSL (OS) order's own quantity (os_orders.order_qty), else the Orders list
+// row itself when the list is loaded. Only a bar the server has not seen yet
+// (dropped, not saved) with no list loaded falls back to what the bar knows.
+// An order-level figure repeated on every row of the order: never totalled.
+function dpOrderQtyOf(raw, fallback = 0) {
+    const now = Number(raw?.orderQtyNow);
+    if (now > 0) return now;
+    const code = String(mbmOrderNo(raw?.po, raw?.mbmOrder) || '').trim();
+    const os = erpOrderInfo[code]?.os || (raw?.os?.code === code ? raw.os : null);
+    if (Number(os?.qty) > 0) return Number(os.qty);
+    if (code) {
+        const hit = erpAllBase.find(r => r.mbmOrder === code && Number(r.orderQty) > 0);
+        if (hit) return Number(hit.orderQty);
+    }
+    if (Number(raw?.erpQty) > 0) return Number(raw.erpQty);
+    if (Number(raw?.fullOrderQty) > 0) return Number(raw.fullOrderQty);
+    return fallback;
+}
 const dpCostBenefit = computed(() => {
     void dpFilterTick.value;
     const s = getInstance();
@@ -13146,7 +13169,7 @@ function generateDayPlan({ quiet = false } = {}) {
             buyer       : dpBuyerOf(raw),
             mbm         : barOrderNo(raw) || raw.mbmOrder || mbmOrderNo(raw.po),
             pcd         : raw.pcd ? fmtDdMmYy(raw.pcd) : '—',
-            groupQty    : poQty,
+            groupQty    : dpOrderQtyOf(raw, poQty),
             style       : dpStyleOf(raw) || '—',
             itemName    : pType,
             code        : String(raw.po || '').replace(/\D/g, '').slice(-6) || '—',
@@ -25362,17 +25385,33 @@ select.pl-groupby { width : 100%; max-width : 100%; font-size : 12px; text-align
 .st-btn { width : auto; padding : 6px 16px; }
 
 .pr-dialog { width : 920px; }
-/* Strip / Order properties: a small window (552 px, 60 % of the former 920) with
-   text and fields at the standard size (planner, 2026-12-26). Two equal columns,
-   read-only fields as wide as their cell so nothing is cut ("JCP :: 3001"). */
-.cal-dialog.pr-props { width : 552px; }
+/* Strip / Order properties: a compact window with text at the standard 12 px
+   (planner, 2026-12-26: first 60 % of the former 920 px, then "keep the text size,
+   make the form smaller, change its layout if needed"). The room is taken from the
+   padding, the gaps and the field heights, never from the text; read-only fields are
+   as wide as their cell so nothing is cut ("JCP :: 3001"); Update is a normal button. */
+.cal-dialog.pr-props { width : 520px; }
+.cal-dialog.pr-props > .cal-title { padding : 3px 8px; }
+.cal-dialog.pr-props > .cal-tabs  { padding : 2px 6px; }
+.pr-props .cal-tab { padding : 2px 8px; }
+.cal-dialog.pr-props > .st-body { padding : 6px 8px; }
+.pr-props .pr-box { padding : 2px 8px 5px; margin : 0 0 5px; min-width : 0; }
+.pr-props .pr-cols { gap : 8px; }
 .pr-props .pr-col { flex : 1 1 0; min-width : 0; }
-.pr-props .pr-grid { grid-template-columns : 62px minmax(0, 1fr) 70px minmax(0, 1fr); gap : 6px 8px; }
-.pr-props .pr-grid2 { grid-template-columns : 128px minmax(0, 1fr); }
+.pr-props .pr-col > .pr-box:last-child { flex : 1; }
+.pr-props .pr-grid { grid-template-columns : 58px minmax(0, 1fr) 66px minmax(0, 1fr); gap : 3px 6px; }
+.pr-props .pr-grid2 { grid-template-columns : 122px minmax(0, 1fr); }
+.pr-props .cal-in { padding : 1px 5px; height : 20px; box-sizing : border-box; }
 .pr-props .cal-in.pr-ro { width : 100%; }
-.pr-props .ef-row label { flex : 0 0 108px; }
+.pr-props .ef-row { gap : 6px; margin-bottom : 3px; }
+.pr-props .ef-row label { flex : 0 0 122px; }
+.pr-props .ef-in { width : 46px; }
+.pr-props .pr-keep { margin-top : 3px; }
 .pr-props .pr-dim { white-space : nowrap; }
 .pr-props .pr-datetable { font-size : 12px; }
+.pr-props .pr-datetable td { padding : 2px 4px; }
+.cal-dialog.pr-props > .st-body > .st-actions { margin-top : 0; padding : 4px 0 0; margin-bottom : 0; box-shadow : none; }
+.pr-props .pr-actions .cal-btn { width : auto; padding : 3px 34px; margin-bottom : 0; }
 
 .pr-body {
     display : flex;
