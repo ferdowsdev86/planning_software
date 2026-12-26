@@ -40,7 +40,7 @@ import { sahOfDays, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
 import { sameBarState, editedSince, keepEditsPending } from './savePending.mjs';
 import { savedStripId, splitUnsavedEntries, isSessionStripId } from './stripRef.mjs';
 import { spillSurplus } from './prodSpill.mjs';
-import { splitByDelivery, mergeSameSource } from './deliveryRows.mjs';
+import { mergeSameSource, mergeColourRows } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
 import {
     loadFromApi, syncToApi, pingApi, loadProdUpdatesDb, loadProdDayBars, loadProdReconcile, loadProdHistoryDb, runProdSync, saveProdUpdatesDb, saveLineEfficiencyDb, fetchBoardHygiene,
@@ -4638,7 +4638,16 @@ async function runAutoPlanV2(s, { from = null, to = null, horizonEnd = null, sta
     // later delivery is a group of its own with its own target. The quantity
     // rule stays the existing one (over 10,000 pcs several lines, 3,000 a
     // piece at least). A balance row and a projection are not cut.
-    const planRows = orders.flatMap(o => (orderTypeOf(o.po, o.orderType) === 'confirm' && o.mbmOrder ? splitByDelivery(o) : [o]));
+    // ONE COLOUR, ONE STRIP (planner, 2026-12-26 — this ends the cut by
+    // delivery date above): "at confirm stage the order is split by counting
+    // its colours: one colour = one strip, four colours = four strips; the
+    // strip shows the first PO delivery date of that colour". The pool row —
+    // order + colour with every delivery — IS the planning row; strips that
+    // were cut by delivery date before come back as the one row of their
+    // colour (mergeColourRows). The colours of an order are still planned as
+    // a group (10-day window of the first delivery) and the quantity rule
+    // (over 10,000 pcs several lines, 3,000 a piece at least) is unchanged.
+    const planRows = mergeColourRows(orders, { isConfirm : o => orderTypeOf(o.po, o.orderType) === 'confirm' });
     // earliest delivery first, so a group's first member holds its earliest ship
     const ordersByShip = [...planRows].sort((a, b) => (+new Date(a.ship || 0)) - (+new Date(b.ship || 0)));
     for (const o of ordersByShip) {
@@ -4740,7 +4749,7 @@ async function runAutoPlanV2(s, { from = null, to = null, horizonEnd = null, sta
     // every pool row this run gave a bar (on a line or parked) leaves the pool
     const doneIds = new Set();
     // (a row cut into its confirm order rows leaves as the pool row it came from)
-    const noteDone = o => { for (const x of [o, ...(o.members || [])]) { doneIds.add(String(x.id)); if (x.srcId != null) doneIds.add(String(x.srcId)); } };
+    const noteDone = o => { for (const x of [o, ...(o.members || [])]) { doneIds.add(String(x.id)); if (x.srcId != null) doneIds.add(String(x.srcId)); for (const i of x.mergedIds || []) doneIds.add(String(i)); } };
     const parkRow = (o, reason, floor, days = 1) => {
         if (!hid) return false;
         noteDone(o);
@@ -22242,7 +22251,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <button class="cal-btn cal-btn-primary st-btn ch-apply" @click="chApply">✔ Apply</button>
                         <span class="ch-note">these changes to calendar ⇒ <b>{{ chTargetLabel }}</b></span>
                     </div>
-                    <div class="st-hint">Zero hours / নতুন hours 00:00 = ওই তারিখ ছুটি (bar গুলো টপকে যাবে) · Add time = overtime · Reset = আবার সাপ্তাহিক নিয়মে (Selected lines: ওই line আবার unit calendar অনুযায়ী) · Selected lines = শুধু ওই line-গুলোর hours বদলায়, বাকি board আগের মতো · বিদ্যমান bar move/re-plan করলে নতুন hours ধরবে · Save করলে position স্থায়ী হয়</div>
+                    <div class="st-hint ch-help">Zero hours / নতুন hours 00:00 = ওই তারিখ ছুটি (bar গুলো টপকে যাবে) · Add time = overtime · Reset = আবার সাপ্তাহিক নিয়মে (Selected lines: ওই line আবার unit calendar অনুযায়ী) · Selected lines = শুধু ওই line-গুলোর hours বদলায়, বাকি board আগের মতো · বিদ্যমান bar move/re-plan করলে নতুন hours ধরবে · Save করলে position স্থায়ী হয়</div>
                     <div class="st-hint ch-legend">Board-এ রং (Normal hours-এর সাথে তুলনা): <span class="ch-sw ch-sw-normal"></span> normal = সাদা · <span class="ch-sw ch-sw-off"></span> Friday / 0 ঘণ্টা = গাঢ় ছাই + cross · <span class="ch-sw ch-sw-fri"></span> Friday-তে কাজের ঘণ্টা = হালকা হলুদ + cross · <span class="ch-sw ch-sw-more"></span> Normal-এর বেশি = ছাই · <span class="ch-sw ch-sw-less"></span> Normal-এর কম = হালকা লাল</div>
                 </div>
             </div>
@@ -22921,7 +22930,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
         <!-- Strip / Order properties dialog -->
         <Teleport to="body">
         <div v-if="propsOpen && !propsMin && propsRaw" class="cal-overlay" @click.self="propsOpen = false">
-            <div class="cal-dialog pr-dialog">
+            <div class="cal-dialog pr-dialog pr-props">
                 <div class="cal-title">
                     Strip / Order properties
                     <span class="cal-title-btns">
@@ -24928,6 +24937,11 @@ body {
 
 /* Planned schedule dialog */
 .pl-dialog { width : 980px; max-width : 97vw; }
+/* 60 % of its former size (planner, 2026-12-26), like Strip / Order properties:
+   the window keeps real pixels (420 = 700 x 0.6, .cal-dialog's width won over the
+   980 above) so dragging still follows the pointer; its parts are scaled inside. */
+.cal-dialog.pl-dialog { width : 420px; }
+.pl-dialog > * { zoom : 0.6; }
 
 .pl-body { display : block; }
 
@@ -25329,6 +25343,11 @@ select.pl-groupby { width : 100%; max-width : 100%; font-size : 12px; text-align
 .st-btn { width : auto; padding : 6px 16px; }
 
 .pr-dialog { width : 920px; }
+/* Strip / Order properties: 60 % of its former size (planner, 2026-12-26). The
+   window itself keeps real pixels (552 = 920 x 0.6) so dragging by the title bar
+   still follows the pointer; its three parts are scaled inside it. */
+.cal-dialog.pr-props { width : 552px; }
+.pr-props > * { zoom : 0.6; }
 
 .pr-body {
     display : flex;
@@ -26057,6 +26076,8 @@ body.mb-dq-header .mb-hdr-dq.mb-hdr-dq-off { color : #888; font-weight : normal;
 .ch-apply { width : auto; margin : 0; padding : 7px 26px; }
 .ch-note  { color : #333; }
 /* colour legend of the line × day marks (same paints as the board) */
+/* help line under Apply: 60 % of the hint size (11px), planner 2026-12-26 */
+.ch-help { font-size : 6.6px; line-height : 1.35; }
 .ch-legend { margin-top : 4px; }
 .ch-sw { display : inline-block; width : 14px; height : 11px; vertical-align : -2px; border : 1px solid #999; margin : 0 2px 0 4px; }
 .ch-sw-normal { background : #fff; }
