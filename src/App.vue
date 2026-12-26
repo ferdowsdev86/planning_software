@@ -21352,17 +21352,17 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     </div>
                     <div v-if="spUndated > 0" class="st-hint sp-undated">ℹ এই line-এর strip-এ ERP-র sewing output আরও <b>{{ fmtQty(spUndated) }}</b> pcs আছে যার দিন production table-এ save করা নেই — উপরের Updated-এ ধরা আছে, নিচের তারিখের ঘরে নেই</div>
                     <div v-if="spOutside > 0" class="st-hint sp-undated">ℹ এই order-এর strip-গুলোর PO-তে ERP-র আরও <b>{{ fmtQty(spOutside) }}</b> pcs sewing আছে যা কোনো line-এর strip-এ ধরা নেই (strip plan হওয়ার আগে sewn) — ERP মোট = Updated {{ fmtQty(spLineTotal.updated) }} + {{ fmtQty(spOutside) }}</div>
-                    <div v-if="spRows.some(r => r.early || r.d >= spTodayYmd)" class="st-hint sp-undated">ℹ Board গতকাল পর্যন্ত production গোনে: <b>আজকের</b> ঘরের figure report-এ থাকে, strip ছোট হয় কাল; <b>Future</b> তারিখে লেখা যায় না<template v-if="spRows.some(r => r.early)"> · এই strip-এর plan আজকের পরে — line আগেই sew করে থাকলে উপরের <b>“Pending — before the plan”</b> তারিখগুলোতে লিখুন, strip তখনই ছোট হবে</template></div>
-                    <label v-if="spHead && spSel === spHead.lineKey" class="sp-complete">
+                    <!-- planner 2026-12-26: the long explanations left the form (smaller window);
+                         what the tick does is in the tooltip -->
+                    <label v-if="spHead && spSel === spHead.lineKey" class="sp-complete"
+                        :title="`Save করলে এই strip টা finished হয়ে board থেকে সরে যাবে (production পুরো update না থাকলেও — বাকি qty আর board-এ ফিরবে না) · order-এর আর কোনো open strip না থাকলে order complete হবে — ${spHead.mbmOrder || spHead.order} · PO ${spHead.po} · ${fmtQty(spHead.orderQty)} pcs · ${spHead.line}`">
                         <input v-model="spComplete" type="checkbox">
-                        Mark strip complete — Save করলে এই strip টা finished হয়ে board থেকে সরে যাবে (production পুরো update না থাকলেও — বাকি qty আর board-এ ফিরবে না) · order-এর আর কোনো open strip না থাকলে order complete হবে, Orders list-এ completed দেখাবে
-                        <span class="ls-dim">({{ spHead.mbmOrder || spHead.order }} · PO {{ spHead.po }} · {{ fmtQty(spHead.orderQty) }} pcs · {{ spHead.line }} — যে strip-এ right-click করেছেন)</span>
+                        Mark strip complete
                     </label>
                     <div class="st-actions">
                         <button class="cal-btn cal-btn-primary st-btn" :disabled="spBusy" @click="spSave">{{ spComplete ? '💾 Save & complete' : '💾 Save' }}</button>
                         <button class="cal-btn st-btn" @click="spOpen = false">✕ Close</button>
                     </div>
-                    <div class="st-hint">Prod qty = ওই দিনের actual output · strip-এর যেকোনো দিনে দেওয়া যায় · ERP থেকে আসা দিন read-only · Save করলে strip-এর remaining qty board-এ কমে · Cum. = শুরু থেকে জমা · Variance = cum. actual − cum. plan</div>
                 </div>
             </div>
         </div>
@@ -24586,6 +24586,12 @@ body {
 .sp-dialog .sp-complete { display : block; margin : 6px 0 0; font-size : 11.5px; line-height : 1.35; }
 .sp-dialog .sp-complete input { vertical-align : -2px; margin : 0 5px 0 0; }
 .sp-dialog .st-btn { padding : 4px 16px; }
+/* planner 2026-12-26: smaller window, text at standard size — 640 wide (700
+   before: .cal-dialog's width won over the 980 above), the room comes from the
+   Strip column and the Prod qty box */
+.cal-dialog.sp-dialog { width : 640px; }
+.sp-dialog .sp-strip { max-width : 150px; }
+.sp-dialog .sp-in { width : 64px; }
 
 /* Late plan report */
 .lp-dialog { width : min(1180px, 96vw); }
@@ -24937,11 +24943,19 @@ body {
 
 /* Planned schedule dialog */
 .pl-dialog { width : 980px; max-width : 97vw; }
-/* 60 % of its former size (planner, 2026-12-26), like Strip / Order properties:
-   the window keeps real pixels (420 = 700 x 0.6, .cal-dialog's width won over the
-   980 above) so dragging still follows the pointer; its parts are scaled inside. */
-.cal-dialog.pl-dialog { width : 420px; }
-.pl-dialog > * { zoom : 0.6; }
+/* Planner, 2026-12-26: first shrunk to 60 % (zoom), then "text and fields at
+   standard size so they can be read" — no zoom any more: the app's normal 12px
+   text / 11px fields, and the window is made smaller by tighter spacing only
+   (680 wide instead of 700 — .cal-dialog's width won over the 980 above —
+   narrower left column, lower schedule table). */
+.cal-dialog.pl-dialog { width : 680px; }
+.pl-dialog .pl-body .pl-grid { gap : 5px 10px; margin-bottom : 8px; }
+.pl-dialog .pl-cols { gap : 10px; }
+.pl-dialog .pl-left { flex : 0 0 230px; }
+.pl-dialog .pl-right { max-height : 300px; }
+.pl-dialog .pl-table th, .pl-dialog .pl-table td { padding : 3px 5px; }
+.pl-dialog .pl-schedlist { height : 108px; margin-top : 6px; }
+.pl-dialog .pl-period { gap : 10px; }
 
 .pl-body { display : block; }
 
