@@ -24937,11 +24937,19 @@ body {
 
 /* Planned schedule dialog */
 .pl-dialog { width : 980px; max-width : 97vw; }
-/* 60 % of its former size (planner, 2026-12-26), like Strip / Order properties:
-   the window keeps real pixels (420 = 700 x 0.6, .cal-dialog's width won over the
-   980 above) so dragging still follows the pointer; its parts are scaled inside. */
-.cal-dialog.pl-dialog { width : 420px; }
-.pl-dialog > * { zoom : 0.6; }
+/* Planner, 2026-12-26: first shrunk to 60 % (zoom), then "text and fields at
+   standard size so they can be read" — no zoom any more: the app's normal 12px
+   text / 11px fields, and the window is made smaller by tighter spacing only
+   (680 wide instead of 700 — .cal-dialog's width won over the 980 above —
+   narrower left column, lower schedule table). */
+.cal-dialog.pl-dialog { width : 680px; }
+.pl-dialog .pl-body .pl-grid { gap : 5px 10px; margin-bottom : 8px; }
+.pl-dialog .pl-cols { gap : 10px; }
+.pl-dialog .pl-left { flex : 0 0 230px; }
+.pl-dialog .pl-right { max-height : 300px; }
+.pl-dialog .pl-table th, .pl-dialog .pl-table td { padding : 3px 5px; }
+.pl-dialog .pl-schedlist { height : 108px; margin-top : 6px; }
+.pl-dialog .pl-period { gap : 10px; }
 
 .pl-body { display : block; }
 
