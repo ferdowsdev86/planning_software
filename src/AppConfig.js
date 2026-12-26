@@ -3222,8 +3222,12 @@ export const schedulerProConfig = {
             r.status === 'completed' ? 'grey'
           : pastDelivery ? 'late'
           : r.latePlan || r.forecastLate ? 'yellow'
-          : r.risk.level === 'draft' || r.status === 'draft' ? 'blue'
-          : { low : 'green', moderate : 'yellow', high : 'orange', critical : 'red' }[r.risk.level] || 'green';
+          // r.risk?. — a strip that carries no risk record (planner, 2026-12-26:
+          // "Cannot read properties of undefined (reading 'level')" right after
+          // a split, the cut-off piece then did not ride on the pointer) is
+          // painted by its status, never an error
+          : r.risk?.level === 'draft' || r.status === 'draft' ? 'blue'
+          : { low : 'green', moderate : 'yellow', high : 'orange', critical : 'red' }[r.risk?.level] || 'green';
 
         renderData.cls.add(`mb-risk-${colorKey}`);
         if (orderTypeOf(r.po, r.orderType) === 'confirm') renderData.cls.add('mb-confirm-order');

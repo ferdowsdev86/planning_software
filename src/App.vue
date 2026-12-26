@@ -20215,8 +20215,8 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                 <span class="fr-cell fr-plain">Progress {{ order ? order.progress + '%' : '—' }}</span>
                 <span class="fr-cell fr-plain">Status: {{ order ? order.status : '—' }}</span>
                 <span class="fr-cell fr-plain">Material {{ order ? fmtDate(order.matReady) : '—' }}</span>
-                <span class="fr-cell fr-plain">Risk {{ order ? `${order.risk.score} (${order.risk.level})` : '—' }}</span>
-                <span class="fr-cell fr-link fr-wide">{{ order ? order.risk.reasons.join(' · ') : '' }}</span>
+                <span class="fr-cell fr-plain">Risk {{ order?.risk ? `${order.risk.score} (${order.risk.level})` : '—' }}</span>
+                <span class="fr-cell fr-link fr-wide">{{ order?.risk?.reasons?.join(' · ') || '' }}</span>
             </div>
         </div>
 
