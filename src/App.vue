@@ -40,6 +40,7 @@ import { stripDaySah, lineDaySah, dailySahMatrix, sahCell, sahTotal } from './da
 import { effPct as dpEffPct, lineEffDays, colSum as dpColSum } from './planEffService.mjs';
 import { sameBarState, editedSince, keepEditsPending } from './savePending.mjs';
 import { savedStripId, splitUnsavedEntries, isSessionStripId } from './stripRef.mjs';
+import { stripColours } from './stripColours.mjs';
 import { spillSurplus } from './prodSpill.mjs';
 import { mergeSameSource, mergeColourRows } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
@@ -19435,11 +19436,16 @@ function findRowInfo(s, ev) {
     // an OS order (GSL-…) shows its MBM order and that order's buyer too
     const code = mbmOrderNo(raw.po, raw.mbmOrder);
     const tw = orderTwinOf(code);
+    // a merged strip carries the PO rows of several colours: every colour is
+    // named, not only the anchor row's (27H1LEV034: 4,903 pcs of four colours
+    // read "00ADN-0015", whose order qty is 1,808)
+    const cols = stripColours(raw);
     return {
         id : String(ev.id), rec : ev, code : String(code || '').trim(),
+        colors : cols.length > 1 ? cols : null,
         // MBM order first, the GSL number beside it — the same face as the bar
         order : tw.twin ? `${tw.twin} / ${code}` : code, po : raw.po || '',
-        style : tw.twinStyle && tw.twinStyle !== String(raw.style || '') ? `${tw.twinStyle} / ${raw.style || '—'}` : (raw.style || '—'), color : raw.color || '',
+        style : tw.twinStyle && tw.twinStyle !== String(raw.style || '') ? `${tw.twinStyle} / ${raw.style || '—'}` : (raw.style || '—'), color : cols.length > 1 ? cols.map(c => c.color).join(', ') : (raw.color || ''),
         buyer : tw.twinBuyer && tw.twinBuyer.toUpperCase() !== String(raw.buyer || '').toUpperCase() ? `${raw.buyer || '—'} / ${tw.twinBuyer}` : (raw.buyer || '—'),
         qty : Number(raw.qty) || 0,
         line : res?.name || lid || '—',
@@ -19563,7 +19569,8 @@ function runFind() {
         const os = raw.os && raw.os.code ? raw.os : null;
         if (!findAny(mStyle, [raw.style, tw.twinStyle, os?.style, os?.erpStyle])) continue;
         if (!findAny(mOrder, [raw.mbmOrder, tw.twin, raw.po, os?.code, os?.mbm, ...(Array.isArray(raw.poList) ? raw.poList : [])])) continue;
-        if (!findAny(mProd,  [`${raw.style || ''} :: ${raw.color || ''}`, `${tw.twinStyle || ''} :: ${raw.color || ''}`, raw.color, raw.productType, raw.product])) continue;
+        if (!findAny(mProd,  [`${raw.style || ''} :: ${raw.color || ''}`, `${tw.twinStyle || ''} :: ${raw.color || ''}`, raw.color, raw.productType, raw.product,
+            ...stripColours(raw).flatMap(c => [c.color, `${raw.style || ''} :: ${c.color}`])])) continue;
         if (!findAny(mBuyer, [raw.buyer, tw.twinBuyer])) continue;
         if (from || to) {
             if (!info.ship || Number.isNaN(+info.ship)) continue;
@@ -20269,7 +20276,8 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             <tr v-for="(r, i) in findResults" :key="r.id" :class="{ 'fnd-cur' : !r.off && i === findIdx, 'fnd-done' : r.completed, 'fnd-off' : r.off }" :title="r.off ? r.note : null" @click="r.off ? findGoToOff(r) : findGoTo(i)">
                                 <td>{{ i + 1 }}</td>
                                 <td><b>{{ r.order }}</b><span v-if="r.po && r.po !== r.order" class="fnd-po">{{ r.po }}</span></td>
-                                <td>{{ r.style }}<template v-if="r.color"> : {{ r.color }}</template></td>
+                                <td v-if="r.colors" :title="`One strip for ${r.colors.length} colours — its ${fmtQty(r.qty)} pcs are shared by all of them. Order qty of its POs: ${r.colors.map(c => `${c.color} ${fmtQty(c.qty)}`).join(' · ')}`">{{ r.style }} : <b>{{ r.colors.length }} colours</b><span class="fnd-po">{{ r.colors.map(c => c.color).join(' · ') }}</span></td>
+                                <td v-else>{{ r.style }}<template v-if="r.color"> : {{ r.color }}</template></td>
                                 <td>{{ r.buyer }}</td>
                                 <td class="fnd-num" :title="r.off && r.offStatus === 'complete' ? `${fmtQty(r.done)} pcs sewn (ERP) = the whole part; ${fmtQty(r.qty)} is its plan qty — the pieces + the 3 % plan allowance` : ''">{{ r.offStatus === 'sewn' ? '—' : fmtQty(r.qty) }}</td>
                                 <td class="fnd-num" :class="{ 'fnd-cq' : r.done > 0 }">{{ r.done ? fmtQty(r.done) : '—' }}</td>
