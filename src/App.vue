@@ -12590,6 +12590,15 @@ const dpGrand = computed(() => {
 // ---- Summary & Floor Target views (mirror of the factory Excel reports) ----
 const dpView = ref('report');   // 'report' | 'summary' | 'floors'
 
+// A LINE COUNTS ONLY ON THE DAYS IT HAS A PLAN (planner, 2026-12-27: "the days
+// a line is not planned, do not consider the line — update the hours"): Plan
+// Hours, Day Man Hour and Plan Working Hrs take a line's hours of a day only
+// when a strip of the report makes pieces on that line that day. Capacity SAH
+// (Load vs Capacity) stays every line × every working day — that block is
+// about the free capacity.
+const dpPlanDays = computed(() => new Map(dpGroups.value.map(g => [g.lineId, g.totals.planDays || {}])));
+const dpPlannedOn = (lineId, d) => !!dpPlanDays.value.get(lineId)?.[dpDayKey(d)];
+
 const dpSummary = computed(() => {
     const lineGroups = dpGroups.value.filter(g => !isHoldId(g.lineId));
     const rows = lineGroups.flatMap(g => g.rows);
@@ -12618,7 +12627,7 @@ const dpSummary = computed(() => {
             if (isOffDay(d)) continue;
             workDays++;
             for (const g of lineGroups) {
-                if (isLineOffDay(d, g.lineId)) continue;
+                if (isLineOffDay(d, g.lineId) || !g.totals.planDays?.[dpDayKey(d)]) continue;
                 const h = hmToHours(lineHoursLabel({ id : g.lineId, hours : s?.resourceStore?.getById(g.lineId)?.data?.hours }, d));
                 if (h > 0) { hrsSum += h; hrsN++; }
             }
@@ -12774,7 +12783,8 @@ const dpFloorMatrix = computed(() => {
 });
 
 // Plan Hours matrix: every sewing line × date with the line's working hours
-// (blank on calendar off-days), plus manpower and a column-average row
+// (blank on calendar off-days and on days the line has no plan — dpPlannedOn),
+// plus manpower and a column-average row
 const dpHoursMatrix = computed(() => {
     const s = getInstance();
     if (!s) return { rows : [], avg : {}, manpower : 0 };
@@ -12788,7 +12798,7 @@ const dpHoursMatrix = computed(() => {
                 const m = new Date(d.getFullYear(), d.getMonth(), 1);
                 let sum = 0, n = 0;
                 for (const x = new Date(m); x.getMonth() === m.getMonth(); x.setDate(x.getDate() + 1)) {
-                    if (isOffDay(x) || isLineOffDay(x, r.id)) continue;
+                    if (isOffDay(x) || isLineOffDay(x, r.id) || !dpPlannedOn(r.id, x)) continue;
                     const h = hmToHours(lineHoursLabel(lineRef, x));
                     if (h > 0) { sum += h; n++; }
                 }
@@ -12797,7 +12807,7 @@ const dpHoursMatrix = computed(() => {
             else {
                 // the hours the board plans with on that day: unit calendar →
                 // Change-working-hours override → the line's own hours
-                const h = (isOffDay(d) || isLineOffDay(d, r.id)) ? 0 : hmToHours(lineHoursLabel(lineRef, d));
+                const h = (isOffDay(d) || isLineOffDay(d, r.id) || !dpPlannedOn(r.id, d)) ? 0 : hmToHours(lineHoursLabel(lineRef, d));
                 days[dpColKey(d)] = h > 0 ? Math.round(h * 100) / 100 : null;
             }
         }
@@ -12850,7 +12860,7 @@ const dpManHourMatrix = computed(() => {
         const lineRef = { id : r.id, hours : r.data?.hours };
         const hours = {};
         for (const d of days) {
-            hours[dpDayKey(d)] = (isOffDay(d) || isLineOffDay(d, r.id)) ? 0 : hmToHours(lineHoursLabel(lineRef, d));
+            hours[dpDayKey(d)] = (isOffDay(d) || isLineOffDay(d, r.id) || !dpPlannedOn(r.id, d)) ? 0 : hmToHours(lineHoursLabel(lineRef, d));
         }
         return { floor : dpFloorLabel(r, LINE_BY_ID[r.id]), line : dpLineCode(r), manpower : Number(r.data?.manpower) || 0, hours };
     });
@@ -13211,7 +13221,7 @@ function generateDayPlan({ quiet = false } = {}) {
                 totals    : {
                     poQty : 0, planQty : 0, allocQty : 0, totalCm : 0,
                     manpower : row.manpower, avgEff : 0, effSum : 0, effW : 0,
-                    days : {}, dayEffW : {}, dayEffQ : {}, daySah : {}, daySahRaw : {}, dayEffMax : {}
+                    days : {}, dayEffW : {}, dayEffQ : {}, daySah : {}, daySahRaw : {}, dayEffMax : {}, planDays : {}
                 }
             });
         }
@@ -13227,6 +13237,8 @@ function generateDayPlan({ quiet = false } = {}) {
         for (const [k, v] of Object.entries(row.days)) {
             g.totals.days[k] = (g.totals.days[k] || 0) + v;
         }
+        // the days this line has a plan on (always day keys, also in month mode)
+        for (const [k, v] of Object.entries(dailyMap)) if (v > 0) g.totals.planDays[k] = true;
         // Day-wise applied efficiency, plan-qty weighted (Eff % summary row)
         for (const [k, e] of Object.entries(dailyEff)) {
             const q = dailyMap[k] || 0;
