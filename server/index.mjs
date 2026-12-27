@@ -585,7 +585,7 @@ async function attachGroupTotals(events) {
     const all = [...new Set([...byAnchor.values()].flatMap(x => [...x]))];
     const ph = all.map(() => '?').join(',');
     const [[rows], [gone]] = await Promise.all([
-        pool.query(`SELECT id, order_quantity, erp_po_id, po_number, prod_unit, unit_id, shipment_date, order_code FROM planning_orders
+        pool.query(`SELECT id, order_quantity, erp_po_id, po_number, prod_unit, unit_id, shipment_date, order_code, color FROM planning_orders
                      WHERE id IN (${ph}) AND (erp_po_id IS NULL OR erp_po_id NOT LIKE 'proj-%')
                        AND planning_status != 'cancelled'`, all),
         /* …and a strip the planner marked complete counts whatever was entered on it */
@@ -611,6 +611,9 @@ async function attachGroupTotals(events) {
     const poNoOf = new Map(rows.map(r => [Number(r.id), r.po_number]));
     const shipOf = new Map(rows.map(r => [Number(r.id), r.shipment_date]));
     const codeOf = new Map(rows.map(r => [Number(r.id), String(r.order_code || '')]));
+    // the row's colour goes with it: a merged strip carries several colours
+    // and Find names them all (27H1LEV034, 2026-12-27)
+    const colorOf = new Map(rows.map(r => [Number(r.id), String(r.color || '').trim()]));
     // pieces of an MBM row that its GSL order's strips carry are not the MBM
     // strips' to hold (osTwin.mjs) — the row stands for the rest here
     let taken = { byRow : new Map(), byOrder : new Map() };
@@ -646,7 +649,7 @@ async function attachGroupTotals(events) {
         if (new Set(ships.map(x => +new Date(x.ship))).size > 1) e.group_rows = ships;
         // …and every row's own quantity: the duplicate check on the board
         // (one PO row on two bars) shares a bar's quantity out by its rows
-        e.group_row_qty = [...ids].filter(i => qtyOf.has(i)).map(i => ({ id : i, qty : qtyOf.get(i), ...(osOf(i) > 0 ? { os : osOf(i) } : {}) }));
+        e.group_row_qty = [...ids].filter(i => qtyOf.has(i)).map(i => ({ id : i, qty : qtyOf.get(i), ...(colorOf.get(i) ? { color : colorOf.get(i) } : {}), ...(osOf(i) > 0 ? { os : osOf(i) } : {}) }));
         e.os_taken_order = Math.max(0, ...[...ids].map(i => taken.byOrder.get(codeOf.get(i)) || 0)) || undefined;
         e.group_qty   = q;
         e.group_done  = d;
