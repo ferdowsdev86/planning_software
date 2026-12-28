@@ -40,7 +40,7 @@ export const dupTol = need => Math.max(10, Math.round((Number(need) || 0) * 0.01
 // from 10/11 with 12 pcs made stood beside the rest the Auto plan planned
 // again; the planner merged the two into 1,774 for 867), then the Holding Row
 // bars, then the line bars from the latest start backwards
-const byPriority = (a, b) => (Number(!!b.stale) - Number(!!a.stale)) || (Number(b.past) - Number(a.past)) || (Number(b.hold) - Number(a.hold)) || (b.start - a.start) || String(b.key).localeCompare(String(a.key));
+const byPriority = (a, b) => (Number(!!b.filler) - Number(!!a.filler)) || (Number(!!b.stale) - Number(!!a.stale)) || (Number(b.past) - Number(a.past)) || (Number(b.hold) - Number(a.hold)) || (b.start - a.start) || String(b.key).localeCompare(String(a.key));
 
 /**
  * @param {number} need — plan quantity the whole order may have on the board
@@ -60,7 +60,7 @@ const byPriority = (a, b) => (Number(!!b.stale) - Number(!!a.stale)) || (Number(
  */
 export function planDedupe({ need, bars = [], factor = 1.03 } = {}) {
     const list = (bars || []).map(b => ({
-        key : b.key, hold : !!b.hold, fixed : !!b.fixed, past : !!b.past && !b.hold, stale : !!b.stale,
+        key : b.key, hold : !!b.hold, fixed : !!b.fixed, past : !!b.past && !b.hold, stale : !!b.stale, filler : !!b.filler,
         qty : Math.max(0, Math.round(Number(b.qty) || 0)),
         // made pieces: the bar never goes below them, and never away with them
         min : Math.min(Math.max(0, Math.round(Number(b.min) || 0)), Math.max(0, Math.round(Number(b.qty) || 0))),
@@ -74,6 +74,36 @@ export function planDedupe({ need, bars = [], factor = 1.03 } = {}) {
     const out = { mode : 'none', need : Math.max(0, Math.round(Number(need) || 0)), have, excess : 0, tol : 0, changes : [], left : 0 };
     if (!list.length) return out;
     const f = Number(factor) > 0 ? Number(factor) : 1.03;
+
+    // THE SERVER'S OWN FILLER STRIPS GIVE FIRST (planner, 2026-12-28,
+    // 26SUJCP022: the planner had shared an 11,010-pc order out over two lines
+    // as 5,671 + 5,669; the 5,669 stood on a 3,466-pc PO row, so the row-wise
+    // reconcile read the other rows 2,038 short and parked a "rest" strip for
+    // them — the board held 13,681 for 11,340, and the row-wise cut below took
+    // the excess off the planner's strip on the line). A rest / top-up strip
+    // the server parked (filler) stands for quantity it believed was on no
+    // strip: when the order is over, that belief was wrong and the filler is
+    // the duplicate — it goes, up to what the order is over by, before any
+    // strip the planner placed is looked at.
+    const pre = new Map();
+    if (out.need > 0 && have - out.need > dupTol(out.need) && list.some(b => b.filler && !b.fixed)) {
+        const tol0 = dupTol(out.need);
+        let over = have - out.need, cutN = 0;
+        for (const b of list.filter(x => x.filler && !x.fixed).sort(byPriority)) {
+            if (over <= 0) break;
+            const take = Math.min(b.qty - b.min, over);
+            if (!(take > 0)) continue;
+            const rest = b.qty - take;
+            if (rest <= tol0 && b.min === 0) { pre.set(b.key, { key : b.key, qty : 0 }); over -= b.qty; cutN += b.qty; b.qty = 0; }
+            else { pre.set(b.key, { key : b.key, qty : Math.max(b.min, rest) }); over -= take; cutN += take; b.qty = Math.max(b.min, rest); }
+        }
+        if (pre.size) {
+            const rest = planDedupe({ need, factor, bars : list.filter(b => b.qty > 0).map(b => ({ ...b, filler : false })) });
+            const later = new Map(rest.changes.map(c => [c.key, c]));
+            return { ...rest, have, excess : Math.round(cutN + rest.excess),
+                changes : [...[...pre.values()].filter(c => !later.has(c.key)), ...rest.changes] };
+        }
+    }
 
     if (list.every(b => b.rows.length)) {
         out.mode = 'rows';

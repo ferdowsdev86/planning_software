@@ -27,7 +27,7 @@ import { listCeilingOf, isGslCode } from './listCeiling.mjs';
 import { scopeToList } from './osListScope.mjs';
 import { orderCeilings, topUpGap } from './orderCeiling.mjs';
 import { STRIP_DONE_KEY, STRIP_DONE_REASON, STRIP_DONE_SQL, stripDoneNotes, finishedStripRows, groupRowsDone } from './stripDone.mjs';
-import { idListOf, groupHeldRows } from './parkedGroupCover.mjs';
+import { idListOf, groupHeldRows, ordersCarriedInFull } from './parkedGroupCover.mjs';
 import { positionChanged, overlapObstacle, overlapMessage } from './overlapRule.mjs';
 
 const {
@@ -258,9 +258,11 @@ async function erpOrderInfo(codes) {
         const [rows] = await pool.query(
             `SELECT oe.order_code, MAX(gt.gmt_name) AS gmt, MAX(pt.prd_type_name) AS ptype,
                     MAX(c.cm) AS cm,
-                    MAX(CASE WHEN w.n > 0 OR oe.wash_booking > 0 THEN 1 ELSE 0 END) AS wash
+                    MAX(CASE WHEN w.n > 0 OR oe.wash_booking > 0 THEN 1 ELSE 0 END) AS wash,
+                    MAX(se.se_name) AS season
                FROM \`${ERP_DB}\`.mr_order_entry oe
                JOIN \`${ERP_DB}\`.mr_style s ON s.stl_id = oe.mr_style_stl_id
+               LEFT JOIN \`${ERP_DB}\`.mr_season se ON se.se_id = oe.mr_season_se_id
                LEFT JOIN \`${ERP_DB}\`.mr_garment_type gt ON gt.gmt_id = s.gmt_id
                LEFT JOIN \`${ERP_DB}\`.mr_product_type pt ON pt.prd_type_id = s.prd_type_id
                LEFT JOIN (SELECT mr_order_entry_order_id AS oid, MAX(cm) AS cm
@@ -270,7 +272,9 @@ async function erpOrderInfo(codes) {
               WHERE oe.order_code IN (${ph})
               GROUP BY oe.order_code`, list);
         const cmNum = v => { const n = parseFloat(String(v ?? '').replace(/[^0-9.]/g, '')); return Number.isFinite(n) && n > 0 ? n : null; };
-        for (const r of rows) out[r.order_code] = { gmt : r.gmt || null, ptype : r.ptype || null, cm : cmNum(r.cm), wash : r.wash == null ? null : Number(r.wash) === 1 };
+        for (const r of rows) out[r.order_code] = { gmt : r.gmt || null, ptype : r.ptype || null, cm : cmNum(r.cm), wash : r.wash == null ? null : Number(r.wash) === 1,
+            // the order's season (mr_season.se_name: "H127", "Spring") — the Day Plan report's Season column
+            season : String(r.season || '').trim() || null };
         // an OS order (GSL-…): the MBM order it is a part of and that order's
         // ORIGINAL buyer — the list, the tooltip and Find show both numbers
         // and both buyers ("GSL-251176 / 26SPJCP098", "GREAT SYNERGY / JCP")
@@ -288,10 +292,12 @@ async function erpOrderInfo(codes) {
                     MAX(o.odd) AS os_odd, MAX(CASE WHEN o.pcd >= '2020-01-01' THEN o.pcd END) AS os_pcd,
                     MAX(o.product_type) AS os_ptype, MAX(o.os_unit_id) AS os_unit,
                     MAX(CASE WHEN o.approved_cm > 0 THEN o.approved_cm ELSE o.cm END) AS os_cm,
-                    MAX(CASE WHEN w.n > 0 OR oe.wash_booking > 0 THEN 1 WHEN oe.order_id IS NULL THEN NULL ELSE 0 END) AS os_wash
+                    MAX(CASE WHEN w.n > 0 OR oe.wash_booking > 0 THEN 1 WHEN oe.order_id IS NULL THEN NULL ELSE 0 END) AS os_wash,
+                    MAX(se.se_name) AS season
                FROM \`${OS_DB}\`.os_orders o
                LEFT JOIN \`${ERP_DB}\`.mr_order_entry oe ON oe.order_id = o.mr_order_id AND oe.order_code = o.mr_order_code
                LEFT JOIN \`${ERP_DB}\`.mr_buyer b ON b.b_id = oe.mr_buyer_b_id
+               LEFT JOIN \`${ERP_DB}\`.mr_season se ON se.se_id = oe.mr_season_se_id
                LEFT JOIN \`${ERP_DB}\`.mr_buyer ob ON ob.b_id = o.buyer_id
                LEFT JOIN \`${ERP_DB}\`.mr_style s ON s.stl_id = oe.mr_style_stl_id
                LEFT JOIN \`${ERP_DB}\`.mr_garment_type gt ON gt.gmt_id = s.gmt_id
@@ -319,6 +325,8 @@ async function erpOrderInfo(codes) {
                 const osCm = Number(r.os_cm) > 0 ? Number(r.os_cm) : (cur.cm ?? null);
                 out[r.os_order_code] = { gmt : cur.gmt || r.gmt || null, ptype : cur.ptype || r.ptype || null,
                     cm : osCm, wash : r.os_wash == null ? (cur.wash ?? null) : Number(r.os_wash) === 1,
+                    // a GSL order wears its MBM order's season
+                    season : cur.season || String(r.season || '').trim() || null,
                     twin : r.mr_order_code && r.mr_order_code !== r.os_order_code ? r.mr_order_code : null,
                     twinBuyer : r.mr_buyer || null, twinStyle : r.twin_style || null, os : osSide };
             }
@@ -3360,7 +3368,43 @@ async function strandedConfirmRows(conn) {
     // …nor a row a PARKED group strip carries in its notes.idList (27SUNAU012:
     // 12 member rows of one parked strip each got a -SEW-REST strip)
     const held = await groupHeldRowIds(conn, open.map(r => r.id));
-    return open.filter(r => !held.has(Number(r.id)));
+    const left = open.filter(r => !held.has(Number(r.id)));
+    if (!left.length) return [];
+    // …nor a row of an order whose strips already carry the order's whole plan
+    // quantity — shared out by the planner off the PO rows (26SUJCP022:
+    // 5,671 + 5,669 on two lines for 11,010 pcs; the rows read 2,038 short and
+    // a rest strip of 2,099 came back after every delete)
+    const full = await ordersInFull(conn, [...new Set(left.map(r => String(r.order_code)))]);
+    return left.filter(r => !full.has(String(r.order_code)));
+}
+
+// The orders (of `codes`) whose live sewing strips — every row of the order,
+// on a line or on the Holding Row — add up to the plan quantity of its open
+// confirm rows (parkedGroupCover.mjs, ordersCarriedInFull)
+async function ordersInFull(conn, codes) {
+    if (!codes.length) return new Set();
+    try {
+        const marks = codes.map(() => '?').join(',');
+        const [rows] = await conn.query(
+            `SELECT po.order_code, SUM(ROUND(po.order_quantity * 1.03)) AS planQty
+               FROM planning_orders po
+              WHERE po.order_code IN (${marks})
+                AND po.erp_po_id IS NOT NULL AND po.erp_po_id NOT LIKE 'proj-%'
+                AND po.planning_status NOT IN ('completed', 'cancelled')
+                AND NOT (po.erp_po_id REGEXP '^[0-9]+$' AND po.synced_at IS NOT NULL
+                         AND po.synced_at < (SELECT MAX(x.synced_at) FROM planning_orders x) - INTERVAL 1 HOUR)
+              GROUP BY po.order_code`, codes);
+        const [bars] = await conn.query(
+            `SELECT po.order_code, SUM(e.planned_quantity) AS barQty
+               FROM planning_events e
+               JOIN planning_orders po ON po.id = e.planning_order_id
+              WHERE po.order_code IN (${marks}) AND e.production_stage = 'sewing' AND e.event_status != 'cancelled'
+              GROUP BY po.order_code`, codes);
+        return ordersCarriedInFull(
+            new Map(rows.map(r => [String(r.order_code), Number(r.planQty) || 0])),
+            new Map(bars.map(b => [String(b.order_code), Number(b.barQty) || 0])));
+    }
+    catch (e) { console.warn(`[order-status] order totals skipped in the stranded check — ${e.message}`); return new Set(); }
 }
 
 // The rows (of `ids`) that a standing PO group carries through notes.idList —

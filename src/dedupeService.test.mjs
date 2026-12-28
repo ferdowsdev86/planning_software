@@ -168,3 +168,32 @@ test('27SPJCP024: rows of deleted POs carry nothing — the order comes down to 
     // the same strips while the order has no living strip anywhere keep the order's quantity
     assert.deepEqual(applyCeiling({ need : 6957, bars : deadBars }).changes, []);
 });
+
+
+test('a rest strip the server parked gives first — the planner\'s strips on the lines stay (26SUJCP022)', () => {
+    // 11,010-pc order shared out as 5,671 (rows 503 + 247 + 6,794) and 5,669 (row 3,466);
+    // the server parked 2,099 + 242 for the rows it read short
+    const bars = [
+        { key : 'A', qty : 5671, start : 4, rows : [{ id : 1, qty : 503 }, { id : 2, qty : 247 }, { id : 3, qty : 6794 }] },
+        { key : 'B', qty : 5669, start : 3, rows : [{ id : 4, qty : 3466 }] },
+        { key : 'R1', qty : 2099, hold : true, filler : true, start : 1, rows : [{ id : 3, qty : 6794 }] },
+        { key : 'R2', qty : 242, hold : true, filler : true, start : 1, rows : [{ id : 2, qty : 247 }] }
+    ];
+    const p = planDedupe({ need : 11340, bars });
+    assert.deepEqual(p.changes.map(c => [c.key, c.qty]).sort(), [['R1', 0], ['R2', 0]]);
+    assert.equal(p.left, 0);
+    assert.equal(p.excess, 2341);
+    // without the filler mark the row-wise cut still takes the line strip (unchanged behaviour)
+    const q = planDedupe({ need : 11340, bars : bars.map(b => ({ ...b, filler : false })) });
+    assert.ok(q.changes.some(c => c.key === 'B'));
+});
+
+test('a filler strip is not touched while the order is not over, and gives only what the order is over by', () => {
+    const rows = [{ id : 1, qty : 1000 }];
+    assert.deepEqual(planDedupe({ need : 2060, bars : [{ key : 'A', qty : 1030, rows }, { key : 'R', qty : 1030, hold : true, filler : true, rows : [{ id : 2, qty : 1000 }] }] }).changes, []);
+    const p = planDedupe({ need : 2060, bars : [{ key : 'A', qty : 1030, rows }, { key : 'R', qty : 1530, hold : true, filler : true, rows : [{ id : 2, qty : 1000 }] }] });
+    assert.deepEqual(p.changes, [{ key : 'R', qty : 1030 }]);
+    // a filler with production keeps what it made
+    const m = planDedupe({ need : 1030, bars : [{ key : 'A', qty : 1030, rows }, { key : 'R', qty : 600, min : 200, hold : true, filler : true, rows }] });
+    assert.deepEqual(m.changes.find(c => c.key === 'R'), { key : 'R', qty : 200 });
+});

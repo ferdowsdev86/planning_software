@@ -10577,7 +10577,11 @@ function dedupeConfirmBars(s) {
     }
     const factor = planQtyOf(1000) / 1000;
     const todo = [];
-    const asInput = b => ({ key : String(b.ev.id), qty : Number(b.raw.qty) || 0, hold : b.hold, fixed : b.fixed, past : b.past, stale : !!b.raw.osDead || !!b.raw.rowsDead, min : b.min, start : +b.ev.startDate, rows : b.proj ? [] : b.rows });
+    // a rest / top-up strip the SERVER parked for quantity it read as planned
+    // nowhere (EV-C<row>-SEW-REST / -SEW-TOPUP), still on the Holding Row with
+    // nothing made: when the order is over, it is the duplicate (26SUJCP022)
+    const isFiller = b => b.hold && !b.proj && !(b.min > 0) && /-SEW-(REST|TOPUP)$/.test(String(b.raw.eventCode || ''));
+    const asInput = b => ({ key : String(b.ev.id), qty : Number(b.raw.qty) || 0, hold : b.hold, fixed : b.fixed, past : b.past, stale : !!b.raw.osDead || !!b.raw.rowsDead, filler : isFiller(b), min : b.min, start : +b.ev.startDate, rows : b.proj ? [] : b.rows });
     for (const g of groups.values()) {
         const conf = g.bars.filter(b => !b.proj), proj = g.bars.filter(b => b.proj);
         // THE ORDER'S QUANTITY IS THE ORDERS LIST'S ORDER QTY — what the ERP
@@ -12313,6 +12317,8 @@ const DP_META = [
     { k : 'pcd',        label : 'PCD', date : true },
     { k : 'groupQty',   label : 'Group Qty', num : true },
     { k : 'style',      label : 'Style' },
+    // the order's season in the ERP (planner, 2026-12-28: "add season after style")
+    { k : 'season',     label : 'Season' },
     { k : 'itemName',   label : 'Item Name' },
     { k : 'code',       label : 'code' },
     { k : 'smv',        label : 'SMV', num : true },
@@ -12907,6 +12913,14 @@ const dpCbAdj = dpNumPref('mbm-dp-cb-adj', CM_ADJ_PCT, -100, 1000);
 const dpCbCpmVal = computed(() => { const n = Number(dpCbCpm.value); return dpCbCpm.value !== '' && n >= 0 ? n : CPM_BUDGET; });
 const dpCbAdjVal = computed(() => { const n = Number(dpCbAdj.value); return dpCbAdj.value !== '' && Number.isFinite(n) ? n : CM_ADJ_PCT; });
 const dpCbEarnLabel = computed(() => `CM Earning (ERP${dpCbAdjVal.value ? (dpCbAdjVal.value > 0 ? '+' : '') + dpCbAdjVal.value + '%' : ''})`);
+// the order's season from the ERP order info (a GSL order: its MBM order's)
+function dpSeasonOf(raw) {
+    for (const code of [raw?.mbmOrder, mbmOrderNo(raw?.po, raw?.mbmOrder), barOrderNo(raw)]) {
+        const se = String(erpOrderInfo[String(code || '').trim()]?.season || '').trim();
+        if (se) return se;
+    }
+    return '—';
+}
 // the order's CM per piece from the ERP order info (a GSL order: its own row first)
 function dpErpCmOf(raw) {
     for (const code of [raw?.mbmOrder, mbmOrderNo(raw?.po, raw?.mbmOrder), barOrderNo(raw)]) {
@@ -13198,6 +13212,7 @@ function generateDayPlan({ quiet = false } = {}) {
             pcd         : raw.pcd ? fmtDdMon(raw.pcd) : '—',
             groupQty    : dpOrderQtyOf(raw, poQty),
             style       : dpStyleOf(raw) || '—',
+            season      : dpSeasonOf(raw),
             itemName    : pType,
             code        : String(raw.po || '').replace(/\D/g, '').slice(-6) || '—',
             smv,
