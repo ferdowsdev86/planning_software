@@ -184,6 +184,7 @@ import { resolveDropPosition, snapToleranceDays } from './snapService.mjs';
 import { cursorSplit } from './splitRules.mjs';
 import { runCutAt } from './splitDialog.mjs';
 import { placeBarTip } from './tipPlace.mjs';
+import { joinFacesAllowed } from './joinRule.mjs';
 
 // ---------------------------------------------------------------------------
 // Colour-by state (toolbar dropdown): risk (default) | buyer | status
@@ -2006,6 +2007,8 @@ export function mergeBars(scheduler, recs) {
     for (const r of list) {
         if (r.data.raw.status === 'completed') return { ok : false, msg : 'A completed bar cannot be merged' };
         if (!same(r.data.raw)) return { ok : false, msg : `${r.data.raw.mbmOrder || r.data.raw.po} is another order / colour — only one order's bars merge` };
+        // the MBM strip and the GSL strip of one order are the SAME pieces (joinRule.mjs)
+        if (r !== first && !joinFacesAllowed(r0, r.data.raw)) return { ok : false, msg : `${r0.mbmOrder || r0.po}: one bar is the MBM order, the other its GSL order (or stands on a deleted GSL order) — the same pieces, they do not merge` };
         if (lineIdOf(scheduler, r) !== lid) return { ok : false, msg : 'The bars must sit on the same line / row' };
     }
     const others = list.filter(r => r !== first);
@@ -2143,6 +2146,10 @@ export function tryMergeAdjacent(scheduler, rec, targetLineId = null) {
         // "Keep separate from other strips" (strip properties) blocks re-join
         // — the planner's tick, not the flag Auto plan puts on its pieces
         if (keptApart(rp) || keptApart(rn)) continue;
+        // the MBM strip and the GSL strip of one order are the SAME pieces under
+        // two order rows — joined, the strip took the rows of both (27SPJCP006
+        // BLACK, 2026-12-28: 14,175 became 24,000). joinRule.mjs
+        if (!joinFacesAllowed(rp, rn)) continue;
         // a completed strip, or a LATER strip with production of its own
         // (its output and anchor would be lost in the sum), stays apart
         if (rp.status === 'completed' || rn.status === 'completed' || (Number(rn.made) || 0) > 0) continue;
