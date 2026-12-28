@@ -13,6 +13,7 @@ import { groupAndSplit, deliveryStatus, firstGroupDelivery } from './groupingSer
 import { reconcileSewingOutput, sewKeyOfRow, sewingOutputSql, boardToday } from './sewingOutput.mjs';
 import { sewingActualsSql, normalizeActualRows } from './sewingActuals.mjs';
 import { buildBarHistory } from './barHistory.mjs';
+import { orderFieldChanges } from './orderFieldLog.mjs';
 import { resolveEffectivePcd, projectedEligibility } from './pcdService.mjs';
 import { simulateAllocation, pickCurve } from './planAllocation.mjs';
 import { buildCalendar, simulateBar, prevRunKey } from './prodDayBars.mjs';
@@ -713,12 +714,10 @@ app.get(`${BASE}/bar-history`, async (req, res) => {
         const ids = [...new Set(String(req.query.ids || '').split(',').map(Number).filter(n => Number.isInteger(n) && n > 0))].slice(0, 12);
         if (!ids.length) return res.json({ success : true, bars : [] });
         const ph = ids.map(() => '?').join(',');
-        const [[events], [logs], [prod], [resources], [[clock]]] = await Promise.all([
+        const [[events], [logs], [resources]] = await Promise.all([
             pool.query(`SELECT id, event_code, planning_order_id, notes, created_at, event_status FROM planning_events WHERE id IN (${ph})`, ids),
             pool.query(`SELECT event_id, action_type, old_data, new_data, reason, changed_at FROM planning_change_logs WHERE event_id IN (${ph}) ORDER BY id`, ids),
-            pool.query(`SELECT event_id, save_date, prod_qty AS qty, line, created_at FROM day_production_update_plan WHERE event_id IN (${ph})`, ids),
-            pool.query('SELECT id, resource_name FROM planning_resources'),
-            pool.query('SELECT NOW() AS now')
+            pool.query('SELECT id, resource_name FROM planning_resources')
         ]);
         const lineName = id => resources.find(r => Number(r.id) === Number(id))?.resource_name || null;
         // the PO rows of every bar: its anchor row + the rows of its colour group
@@ -743,8 +742,17 @@ app.get(`${BASE}/bar-history`, async (req, res) => {
             `SELECT po, order_code, event_id, note, created_by, created_at FROM planning_strip_notes
               WHERE deleted_at IS NULL AND (event_id IN (${ph})${pos.length ? ` OR po IN (${pos.map(() => '?').join(',')})` : ''})
               ORDER BY id`, [...ids, ...pos]);
-        let sew = new Map();
-        try { sew = await sewingOutputForRows(orderRows); } catch { /* ERP unreachable: no output row */ }
+        // PCD / ex-factory / SMV / order qty changes of those rows (the ERP sync logs them)
+        const logRowIds = [...new Set([...orderRows, ...projRows].map(o => Number(o.id)).filter(v => v > 0))];
+        let fieldLogs = [];
+        if (logRowIds.length) {
+            try {
+                [fieldLogs] = await pool.query(
+                    `SELECT order_row_id, po_number, field, old_value, new_value, changed_at FROM planning_order_field_logs
+                      WHERE order_row_id IN (${logRowIds.map(() => '?').join(',')}) ORDER BY id`, logRowIds);
+            }
+            catch { /* table not there yet: no change rows */ }
+        }
         const bars = events.map(e => {
             const rowIds = new Set(rowIdsOf(e));
             let orders = orderRows.filter(o => rowIds.has(Number(o.id)));
@@ -753,16 +761,15 @@ app.get(`${BASE}/bar-history`, async (req, res) => {
                 orders = projRows.filter(o => o.order_code === code);
             }
             const myPos = new Set(orders.map(o => o.po_number).filter(Boolean));
-            const sewn = orders.reduce((a, o) => { const so = sew.get(o.id); return so ? { qty : a.qty + so.sewn, of : a.of + (Number(o.order_quantity) || 0) } : a; }, { qty : 0, of : 0 });
+            const myRows = new Set(orders.map(o => Number(o.id)));
             return {
                 id : e.id, code : e.event_code, status : e.event_status,
                 po : [...myPos].slice(0, 3).join(', ') || null,
                 rows : buildBarHistory({
                     event : e, orders, lineName,
                     logs : logs.filter(l => Number(l.event_id) === Number(e.id)),
-                    production : prod.filter(p => Number(p.event_id) === Number(e.id)),
                     notes : noteRows.filter(n => Number(n.event_id) === Number(e.id) || (n.po && myPos.has(n.po))),
-                    sewn : sewn.qty > 0 ? sewn : null, now : clock.now
+                    changes : fieldLogs.filter(c => myRows.has(Number(c.order_row_id)))
                 })
             };
         });
@@ -5134,6 +5141,7 @@ async function runAutoSync() {
             const chunk  = rows.slice(i, i + C_CHUNK);
             const values = [];
             const params = [];
+            await logOrderFieldChanges(conn, chunk.map(r => ({ key : String(r.src_id), pcd : r.pcd, shipment_date : r.shipment_date, smv : r.smv, order_quantity : r.order_quantity })));
             for (const r of chunk) {
                 values.push("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unplanned', NOW(), NOW(), NOW())");
                 params.push(
@@ -5259,6 +5267,7 @@ async function runAutoSync() {
             const chunk  = allProjSrc.slice(i, i + P_CHUNK);
             const values = [];
             const params = [];
+            await logOrderFieldChanges(conn, chunk.map(r => ({ key : r.key, pcd : r.pcd, shipment_date : r.shipment_date, smv : r.smv, order_quantity : r.order_quantity })));
             for (const r of chunk) {
                 values.push("(?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 2, 'unplanned', NOW(), NOW(), NOW())");
                 params.push(
@@ -5593,6 +5602,47 @@ app.put(`${BASE}/buyer-colors`, async (req, res) => {
     catch (e) { try { await conn.rollback(); } catch { /* gone */ } dbFail(res, e); }
     finally { conn.release(); }
 });
+
+// ORDER CHANGE LOG (orderFieldLog.mjs): what the ERP sync is about to change
+// of PCD / ex-factory / SMV / order qty on rows already in planning_orders,
+// written before the upsert overwrites them. Never fails the sync.
+async function ensureOrderFieldLogsTable() {
+    await pool.query(`CREATE TABLE IF NOT EXISTS planning_order_field_logs (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        order_row_id INT NOT NULL,
+        erp_po_id VARCHAR(60) NULL,
+        order_code VARCHAR(60) NULL,
+        po_number VARCHAR(60) NULL,
+        field VARCHAR(30) NOT NULL,
+        old_value VARCHAR(40) NULL,
+        new_value VARCHAR(40) NULL,
+        changed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_ofl_row (order_row_id),
+        KEY idx_ofl_code (order_code)
+    )`);
+}
+async function logOrderFieldChanges(conn, incoming) {
+    try {
+        const byKey = new Map(incoming.filter(r => r.key != null).map(r => [String(r.key), r]));
+        if (!byKey.size) return 0;
+        const keys = [...byKey.keys()];
+        const [old] = await conn.query(
+            `SELECT id, erp_po_id, order_code, po_number, pcd, shipment_date, smv, order_quantity
+               FROM planning_orders WHERE erp_po_id IN (${keys.map(() => '?').join(',')})`, keys);
+        const vals = [], params = [];
+        for (const o of old) {
+            for (const c of orderFieldChanges(o, byKey.get(String(o.erp_po_id)))) {
+                vals.push('(?, ?, ?, ?, ?, ?, ?, NOW())');
+                params.push(o.id, o.erp_po_id, o.order_code, o.po_number, c.field, c.from, c.to);
+            }
+        }
+        if (vals.length) {
+            await conn.query(`INSERT INTO planning_order_field_logs (order_row_id, erp_po_id, order_code, po_number, field, old_value, new_value, changed_at) VALUES ${vals.join(',')}`, params);
+        }
+        return vals.length;
+    }
+    catch (e) { console.warn(`[order-change-log] skipped: ${e.message}`); return 0; }
+}
 
 async function ensureStripNotesTable() {
     await pool.query(`CREATE TABLE IF NOT EXISTS planning_strip_notes (
@@ -6893,6 +6943,7 @@ app.listen(PORT, () => {
     else console.log('[prod-sync] automatic ERP production sync is OFF for every board (production is entered by hand; PROD_AUTO_SYNC is ignored) — the "Sync ERP now" button / POST /production-sync run it on demand');
     ensureUsersTable().catch(e => console.error('[users] table init failed:', e.message));
     ensureStripNotesTable().catch(e => console.error('[strip-notes] table init failed:', e.message));
+    ensureOrderFieldLogsTable().catch(e => console.error('[order-change-log] table init failed:', e.message));
     ensureBuyerColorsTable().catch(e => console.error('[buyer-colors] table init failed:', e.message));
     ensurePlanLocksTable().catch(e => console.error('[plan-lock] table init failed:', e.message));
     repairLegacyProjectionLinks().catch(e => console.error('[repair] projection links failed:', e.message));

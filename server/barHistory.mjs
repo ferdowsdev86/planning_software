@@ -13,7 +13,18 @@
 //   day_production_update_plan production entered on the board, per day
 //   daily_productions (ERP)    actual sewing output to date
 //   planning_strip_notes       the planners' own notes
+//
+// WHAT THE WINDOW SHOWS (planner, 2026-12-28: "remove the unnecessary log —
+// only the order's set-up, the date it came on the board, SMV change, PCD
+// change, ex-factory change, qty change"): the order as the ERP sent it, the
+// day its bar was created, the changes of those four fields
+// (planning_order_field_logs, written by the ERP sync from 2026-12-28) and
+// the planners' own notes. The moves / re-plans / removals of the bar, the
+// production days and the sewing output stay in their tables and are no
+// longer listed (historyFromLogs still reads them for the creation day).
 // --------------------------------------------------------------------------
+
+import { orderChangeText } from './orderFieldLog.mjs';
 
 const pad = n => String(n).padStart(2, '0');
 const BOARD_TZ = 'Asia/Dhaka';
@@ -120,10 +131,9 @@ export function historyFromLogs(logs, lineName = () => null) {
 //   orders     its PO rows (planning_orders): [{ po_number, order_code, buyer_name,
 //              style_no, product_category, color, order_quantity, smv, pcd,
 //              shipment_date, created_at }]
-//   production [{ save_date, qty, line, created_at }]  (board production per day)
 //   notes      [{ note, created_by, created_at }]
-//   sewn       { qty, of } actual sewing output (ERP) to date, or null
-export function buildBarHistory({ event, orders = [], logs = [], lineName, production = [], notes = [], sewn = null, now = null }) {
+//   changes    [{ field, old_value, new_value, changed_at, po_number }]  (planning_order_field_logs)
+export function buildBarHistory({ event, orders = [], logs = [], lineName, notes = [], changes = [] }) {
     const rows = [];
     // --- the PO rows as they came from the ERP (FastReact: "created via import")
     const byDay = new Map();
@@ -140,37 +150,20 @@ export function buildBarHistory({ event, orders = [], logs = [], lineName, produ
         rows.push({ at, by : 'ERP', kind : 'import', text : pos.length
             ? `${pos.length > 1 ? `${pos.length} POs` : 'PO'} ${pos.slice(0, 4).join(', ')}${pos.length > 4 ? ' …' : ''} of order ${o.order_code || '—'} received from the ERP`
             : `Order ${o.order_code || '—'} received from the ERP (projection)` });
-        if (o.buyer_name) rows.push({ at, by : 'ERP', kind : 'import', text : `Customer has been set to "${o.buyer_name}"` });
-        if (o.product_category) rows.push({ at, by : 'ERP', kind : 'import', text : `Product type has been set to ${o.product_category}` });
-        if (o.style_no || o.color) rows.push({ at, by : 'ERP', kind : 'import', text : `Style ${o.style_no || '—'}${o.color ? ` · colour ${o.color}` : ''}` });
         rows.push({ at, by : 'ERP', kind : 'import', text : `Order qty ${qty(total)}${Number(o.smv) > 0 ? ` · Sew work content (SMV) ${Number(o.smv).toFixed(3)}` : ''}` });
         if (o.pcd || o.shipment_date) rows.push({ at, by : 'ERP', kind : 'import', text : `PCD ${day(o.pcd)} · delivery ${day(o.shipment_date)}` });
     }
-    // --- the saves of the bar
-    const fromLogs = historyFromLogs(logs, lineName);
-    // a bar older than the log (or saved by a path that does not log): its creation is still a fact
-    // (a log that begins with a removal / "Planned again" does not tell it either)
-    if (event?.created_at && !fromLogs.some(r => r.kind === 'create' && r.text.startsWith('Bar created'))) {
-        rows.push({ at : event.created_at, by : null, kind : 'create', text : `Bar created on the board${event.event_code ? ` (${event.event_code})` : ''}` });
-    }
-    rows.push(...fromLogs);
-    // --- production entered on the board, one row per day
-    const prodByDay = new Map();
-    for (const p of production) {
-        const k = String(p.save_date || '').slice(0, 10);
-        const g = prodByDay.get(k) || { qty : 0, line : p.line || null, at : p.created_at || `${k} 00:00:00` };
-        g.qty += Number(p.qty) || 0;
-        prodByDay.set(k, g);
-    }
-    for (const [k, g] of prodByDay) {
-        if (g.qty > 0) rows.push({ at : `${k} 23:59:00`, by : null, kind : 'prod', text : `Production ${day(k)}: ${qty(g.qty)} pcs${g.line ? ` on ${g.line}` : ''}` });
+    // --- the day the bar came on the board (the first saved state, else the row's own date)
+    const made = historyFromLogs(logs, lineName).find(r => r.kind === 'create' && r.text.startsWith('Bar created'));
+    if (made) rows.push(made);
+    else if (event?.created_at) rows.push({ at : event.created_at, by : null, kind : 'create', text : `Bar created on the board${event.event_code ? ` (${event.event_code})` : ''}` });
+    // --- PCD / ex-factory / SMV / order qty as the ERP changed them
+    const many = new Set(orders.map(o => o.po_number).filter(Boolean)).size > 1;
+    for (const c of changes) {
+        rows.push({ at : c.changed_at, by : 'ERP', kind : 'change', text : `${orderChangeText(c)}${many && c.po_number ? ` (PO ${c.po_number})` : ''}` });
     }
     // --- the planners' notes
     for (const n of notes) rows.push({ at : n.created_at, by : n.created_by || null, kind : 'note', text : String(n.note || '') });
-    // --- where sewing stands today (ERP)
-    if (sewn && Number(sewn.qty) > 0 && now) {
-        rows.push({ at : now, by : 'ERP', kind : 'erp', text : `Actual sewing output to date: ${qty(sewn.qty)} of ${qty(sewn.of)} pcs — remaining ${qty(Math.max(0, sewn.of - sewn.qty))}` });
-    }
     // oldest first; rows of one moment keep the order they were built in
     return rows
         .map((r, i) => ({ ...r, _i : i, _ms : boardStamp(r.at)?.ms ?? 0 }))
