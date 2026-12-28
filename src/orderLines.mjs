@@ -180,8 +180,15 @@ export function lineDayRows({ strips = [], finished = [], today = '', recent = [
         fin.set(f.ymd, e);
     }
     for (const [d, e] of fin) {
+        // PRODUCTION OF A STRIP THAT LEFT THE BOARD IS ITS OWN PLAN (planner,
+        // 2026-12-28, GSL-251265 on CEIL Line 18: Cum. actual read 18,158 beside
+        // Cum. plan 5,397 and a Variance of −1,397 — the 14,158 pcs of the
+        // finished strips ran in the actual column only, so the three columns
+        // never agreed). A finished strip made what it was planned for: its
+        // pieces are plan AND actual, the variance stays what the strips still
+        // on the board make of it.
         rows.push({ key : `fin|${d}`, d, si : -1, stripId : null, strip : [...e.labels].join(', '), wd : wdOf(d),
-            off : false, planQ : 0, prodQty : Math.round(e.qty), saved : Math.round(e.qty), has : true,
+            off : false, planQ : Math.round(e.qty), prodQty : Math.round(e.qty), saved : Math.round(e.qty), has : true,
             status : 'Strip off the board', editable : false, lines : '', finished : true });
     }
     rows.sort((a, b) => a.d.localeCompare(b.d) || a.si - b.si);
@@ -196,6 +203,29 @@ export function lineDayRows({ strips = [], finished = [], today = '', recent = [
     let cum = 0;
     for (const r of out) { cum += r.planQ; r.cumPlan = cum; }
     return out;
+}
+
+/**
+ * Cum. actual and Variance of the rows as they stand (what is typed counts):
+ * Variance = Cum. actual − Cum. plan on every row up to today. A day after
+ * today that holds no figure has nothing due yet — no variance (it read
+ * "−1,397 behind" on the last plan day of a strip that was on plan).
+ * @param {Array} rows  lineDayRows() rows (prodQty may be edited)
+ * @param {string} today YYYY-MM-DD
+ * @returns {{rows:Array, plan:number, act:number, diff:number|null}} diff = the variance as of the last judged row
+ */
+export function lineDayView(rows = [], today = '') {
+    let cum = 0, plan = 0, diff = null;
+    const out = (rows || []).map(r => {
+        const typed = r.prodQty !== '' && r.prodQty != null;
+        cum += Number(r.prodQty) || 0;
+        plan += Number(r.planQ) || 0;
+        const due = !today || r.d <= today || typed;
+        const d = due ? cum - (Number(r.cumPlan) || 0) : null;
+        if (d != null) diff = d;
+        return { ...r, cumAct : cum, diff : d };
+    });
+    return { rows : out, plan, act : cum, diff };
 }
 
 function wdOf(ymd) {

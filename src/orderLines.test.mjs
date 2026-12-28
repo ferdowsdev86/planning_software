@@ -176,3 +176,29 @@ test('any date: every day is editable, days without a plan up to today become ro
     assert.equal(lineDayRows({ today : '2026-12-28', strips : hold, fill : ['2026-12-27'] }).length, 0);
     assert.deepEqual(lineDayRows({ today : '2026-12-28', strips : hold, extra : ['2026-12-27'] }).map(r => r.stripId), ['h']);
 });
+
+test('GSL-251265: finished strips count as plan and actual; variance = cum. actual − cum. plan, none on a future day', async () => {
+    const { lineDayView } = await import('./orderLines.mjs');
+    const rows = lineDayRows({
+        today : '2026-12-28',
+        strips : [{ id : 'a', plan : { '2026-12-22' : { q : 1175 }, '2026-12-26' : { q : 722 }, '2026-12-27' : { q : 1023 }, '2026-12-28' : { q : 1116 }, '2026-12-29' : { q : 1116 }, '2026-12-30' : { q : 245 } },
+            actual : { '2026-12-22' : { qty : 3000, manual : true }, '2026-12-26' : { qty : 1000, manual : true } } }],
+        finished : [{ ymd : '2026-11-29', qty : 305 }, { ymd : '2026-12-22', qty : 1042 }, { ymd : '2026-12-24', qty : 12811 }]
+    });
+    const v = lineDayView(rows, '2026-12-28');
+    assert.deepEqual(v.rows.map(r => [r.d, r.finished, r.planQ, r.cumPlan, r.cumAct, r.diff]), [
+        ['2026-11-29', true, 305, 305, 305, 0],
+        ['2026-12-22', true, 1042, 1347, 1347, 0],
+        ['2026-12-22', false, 1175, 2522, 4347, 1825],
+        ['2026-12-24', true, 12811, 15333, 17158, 1825],
+        ['2026-12-26', false, 722, 16055, 18158, 2103],
+        ['2026-12-27', false, 1023, 17078, 18158, 1080],
+        ['2026-12-28', false, 1116, 18194, 18158, -36],
+        ['2026-12-29', false, 1116, 19310, 18158, null],
+        ['2026-12-30', false, 245, 19555, 18158, null]
+    ]);
+    assert.deepEqual([v.plan, v.act, v.diff], [19555, 18158, -36]);
+    // a figure typed on a future day is judged
+    rows[7].prodQty = 1200;
+    assert.equal(lineDayView(rows, '2026-12-28').rows[7].diff, 18158 + 1200 - 19310);
+});

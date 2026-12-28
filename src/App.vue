@@ -33,7 +33,7 @@ import { balanceSplits } from './equalOrderService.mjs';
 import { curveLag, consumePlan } from './learningCurveService.mjs';
 import { planQtyChange, orderShares, qtyTol } from './qtyUpdateService.mjs';
 import { planDedupe, uncoveredRows, applyCeiling } from './dedupeService.mjs';
-import { orderLineRows, lineDayRows, prodBaseRef } from './orderLines.mjs';
+import { orderLineRows, lineDayRows, prodBaseRef, lineDayView } from './orderLines.mjs';
 import { groupOffBoard, poolOffBoard, capToList, spillDone } from './findOffBoard.mjs';
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
 import { stripDaySah, lineDaySah, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
@@ -15683,28 +15683,12 @@ async function spBuild() {
     finally { spBusy.value = false; }
 }
 
-// cumulative actual / variance follow what is typed (before Save)
-const spView = computed(() => {
-    // Cum. actual runs over every row of the line; the variance compares the
-    // strips ON the board with their plan — production of a strip that left
-    // the board has no plan here to be judged against
-    let cum = 0, live = 0;
-    return spRows.value.map(r => {
-        const q = Number(r.prodQty) || 0;
-        cum += q;
-        if (!r.finished) live += q;
-        return { ...r, cumAct : cum, diff : r.finished ? null : live - r.cumPlan };
-    });
-});
-const spTotals = computed(() => {
-    const t = { plan : 0, act : 0, live : 0 };
-    for (const r of spRows.value) {
-        const q = Number(r.prodQty) || 0;
-        t.plan += r.planQ; t.act += q;
-        if (!r.finished) t.live += q;
-    }
-    return t;
-});
+// cumulative actual / variance follow what is typed (before Save):
+// Variance = Cum. actual − Cum. plan on every row up to today (orderLines.mjs
+// lineDayView — a finished strip's pieces are plan and actual alike)
+const spCalc = computed(() => lineDayView(spRows.value, ymdOf(new Date())));
+const spView = computed(() => spCalc.value.rows);
+const spTotals = computed(() => ({ plan : spCalc.value.plan, act : spCalc.value.act, diff : spCalc.value.diff }));
 
 async function spSave() {
     if (boardReadOnly.value) {
@@ -21591,8 +21575,8 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                     <td>{{ fmtDate(new Date(r.d + 'T00:00:00')) }}</td>
                                     <td>{{ r.wd }}</td>
                                     <td v-if="spMulti" class="sp-strip" :title="r.strip">{{ r.strip || '—' }}</td>
-                                    <td class="od-num">{{ r.off ? 'off' : r.finished ? '—' : fmtQty(r.planQ) }}</td>
-                                    <td class="od-num">{{ r.finished ? '—' : fmtQty(r.cumPlan) }}</td>
+                                    <td class="od-num">{{ r.off ? 'off' : fmtQty(r.planQ) }}</td>
+                                    <td class="od-num">{{ fmtQty(r.cumPlan) }}</td>
                                     <td class="od-num">
                                         <input v-if="r.editable" v-model="spRows[i].prodQty" class="cal-in ef-in sp-in" type="number" min="0" placeholder="—">
                                         <span v-else>{{ r.has ? fmtQty(r.prodQty) : '—' }}</span>
@@ -21611,7 +21595,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                     <th :colspan="spMulti ? 3 : 2">Total</th>
                                     <th class="od-num">{{ fmtQty(spTotals.plan) }}</th><th></th>
                                     <th class="od-num">{{ fmtQty(spTotals.act) }}</th><th></th>
-                                    <th class="od-num" :class="{ 'sp-neg' : spTotals.live < spTotals.plan }" title="The strips on the board against their plan — production of strips that left the board is not part of the variance">{{ spTotals.live - spTotals.plan > 0 ? '+' : '' }}{{ fmtQty(spTotals.live - spTotals.plan) }}</th><th></th>
+                                    <th class="od-num" :class="{ 'sp-neg' : spTotals.diff < 0, 'sp-pos' : spTotals.diff > 0 }" title="Cum. actual − Cum. plan as of today — the plan days after today are not due yet">{{ spTotals.diff == null ? '—' : (spTotals.diff > 0 ? '+' : '') + fmtQty(spTotals.diff) }}</th><th></th>
                                 </tr>
                             </tfoot>
                         </table>
