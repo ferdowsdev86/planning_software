@@ -42,3 +42,27 @@ export function groupHeldRows(bars, { qtyOf = new Map(), sewnOf = new Map() } = 
     }
     return out;
 }
+
+// AN ORDER WHOSE STRIPS ALREADY CARRY ITS PLAN QUANTITY HAS NO STRANDED ROW
+// (planner, 2026-12-28, 26SUJCP022). The planner shared an 11,010-pc order
+// out over two lines as 5,671 + 5,669 (11,340 = the order + 3 %). The group
+// strip of three rows (7,544 pcs) held 5,671 and the strip on the fourth row
+// (3,466 pcs) held 5,669 — row by row the group read 2,038 short, its rows
+// were released as 'unplanned' and a "rest" strip of 2,099 was parked for
+// them: 13,681 on the board for 11,340, again after every delete. Row-wise
+// coverage says where a quantity is planned, never whether it is: that is
+// the ORDER's arithmetic — live strips (every row, lines and Holding Row)
+// against the plan quantity of its open confirm rows.
+//
+// planOf : Map(order code → plan pcs of its open confirm rows)
+// barOf  : Map(order code → plan pcs on its live sewing strips)
+// → Set of order codes that need no rest strip
+export const carryTol = plan => Math.max(10, Math.round((Number(plan) || 0) * 0.015));
+export function ordersCarriedInFull(planOf = new Map(), barOf = new Map()) {
+    const out = new Set();
+    for (const [code, plan] of planOf) {
+        const p = Number(plan) || 0, b = Number(barOf.get(code)) || 0;
+        if (p > 0 && b + carryTol(p) >= p) out.add(code);
+    }
+    return out;
+}
