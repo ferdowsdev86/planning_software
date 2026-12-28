@@ -100,9 +100,12 @@ export function orderLineRows({ strips = [], prod = [] } = {}) {
  * line whose strips have no day before today gets the last working days
  * (`recent`) as rows to type on, under its first strip (a figure beyond that
  * strip goes on to the order's next strip on the line — prodSpill).
+ * @param {Array<string>} [o.fill]   working days up to today — the ones after the line's first day that no strip lists become rows
+ * @param {Array<string>} [o.extra]  dates added by hand (any date)
+ * @param {string} [o.hostId]        the strip those rows belong to (the clicked one), when it is on this line
  * @returns {Array} rows (date order) with the running plan (cumPlan)
  */
-export function lineDayRows({ strips = [], finished = [], today = '', recent = [] } = {}) {
+export function lineDayRows({ strips = [], finished = [], today = '', recent = [], fill = [], extra = [], hostId = '' } = {}) {
     const rows = [];
     const daysOf = st => new Set([...Object.keys(st.plan || {}), ...Object.keys(st.actual || {})]);
     const onLine = (strips || []).filter(st => !st.hold && daysOf(st).size);
@@ -130,12 +133,43 @@ export function lineDayRows({ strips = [], finished = [], today = '', recent = [
                 prodQty : has ? Number(a.qty) || 0 : '', saved : has ? Number(a.qty) || 0 : null, has,
                 status : has ? (a.erp && a.manual ? 'ERP + manual' : a.erp ? 'ERP' : 'Updated')
                     : (d > today ? 'Future' : d === today ? 'Today — pending' : 'Pending'),
-                // every day of a strip up to today takes a figure (a day after
-                // today only to correct a figure saved there); ERP-fed days stay the ERP's
-                editable : !a?.erp && (!today || d <= today || has), lines : (a?.lines || []).join(', '), finished : false
+                // ANY day takes a figure (planner, 2026-12-28: "the user gives the
+                // update on any day — remove every barrier"): past, today, a day
+                // ahead, a day the ERP fed (the typed figure replaces the ERP's)
+                editable : true, lines : (a?.lines || []).join(', '), finished : false
             });
         }
     });
+    // DAYS WITHOUT A PLAN (planner, 2026-12-28, GSL-251265: the strip's plan
+    // ended 26/12 with 4,158 pcs left — no row for 27/12 or 28/12 to type
+    // on). `fill` = the line's working days up to today, `extra` = dates the
+    // planner added by hand: each one no strip of the line lists becomes a
+    // row of its own, under the strip clicked (`hostId`), else the strip that
+    // started last before that day, else the line's first.
+    const all = strips || [];
+    if (all.length) {
+        const listed = new Set();
+        for (const st of all) for (const d of daysOf(st)) listed.add(d);
+        for (const r of rows) listed.add(r.d);
+        const first = st => [...daysOf(st)].sort()[0] || '';
+        const hostOf = d => all.find(st => String(st.id) === String(hostId))
+            || onLine.filter(st => first(st) && first(st) <= d).pop() || onLine[0] || all[0];
+        const add = (d, byHand) => {
+            if (!/^\d{4}-\d\d-\d\d$/.test(String(d || '')) || listed.has(d)) return;
+            const st = hostOf(d);
+            if (!st || (st.hold && !byHand)) return;
+            listed.add(d);
+            rows.push({
+                key : `${st.id}|${d}`, d, si : all.indexOf(st), stripId : String(st.id), strip : st.label || '', wd : wdOf(d),
+                off : false, planQ : 0, prodQty : '', saved : null, has : false,
+                status : byHand ? 'Added date' : (today && d === today ? 'Today — no plan' : 'Pending — no plan'),
+                editable : true, lines : '', finished : false, noPlan : true
+            });
+        };
+        const from = [...listed].sort()[0] || '';
+        for (const d of fill || []) if (from && d >= from && (!today || d <= today)) add(d, false);
+        for (const d of extra || []) add(d, true);
+    }
     const fin = new Map();
     for (const f of finished || []) {
         const q = Number(f.qty) || 0;

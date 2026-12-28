@@ -14301,12 +14301,16 @@ const loadProdStore = () => {
 const madeOf = (store, evId) =>
     Object.values(store[evId] || {}).reduce((a, v) => a + (Number(v) || 0), 0);
 
-// What the BOARD may count of that store: production up to YESTERDAY. The
-// running day has no final figure — its rows (typed, or synced from the ERP
-// through the day) stay in the production table for the dialogs and reports
-// and reach the strips when the day is over (planner, 2026-11-29: "under no
-// circumstances is the current date's production taken off the board").
-const boardProdStore = () => boardProduction(loadProdStore(), ymdOf(new Date()));
+// What the BOARD may count of that store. A figure the PLANNER typed counts
+// on any date — the running day and a day ahead too (planner, 2026-12-28:
+// "whatever day the user gives the update on, it adds up and comes off the
+// total — remove every barrier"; this ends the 2026-11-29 rule for typed
+// figures). Only the rows the ERP sync wrote for the running day (not final
+// while the day is sewn) still reach the strips when the day is over.
+const boardProdStore = () => boardProduction(loadProdStore(), ymdOf(new Date()), manualDayStore);
+// a figure typed in a production dialog is the planner's from the moment it
+// is saved (the next read of the table says the same)
+const noteManualProd = (key, ymd, qty) => { (manualDayStore[key] ||= {})[ymd] = qty; };
 
 // Push saved production totals into the strips: progress % and remaining.
 // FastReact behaviour: the produced part is CUT OFF the front of the bar -
@@ -14553,7 +14557,7 @@ async function persistProdCut(s, ids) {
 }
 function applyProdUpdates(s, { push = true, cut = true } = {}) {
     if (!s) return;
-    // up to yesterday — today's production never touches a strip (boardProdStore)
+    // every figure the planner typed, whatever its date (boardProdStore)
     const store = boardProdStore();
     try { applyErpOutput(s, store); }
     catch (e) { console.warn('[production] ERP output not applied:', e.message); }
@@ -15225,12 +15229,7 @@ function saveProdUpdate() {
     // no board open: the rows are other boards' bars — the DB save alone
     // (their strips pick the figures up when that board loads)
     const s = getInstance();
-    // a day that has not come has no production: the board would never count
-    // it (it counts up to yesterday) and the strip would stay as long as it is
-    if (String(puDate.value || '') > ymdOf(new Date())) {
-        toast(`⚠ ${puDate.value} এখনো আসেনি — ভবিষ্যতের তারিখে production save হয় না। যে দিনের production, সেই তারিখ বেছে নিন (a future date takes no production)`, 'warn');
-        return;
-    }
+    // any date takes a figure and the board counts it (planner, 2026-12-28)
     if (prodNeedsSavedBoard(s)) return;
     const store = loadProdStore();
     const typed = puRows.value.filter(r => !r.fromErp && r.prodQty !== '' && r.prodQty != null);
@@ -15246,6 +15245,7 @@ function saveProdUpdate() {
     for (const r of entries) {
         if (!store[r.evId]) store[r.evId] = {};
         store[r.evId][puDate.value] = Math.max(0, Number(r.prodQty) || 0);
+        noteManualProd(r.evId, puDate.value, store[r.evId][puDate.value]);
     }
     localStorage.setItem('mbm-prod-updates', JSON.stringify(store));
     let cutIds = [];
@@ -15277,9 +15277,7 @@ function saveProdUpdate() {
     }));
     saveProdUpdatesDb(payload)
         .then(res => { persistProdCut(s, cutIds); return res; })
-        .then(res => toast(puDate.value >= isoInputDate(new Date())
-            ? `Production of ${puDate.value} saved (${res.saved} row(s)) — a day still running: in the report only, the strips take it when the day is over`
-            : `Production saved to fastreact DB (day_production_update_plan) — ${res.saved} row(s), strips updated`, 'ok'))
+        .then(res => toast(`Production saved to fastreact DB (day_production_update_plan) — ${res.saved} row(s), strips updated`, 'ok'))
         .catch(e => toast(`DB save failed (${e.message}) — saved locally only`, 'warn'));
 }
 
@@ -15319,7 +15317,35 @@ function spShowLine(key) {
     const d = spData.lines.get(key);
     spSel.value = key;
     spUndated.value = d ? Math.round(d.undated || 0) : 0;
-    spRows.value = d ? lineDayRows({ strips : d.strips, finished : d.finished, today : ymdOf(new Date()), recent : spRecentDays() }) : [];
+    spRows.value = d ? lineDayRows({ strips : d.strips, finished : d.finished, today : ymdOf(new Date()), recent : spRecentDays(),
+        fill : spFillDays(), extra : spExtra.value[key] || [], hostId : spRec.value ? String(spRec.value.id) : '' }) : [];
+}
+// ANY DATE (planner, 2026-12-28): the line's working days up to today that
+// its strips' plan does not list (a plan that ended with pieces left) are
+// rows too, and "Add date" puts any other date in the table
+const spExtra   = ref({});       // line key → dates added by hand
+const spAddDate = ref('');
+function spFillDays() {
+    const out = [], d = new Date();
+    d.setHours(0, 0, 0, 0);
+    for (let i = 0; i < 120; i++) {
+        let off = false;
+        try { off = !!isOffDay(d); } catch { off = false; }
+        if (!off) out.push(ymdOf(d));
+        d.setDate(d.getDate() - 1);
+    }
+    return out;
+}
+function spAddDay() {
+    const d = String(spAddDate.value || '').slice(0, 10), key = spSel.value;
+    if (!key || !/^\d{4}-\d\d-\d\d$/.test(d)) { toast('তারিখ বেছে নিন', 'warn'); return; }
+    if (spRows.value.some(r => r.d === d && r.editable)) { toast(`${fmtDate(new Date(d + 'T00:00:00'))} আগে থেকেই তালিকায় আছে`, 'warn'); return; }
+    // what is typed and not saved yet stays in its boxes
+    const typed = new Map(spRows.value.filter(r => r.editable && r.prodQty !== '' && r.prodQty != null && Number(r.prodQty) !== Number(r.saved)).map(r => [r.key, r.prodQty]));
+    spExtra.value = { ...spExtra.value, [key] : [...(spExtra.value[key] || []), d] };
+    spShowLine(key);
+    for (const r of spRows.value) if (typed.has(r.key)) r.prodQty = typed.get(r.key);
+    spAddDate.value = '';
 }
 // the last working days before today (5 calendar days back): where a strip
 // planned ahead of today takes the production its line already made
@@ -15522,6 +15548,8 @@ async function openStripProd(rec) {
     spRec.value = rec;
     spComplete.value = false;
     spSel.value = '';
+    spExtra.value = {};
+    spAddDate.value = '';
     spOpen.value = true;
     spMin.value = false;
     await spBuild();
@@ -15701,7 +15729,7 @@ async function spSave() {
             store
         });
         const saveRows = spill.rows.map(x => ({ stripId : x.stripId, d : x.d, prodQty : x.qty, planQ : planOf.get(`${x.stripId}|${x.d}`) || 0 }));
-        for (const r of saveRows) (store[r.stripId] ||= {})[r.d] = r.prodQty;
+        for (const r of saveRows) { (store[r.stripId] ||= {})[r.d] = r.prodQty; noteManualProd(r.stripId, r.d, r.prodQty); }
         localStorage.setItem('mbm-prod-updates', JSON.stringify(store));
         // the day's plan figure goes to the DB with the entry (day_plan_qty)
         // — known here at once: the curve lag judges the day against it
@@ -15718,13 +15746,7 @@ async function spSave() {
         });
         try {
             const res = await saveProdUpdatesDb(payload);
-            const todayY = ymdOf(new Date());
-            const later = saveRows.filter(r => r.d >= todayY && r.prodQty > 0);
-            if (later.length === saveRows.length && later.length) {
-                // the running day is not the board's (prodDayRules): no cut today
-                toast(`Production saved — ${head.order}: আজকের (${fmtDate(new Date())}) figure report-এ আছে; board-এর strip কাল থেকে ছোট হবে (চলতি দিনের production board থেকে বাদ যায় না)। গতকাল পর্যন্ত production হলে সেই তারিখের ঘরে লিখুন`, 'warn');
-            }
-            else toast(`Production saved — ${res.saved} day(s) of ${head.order} on ${spSelLine.value?.line || head.line} (day_production_update_plan), strip updated`, 'ok');
+            toast(`Production saved — ${res.saved} day(s) of ${head.order} on ${spSelLine.value?.line || head.line} (day_production_update_plan), strip updated`, 'ok');
             if (spill.moved.length) {
                 const q = spill.moved.reduce((t, m) => t + m.qty, 0);
                 toast(`${fmtQty(q)} pcs ছিল ওই strip-এর বাকি qty-র বেশি — ${head.order}-এর এই line-এর অন্য strip-এ ধরা হয়েছে (${fmtQty(q)} pcs beyond that strip went to the order's other strip on the line)`, 'ok');
@@ -21433,6 +21455,10 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <div v-if="spSelLine" class="sp-day-cap">
                         <b>{{ spSelLine.line }}</b><template v-if="spSelLine.floor && spSelLine.floor !== '—'"> · {{ spSelLine.floor }}</template> — date-wise production update
                         <span class="ls-dim">· উপরের যেকোনো line-এ click করলে সেই line-এর দিনগুলো এখানে আসে</span>
+                        <span class="sp-add" title="যে তারিখ নিচের তালিকায় নেই সেটা যোগ করুন — যেকোনো তারিখে production লেখা যায়, Save করলে strip-এর বাকি qty থেকে কমে">
+                            <input v-model="spAddDate" class="cal-in dp-date" type="date">
+                            <button class="cal-btn st-btn" :disabled="!spAddDate" @click="spAddDay">＋ তারিখ যোগ করুন</button>
+                        </span>
                     </div>
                     <div class="sp-wrap">
                         <table class="st-table ef-table sp-table">
@@ -21640,7 +21666,6 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <label class="dp-range">Save date
                             <input v-model="puDate" class="cal-in dp-date" type="date">
                         </label>
-                        <span v-if="puDate >= isoInputDate(new Date())" class="pu-today-note" title="A day still being sewn has no final figure. Its production is kept for the report; the strips on the board count production up to yesterday and take this day's figure when the day is over.">⏳ চলতি দিন — শুধু report; board-এর strip থেকে কাটে না</span>
                         <button class="dp-act dp-act-gen" @click="buildPuRows">⟳ Load</button>
                         <button class="dp-act dp-act-gen" :disabled="puBusy" title="Pull the ERP's sewing output of this date (and the two days before) into the production table now — line to line, else the PO's / order's bars" @click="puSyncErpNow">⬇ Sync ERP now</button>
                         <button class="dp-act dp-act-xls" :disabled="!puRows.length" @click="saveProdUpdate">💾 Save</button>
@@ -24692,6 +24717,8 @@ body {
 .sp-lines .sp-line.sp-line-sel td { background : #cfe0ff; font-weight : 700; }
 .sp-line-mark { width : 16px; text-align : center; color : #1b52ad; padding-left : 2px !important; padding-right : 2px !important; }
 .sp-day-cap { font-size : 12px; margin : 2px 0 4px; }
+.sp-add { display : inline-flex; gap : 4px; align-items : center; margin-left : 10px; }
+.sp-add .cal-btn { padding : 2px 8px; }
 .sp-strip { max-width : 190px; overflow : hidden; text-overflow : ellipsis; font-size : 11px; color : #33415c; }
 /* 2026-12-20 (planner: the whole form inside the window, Save reachable without
    scrolling the page): the window is a column that never passes the viewport —
