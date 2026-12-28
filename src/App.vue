@@ -12193,6 +12193,15 @@ function isoInputDate(d) {
     return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
 }
 
+// The Day Plan report's own dates — PCD, Ex-fty, Input date, Sew Start,
+// Sew End — read "10-Jan" (planner, 2026-12-28: "date format 10/01/2027
+// will be 10-Jan")
+const DP_MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function fmtDdMon(d) {
+    const x = new Date(d);
+    if (!d || Number.isNaN(+x)) return '—';
+    return `${String(x.getDate()).padStart(2, '0')}-${DP_MON[x.getMonth()]}`;
+}
 function fmtDdMmYy(d) {
     if (!d) return '—';
     const x = new Date(d);
@@ -12300,7 +12309,7 @@ const DP_META = [
     { k : 'line',       label : 'Line' },
     { k : 'buyer',      label : 'Buyer' },
     { k : 'mbm',        label : 'MBM No.' },
-    { k : 'pcd',        label : 'PCD' },
+    { k : 'pcd',        label : 'PCD', date : true },
     { k : 'groupQty',   label : 'Group Qty', num : true },
     { k : 'style',      label : 'Style' },
     { k : 'itemName',   label : 'Item Name' },
@@ -12310,15 +12319,15 @@ const DP_META = [
     { k : 'po',         label : 'PO' },
     { k : 'color',      label : 'Color' },
     { k : 'status',     label : 'Status' },
-    { k : 'exFty',      label : 'Ex-fty' },
+    { k : 'exFty',      label : 'Ex-fty', date : true },
     { k : 'poQty',      label : 'PO Qty', num : true },
     { k : 'planQty',    label : 'Plan Qty', num : true },
     { k : 'allocQty',   label : 'Allocated Qty', num : true },
     { k : 'cmPc',       label : 'CM/Pc', num : true },
     { k : 'totalCm',    label : 'Total CM', num : true },
-    { k : 'inputDate',  label : 'Input date' },
-    { k : 'sewStart',   label : 'Sew Start' },
-    { k : 'sewEnd',     label : 'Sew End' },
+    { k : 'inputDate',  label : 'Input date', date : true },
+    { k : 'sewStart',   label : 'Sew Start', date : true },
+    { k : 'sewEnd',     label : 'Sew End', date : true },
     { k : 'manpower',   label : 'Manpower', num : true },
     { k : 'planEff',    label : 'Plan Eff %', num : true },
     { k : 'metric',     label : 'Plan Qty' }
@@ -13182,7 +13191,7 @@ function generateDayPlan({ quiet = false } = {}) {
             // a GSL (OS) order: the ORIGINAL order's buyer / number / style
             buyer       : dpBuyerOf(raw),
             mbm         : barOrderNo(raw) || raw.mbmOrder || mbmOrderNo(raw.po),
-            pcd         : raw.pcd ? fmtDdMmYy(raw.pcd) : '—',
+            pcd         : raw.pcd ? fmtDdMon(raw.pcd) : '—',
             groupQty    : dpOrderQtyOf(raw, poQty),
             style       : dpStyleOf(raw) || '—',
             itemName    : pType,
@@ -13192,7 +13201,7 @@ function generateDayPlan({ quiet = false } = {}) {
             po          : raw.poCount > 1 ? `[${raw.poCount} POs] ${raw.po}` : (raw.po || '—'),
             color       : raw.color || orderColor(raw.po),
             status,
-            exFty       : fmtDdMmYy(raw.ship),
+            exFty       : fmtDdMon(raw.ship),
             poQty,
             planQty     : dpScope.value === 'board' ? qty : inRangeQty,
             allocQty    : qty,
@@ -13201,9 +13210,9 @@ function generateDayPlan({ quiet = false } = {}) {
             // the Cost-Benefit tab earns on this, never on the cmPc above
             cmErp       : dpErpCmOf(raw),
             totalCm     : Math.round(qty * cmPc * 100) / 100,
-            inputDate   : fmtDdMmYy(raw.matReady || start),
-            sewStart    : fmtDdMmYy(start),
-            sewEnd      : fmtDdMmYy(end),
+            inputDate   : fmtDdMon(raw.matReady || start),
+            sewStart    : fmtDdMon(start),
+            sewEnd      : fmtDdMon(end),
             manpower    : Number(res?.data?.manpower ?? line.manpower) || 0,
             planEff,
             metric      : 'Plan Qty',
@@ -13350,7 +13359,8 @@ function dpBuildTableHtml() {
         ...dpDates.value.map(d => `<th>${dpColLabel(d)}</th>`)].join('');
     const body = dpGroups.value.map(g => {
         const data = g.rows.map(r => {
-            const meta = DP_META.map(c => `<td${c.num ? ' style="text-align:right"' : ''}>${dpEsc(dpCell(r, c))}</td>`).join('');
+            // a "10-Jan" cell stays TEXT in Excel — read as a date it would get the current year
+            const meta = DP_META.map(c => `<td${c.num ? ' style="text-align:right"' : c.date ? ` style="mso-number-format:'\\@'"` : ''}>${dpEsc(dpCell(r, c))}</td>`).join('');
             const days = dpDates.value.map(d => `<td style="text-align:right">${dpEsc(dpDayVal(r.days, d))}</td>`).join('');
             return `<tr>${meta}${days}</tr>`;
         }).join('');
