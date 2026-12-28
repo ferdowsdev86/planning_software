@@ -269,6 +269,8 @@ function eventNotesPayload(raw, onHold, unitId = null) {
     if (Number(raw.lcLag) > 0) notes.lcLag = Number(raw.lcLag);
     if (Number(raw.lcRun) > 0) notes.lcRun = Number(raw.lcRun);   // days of a MANUAL curve its own production has run
     if (raw.lcT && typeof raw.lcT === 'object' && Object.keys(raw.lcT).length) notes.lcT = raw.lcT;
+    // the plan the strip stood on before production touched it (planBase.mjs)
+    if (raw.planBase && typeof raw.planBase === 'object' && raw.planBase.days && Object.keys(raw.planBase.days).length) notes.planBase = raw.planBase;
     // SOP-PLN-01 production run (whole days) + milestone snapshot
     if (Number(raw.sopDur) > 0) notes.sop = { ...(raw.sop || {}), dur : Number(raw.sopDur) };
     // SMV the planner entered because ERP has none for the style
@@ -508,6 +510,7 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
         lcLag      : Number(noteGroup.lcLag) > 0 ? Number(noteGroup.lcLag) : undefined,
         lcRun      : Number(noteGroup.lcRun) > 0 ? Number(noteGroup.lcRun) : undefined,
         lcT        : noteGroup.lcT && typeof noteGroup.lcT === 'object' ? { ...noteGroup.lcT } : undefined,
+        planBase   : noteGroup.planBase && typeof noteGroup.planBase === 'object' && noteGroup.planBase.days ? { ...noteGroup.planBase, days : { ...noteGroup.planBase.days } } : undefined,
         groupIssue : orderId && e.group_issue ? String(e.group_issue) : undefined,
         // a projection bar whose order has confirm PO rows by now: their count,
         // quantity and actual ERP sewing output (server: attachProjectionTotals)
