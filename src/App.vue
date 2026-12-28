@@ -33,7 +33,7 @@ import { balanceSplits } from './equalOrderService.mjs';
 import { curveLag, consumePlan } from './learningCurveService.mjs';
 import { planQtyChange, orderShares, qtyTol } from './qtyUpdateService.mjs';
 import { planDedupe, uncoveredRows, applyCeiling } from './dedupeService.mjs';
-import { orderLineRows, lineDayRows, prodBaseRef } from './orderLines.mjs';
+import { orderLineRows, lineDayRows, prodBaseRef, lineDayView } from './orderLines.mjs';
 import { groupOffBoard, poolOffBoard, capToList, spillDone } from './findOffBoard.mjs';
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
 import { stripDaySah, lineDaySah, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
@@ -12207,6 +12207,12 @@ function fmtDdMon(d) {
     if (!d || Number.isNaN(+x)) return '—';
     return `${String(x.getDate()).padStart(2, '0')}-${DP_MON[x.getMonth()]}`;
 }
+// YYYY-MM-DD of a date ('' when there is none) — an Excel date cell
+function dpIso(d) {
+    if (!d) return '';
+    const x = new Date(d);
+    return Number.isNaN(+x) ? '' : isoInputDate(x);
+}
 function fmtDdMmYy(d) {
     if (!d) return '—';
     const x = new Date(d);
@@ -12320,7 +12326,6 @@ const DP_META = [
     // the order's season in the ERP (planner, 2026-12-28: "add season after style")
     { k : 'season',     label : 'Season' },
     { k : 'itemName',   label : 'Item Name' },
-    { k : 'code',       label : 'code' },
     { k : 'smv',        label : 'SMV', num : true },
     { k : 'description', label : 'Description' },
     { k : 'po',         label : 'PO' },
@@ -12328,7 +12333,6 @@ const DP_META = [
     { k : 'status',     label : 'Status' },
     { k : 'exFty',      label : 'Ex-fty', date : true },
     { k : 'poQty',      label : 'PO Qty', num : true },
-    { k : 'planQty',    label : 'Plan Qty', num : true },
     { k : 'allocQty',   label : 'Allocated Qty', num : true },
     { k : 'cmPc',       label : 'CM/Pc', num : true },
     { k : 'totalCm',    label : 'Total CM', num : true },
@@ -13210,6 +13214,8 @@ function generateDayPlan({ quiet = false } = {}) {
             buyer       : dpBuyerOf(raw),
             mbm         : barOrderNo(raw) || raw.mbmOrder || mbmOrderNo(raw.po),
             pcd         : raw.pcd ? fmtDdMon(raw.pcd) : '—',
+            // the same dates as real dates — the Excel export writes them as date cells
+            _iso        : { pcd : dpIso(raw.pcd), exFty : dpIso(raw.ship), inputDate : dpIso(raw.matReady || start), sewStart : dpIso(start), sewEnd : dpIso(end) },
             groupQty    : dpOrderQtyOf(raw, poQty),
             style       : dpStyleOf(raw) || '—',
             season      : dpSeasonOf(raw),
@@ -13390,20 +13396,24 @@ function dpLineDayEffHour(g, d) {
     return `${dpLineDayEff(g, d)} / ${h}`;
 }
 
-function dpBuildTableHtml() {
-    const totalsFor = (t, lineLabel, floorLabel) => DP_META.map(c => {
-        let v = '';
-        if (c.k === 'floor') v = floorLabel;
-        else if (c.k === 'line') v = lineLabel;
-        else if (c.k === 'poQty') v = fmtQty(t.poQty);
-        else if (c.k === 'planQty') v = fmtQty(t.planQty);
-        else if (c.k === 'allocQty') v = fmtQty(t.allocQty);
-        else if (c.k === 'totalCm') v = t.totalCm.toFixed(2);
-        else if (c.k === 'manpower') v = fmtQty(t.manpower);
-        else if (c.k === 'planEff') v = String(t.avgEff);
-        else if (c.k === 'metric' && t.dayLabel) v = t.dayLabel;
-        return `<td${c.num ? ' style="text-align:right;font-weight:bold"' : ' style="font-weight:bold"'}>${dpEsc(v)}</td>`;
-    }).join('');
+// A total row's cell under each column of DP_META — the screen and the
+// Excel / PDF table read the same list, so a column added or removed never
+// shifts the totals (the Season column had moved them one column left)
+function dpTotalCell(t, c, lineLabel, floorLabel) {
+    if (c.k === 'floor') return floorLabel;
+    if (c.k === 'line') return lineLabel;
+    if (c.k === 'poQty') return fmtQty(t.poQty);
+    if (c.k === 'allocQty') return fmtQty(t.allocQty);
+    if (c.k === 'totalCm') return t.totalCm.toFixed(2);
+    if (c.k === 'manpower') return fmtQty(t.manpower);
+    if (c.k === 'planEff') return String(t.avgEff);
+    if (c.k === 'metric' && t.dayLabel) return t.dayLabel;
+    return '';
+}
+
+function dpBuildTableHtml({ excel = false } = {}) {
+    const totalsFor = (t, lineLabel, floorLabel) => DP_META.map(c =>
+        `<td${c.num ? ' style="text-align:right;font-weight:bold"' : ' style="font-weight:bold"'}>${dpEsc(dpTotalCell(t, c, lineLabel, floorLabel))}</td>`).join('');
     const daysFor = (days, cls) => dpDates.value.map(d => {
         const v = days[dpColKey(d)];
         return `<td style="text-align:right;font-weight:bold${cls || ''}">${v ? fmtQty(v) : '-'}</td>`;
@@ -13413,8 +13423,19 @@ function dpBuildTableHtml() {
         ...dpDates.value.map(d => `<th>${dpColLabel(d)}</th>`)].join('');
     const body = dpGroups.value.map(g => {
         const data = g.rows.map(r => {
-            // a "10-Jan" cell stays TEXT in Excel — read as a date it would get the current year
-            const meta = DP_META.map(c => `<td${c.num ? ' style="text-align:right"' : c.date ? ` style="mso-number-format:'\\@'"` : ''}>${dpEsc(dpCell(r, c))}</td>`).join('');
+            // EXCEL: a date column is a REAL date cell in the short date format
+            // (planner, 2026-12-28: "in the Excel export the dates must be short
+            // dates so the Excel filter works") — the ISO date is read as a date
+            // whatever the PC's regional setting, so the column sorts and its
+            // filter groups by year / month. The screen and the PDF keep "10-Jan";
+            // a row without the date stays text.
+            const meta = DP_META.map(c => {
+                if (c.date) {
+                    const iso = excel ? r._iso?.[c.k] : '';
+                    return iso ? `<td style="mso-number-format:'Short Date'">${iso}</td>` : `<td style="mso-number-format:'\\@'">${dpEsc(dpCell(r, c))}</td>`;
+                }
+                return `<td${c.num ? ' style="text-align:right"' : ''}>${dpEsc(dpCell(r, c))}</td>`;
+            }).join('');
             const days = dpDates.value.map(d => `<td style="text-align:right">${dpEsc(dpDayVal(r.days, d))}</td>`).join('');
             return `<tr>${meta}${days}</tr>`;
         }).join('');
@@ -13583,8 +13604,8 @@ function dpBuildCostBenefitHtml() {
 
 const DP_VIEW_NAMES = { report : '', summary : 'Summary', floors : 'Floor Target', hours : 'Plan Hours', eff : 'Plan Efficiency', manhour : 'Day Man Hour', costben : 'Cost-Benefit analysis', sah : 'Daily SAH' };
 
-function dpBuildViewHtml() {
-    const base = dpBuildTableHtml();
+function dpBuildViewHtml(opts = {}) {
+    const base = dpBuildTableHtml(opts);
     const viewName = DP_VIEW_NAMES[dpView.value] || '';
     if (dpView.value === 'summary') return { ...base, table : dpBuildSummaryHtml(), viewName };
     if (dpView.value === 'floors')  return { ...base, table : dpBuildFloorsHtml(),  viewName };
@@ -13601,7 +13622,7 @@ function exportDayPlanExcel() {
         toast('Generate the report first', 'warn');
         return;
     }
-    const { unit, range, summary, table, viewName } = dpBuildViewHtml();
+    const { unit, range, summary, table, viewName } = dpBuildViewHtml({ excel : true });
     const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">
 <head><meta charset="UTF-8">
 <style>
@@ -15683,28 +15704,12 @@ async function spBuild() {
     finally { spBusy.value = false; }
 }
 
-// cumulative actual / variance follow what is typed (before Save)
-const spView = computed(() => {
-    // Cum. actual runs over every row of the line; the variance compares the
-    // strips ON the board with their plan — production of a strip that left
-    // the board has no plan here to be judged against
-    let cum = 0, live = 0;
-    return spRows.value.map(r => {
-        const q = Number(r.prodQty) || 0;
-        cum += q;
-        if (!r.finished) live += q;
-        return { ...r, cumAct : cum, diff : r.finished ? null : live - r.cumPlan };
-    });
-});
-const spTotals = computed(() => {
-    const t = { plan : 0, act : 0, live : 0 };
-    for (const r of spRows.value) {
-        const q = Number(r.prodQty) || 0;
-        t.plan += r.planQ; t.act += q;
-        if (!r.finished) t.live += q;
-    }
-    return t;
-});
+// cumulative actual / variance follow what is typed (before Save):
+// Variance = Cum. actual − Cum. plan on every row up to today (orderLines.mjs
+// lineDayView — a finished strip's pieces are plan and actual alike)
+const spCalc = computed(() => lineDayView(spRows.value, ymdOf(new Date())));
+const spView = computed(() => spCalc.value.rows);
+const spTotals = computed(() => ({ plan : spCalc.value.plan, act : spCalc.value.act, diff : spCalc.value.diff }));
 
 async function spSave() {
     if (boardReadOnly.value) {
@@ -21351,18 +21356,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                     <td v-for="d in dpDates" :key="dpDayKey(d)" class="od-num">{{ dpDayVal(r.days, d) }}</td>
                                 </tr>
                                 <tr class="dp-total" :class="{ 'dp-total-open' : dpMode === 'day' }">
-                                    <td>{{ g.floor }}</td>
-                                    <td>{{ g.line }} Total</td>
-                                    <td colspan="13"></td>
-                                    <td class="od-num">{{ fmtQty(g.totals.poQty) }}</td>
-                                    <td class="od-num">{{ fmtQty(g.totals.planQty) }}</td>
-                                    <td class="od-num">{{ fmtQty(g.totals.allocQty) }}</td>
-                                    <td></td>
-                                    <td class="od-num">{{ g.totals.totalCm.toFixed(2) }}</td>
-                                    <td colspan="3"></td>
-                                    <td class="od-num">{{ fmtQty(g.totals.manpower) }}</td>
-                                    <td class="od-num">{{ g.totals.avgEff }}</td>
-                                    <td></td>
+                                    <td v-for="c in DP_META" :key="'tc-' + c.k" :class="{ 'od-num' : c.num }">{{ dpTotalCell(g.totals, c, g.line + ' Total', g.floor) }}</td>
                                     <td v-for="d in dpDates" :key="'t-' + dpDayKey(d)" class="od-num">{{ dpDayVal(g.totals.days, d) }}</td>
                                 </tr>
                                 <!-- FastReact line summary: date-wise 'Eff / Hour' in ONE row,
@@ -21375,18 +21369,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                 </tr>
                             </template>
                             <tr v-if="dpGroups.length" class="dp-grand">
-                                <td>{{ dpUnitName }}</td>
-                                <td>All lines</td>
-                                <td colspan="13"></td>
-                                <td class="od-num">{{ fmtQty(dpGrand.poQty) }}</td>
-                                <td class="od-num">{{ fmtQty(dpGrand.planQty) }}</td>
-                                <td class="od-num">{{ fmtQty(dpGrand.allocQty) }}</td>
-                                <td></td>
-                                <td class="od-num">{{ dpGrand.totalCm.toFixed(2) }}</td>
-                                <td colspan="3"></td>
-                                <td class="od-num">{{ fmtQty(dpGrand.manpower) }}</td>
-                                <td class="od-num">{{ dpGrand.avgEff }}</td>
-                                <td>Day total</td>
+                                <td v-for="c in DP_META" :key="'gc-' + c.k" :class="{ 'od-num' : c.num }">{{ dpTotalCell({ ...dpGrand, dayLabel : 'Day total' }, c, 'All lines', dpUnitName) }}</td>
                                 <td v-for="d in dpDates" :key="'g-' + dpDayKey(d)" class="od-num">{{ dpDayVal(dpGrand.days, d) }}</td>
                             </tr>
                             <tr v-if="!dpGroups.length">
@@ -21591,8 +21574,8 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                     <td>{{ fmtDate(new Date(r.d + 'T00:00:00')) }}</td>
                                     <td>{{ r.wd }}</td>
                                     <td v-if="spMulti" class="sp-strip" :title="r.strip">{{ r.strip || '—' }}</td>
-                                    <td class="od-num">{{ r.off ? 'off' : r.finished ? '—' : fmtQty(r.planQ) }}</td>
-                                    <td class="od-num">{{ r.finished ? '—' : fmtQty(r.cumPlan) }}</td>
+                                    <td class="od-num">{{ r.off ? 'off' : fmtQty(r.planQ) }}</td>
+                                    <td class="od-num">{{ fmtQty(r.cumPlan) }}</td>
                                     <td class="od-num">
                                         <input v-if="r.editable" v-model="spRows[i].prodQty" class="cal-in ef-in sp-in" type="number" min="0" placeholder="—">
                                         <span v-else>{{ r.has ? fmtQty(r.prodQty) : '—' }}</span>
@@ -21611,7 +21594,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                     <th :colspan="spMulti ? 3 : 2">Total</th>
                                     <th class="od-num">{{ fmtQty(spTotals.plan) }}</th><th></th>
                                     <th class="od-num">{{ fmtQty(spTotals.act) }}</th><th></th>
-                                    <th class="od-num" :class="{ 'sp-neg' : spTotals.live < spTotals.plan }" title="The strips on the board against their plan — production of strips that left the board is not part of the variance">{{ spTotals.live - spTotals.plan > 0 ? '+' : '' }}{{ fmtQty(spTotals.live - spTotals.plan) }}</th><th></th>
+                                    <th class="od-num" :class="{ 'sp-neg' : spTotals.diff < 0, 'sp-pos' : spTotals.diff > 0 }" title="Cum. actual − Cum. plan as of today — the plan days after today are not due yet">{{ spTotals.diff == null ? '—' : (spTotals.diff > 0 ? '+' : '') + fmtQty(spTotals.diff) }}</th><th></th>
                                 </tr>
                             </tfoot>
                         </table>
