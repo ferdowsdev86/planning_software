@@ -1899,7 +1899,7 @@ export async function syncToApi(scheduler, { eventIds = null, unitId = null, pla
     const part = async events => {
         const visible = allVisible.filter(id => !pendingUpd.has(String(id)));
         const out = await postSync(events, visible);
-        if (!out?.success) throw new Error(out?.error || 'save failed');
+        if (!out?.success) { const err = new Error(out?.error || 'save failed'); err.overlaps = out?.overlaps || null; throw err; }
         merged.mapped.push(...(out.mapped || []));
         merged.adjusted.push(...(out.adjusted || []));
         merged.lockedSkipped += Number(out.lockedSkipped) || 0;
@@ -1915,7 +1915,10 @@ export async function syncToApi(scheduler, { eventIds = null, unitId = null, pla
     }
     catch (e) {
         clearTimeout(timer);
-        throw new Error(`save stopped after ${done} of ${total} change(s) (${merged.parts} part(s) are in the DB — click Save again for the rest): ${e.message}`);
+        const stop = new Error(`save stopped after ${done} of ${total} change(s) (${merged.parts} part(s) are in the DB — click Save again for the rest): ${e.message}`);
+        // the server refused a part for an overlap: the board resolves it (App.vue)
+        stop.overlaps = e.overlaps || null;
+        throw stop;
     }
     clearTimeout(timer);
     removedDbEventIds.clear();
