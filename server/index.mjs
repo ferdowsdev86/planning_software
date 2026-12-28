@@ -1376,13 +1376,20 @@ async function upsertEventAssignment(conn, eventId, ev) {
             [ev.orderId]
         );
     }
-    // For consolidated bars: mark all PO rows in the group as planned
+    // For consolidated bars: mark all PO rows in the group as planned —
+    // never a member row that was CLOSED by "Mark strip complete" (planner,
+    // 2026-12-28, 26SUJCP024: PO 300138556002 was marked complete at 13:40;
+    // ten minutes later a Save of the order's line strip, whose idList still
+    // names that PO, set the row 'fully_planned' again, the reconcile read it
+    // as planned nowhere and its 307-pc strip was back on the Holding Row).
+    // Re-open in the Orders list is what brings a closed row back.
     if (Array.isArray(ev.idList) && ev.idList.length > 1) {
         const ids = ev.idList.map(Number).filter(Boolean);
         if (ids.length) {
             await conn.query(
-                `UPDATE planning_orders SET planning_status = 'fully_planned', updated_at = NOW() WHERE id IN (${ids.map(() => '?').join(',')})`,
-                ids
+                `UPDATE planning_orders SET planning_status = 'fully_planned', updated_at = NOW()
+                  WHERE id IN (${ids.map(() => '?').join(',')}) AND (planning_status != 'completed' OR id = ?)`,
+                [...ids, Number(ev.orderId) || 0]
             );
         }
     }
