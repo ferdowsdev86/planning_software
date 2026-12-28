@@ -340,8 +340,18 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
     // A colour piece of a replaced projection inherited the projection's
     // whole-order base qty — its own base is its colour group's ERP qty
     if (orderId && baseQty > 0 && orderQty > 0 && baseQty > orderQty) baseQty = orderQty;
+    // …but only where the ORDER's quantity is not known. With it (server:
+    // order_qty_now) a strip is held to its ORDER, not to its anchor row
+    // (planner, 2026-12-28, 26SUJCP022: an 11,010-pc order shared out over two
+    // lines as 5,671 + 5,669 — the second strip stands on a 3,466-pc PO row,
+    // so every load cut it to 3,570 while its saved dates still spanned 5,669:
+    // two days at the end of the strip showed 0 planned pieces, and moving the
+    // strip "fixed" it). A strip that holds more than its own rows while the
+    // order adds up is the planner's distribution; an order that is OVER its
+    // quantity is the duplicate check's to cut (dedupeConfirmBars — it re-sizes
+    // the strip it cuts and the change is saved).
     if (orderId && !(noteGroup.idList && noteGroup.idList.length > 1) && Number(e.order_quantity) > 0) {
-        qty = Math.min(qty, planQtyOf(e.order_quantity));
+        qty = Math.min(qty, planQtyOf(Number(e.order_qty_now) > 0 ? Math.max(Number(e.order_quantity), Number(e.order_qty_now)) : e.order_quantity));
     }
     // Projection events have no planning_orders join — recover the buyer from
     // the saved event name ("Buyer | 26XXXX"), otherwise the blank-buyer

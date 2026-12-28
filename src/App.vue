@@ -10577,7 +10577,11 @@ function dedupeConfirmBars(s) {
     }
     const factor = planQtyOf(1000) / 1000;
     const todo = [];
-    const asInput = b => ({ key : String(b.ev.id), qty : Number(b.raw.qty) || 0, hold : b.hold, fixed : b.fixed, past : b.past, stale : !!b.raw.osDead || !!b.raw.rowsDead, min : b.min, start : +b.ev.startDate, rows : b.proj ? [] : b.rows });
+    // a rest / top-up strip the SERVER parked for quantity it read as planned
+    // nowhere (EV-C<row>-SEW-REST / -SEW-TOPUP), still on the Holding Row with
+    // nothing made: when the order is over, it is the duplicate (26SUJCP022)
+    const isFiller = b => b.hold && !b.proj && !(b.min > 0) && /-SEW-(REST|TOPUP)$/.test(String(b.raw.eventCode || ''));
+    const asInput = b => ({ key : String(b.ev.id), qty : Number(b.raw.qty) || 0, hold : b.hold, fixed : b.fixed, past : b.past, stale : !!b.raw.osDead || !!b.raw.rowsDead, filler : isFiller(b), min : b.min, start : +b.ev.startDate, rows : b.proj ? [] : b.rows });
     for (const g of groups.values()) {
         const conf = g.bars.filter(b => !b.proj), proj = g.bars.filter(b => b.proj);
         // THE ORDER'S QUANTITY IS THE ORDERS LIST'S ORDER QTY — what the ERP

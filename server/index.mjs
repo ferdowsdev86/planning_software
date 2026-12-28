@@ -27,7 +27,7 @@ import { listCeilingOf, isGslCode } from './listCeiling.mjs';
 import { scopeToList } from './osListScope.mjs';
 import { orderCeilings, topUpGap } from './orderCeiling.mjs';
 import { STRIP_DONE_KEY, STRIP_DONE_REASON, STRIP_DONE_SQL, stripDoneNotes, finishedStripRows, groupRowsDone } from './stripDone.mjs';
-import { idListOf, groupHeldRows } from './parkedGroupCover.mjs';
+import { idListOf, groupHeldRows, ordersCarriedInFull } from './parkedGroupCover.mjs';
 
 const {
     DB_HOST = '10.135.50.27',
@@ -3358,7 +3358,43 @@ async function strandedConfirmRows(conn) {
     // …nor a row a PARKED group strip carries in its notes.idList (27SUNAU012:
     // 12 member rows of one parked strip each got a -SEW-REST strip)
     const held = await groupHeldRowIds(conn, open.map(r => r.id));
-    return open.filter(r => !held.has(Number(r.id)));
+    const left = open.filter(r => !held.has(Number(r.id)));
+    if (!left.length) return [];
+    // …nor a row of an order whose strips already carry the order's whole plan
+    // quantity — shared out by the planner off the PO rows (26SUJCP022:
+    // 5,671 + 5,669 on two lines for 11,010 pcs; the rows read 2,038 short and
+    // a rest strip of 2,099 came back after every delete)
+    const full = await ordersInFull(conn, [...new Set(left.map(r => String(r.order_code)))]);
+    return left.filter(r => !full.has(String(r.order_code)));
+}
+
+// The orders (of `codes`) whose live sewing strips — every row of the order,
+// on a line or on the Holding Row — add up to the plan quantity of its open
+// confirm rows (parkedGroupCover.mjs, ordersCarriedInFull)
+async function ordersInFull(conn, codes) {
+    if (!codes.length) return new Set();
+    try {
+        const marks = codes.map(() => '?').join(',');
+        const [rows] = await conn.query(
+            `SELECT po.order_code, SUM(ROUND(po.order_quantity * 1.03)) AS planQty
+               FROM planning_orders po
+              WHERE po.order_code IN (${marks})
+                AND po.erp_po_id IS NOT NULL AND po.erp_po_id NOT LIKE 'proj-%'
+                AND po.planning_status NOT IN ('completed', 'cancelled')
+                AND NOT (po.erp_po_id REGEXP '^[0-9]+$' AND po.synced_at IS NOT NULL
+                         AND po.synced_at < (SELECT MAX(x.synced_at) FROM planning_orders x) - INTERVAL 1 HOUR)
+              GROUP BY po.order_code`, codes);
+        const [bars] = await conn.query(
+            `SELECT po.order_code, SUM(e.planned_quantity) AS barQty
+               FROM planning_events e
+               JOIN planning_orders po ON po.id = e.planning_order_id
+              WHERE po.order_code IN (${marks}) AND e.production_stage = 'sewing' AND e.event_status != 'cancelled'
+              GROUP BY po.order_code`, codes);
+        return ordersCarriedInFull(
+            new Map(rows.map(r => [String(r.order_code), Number(r.planQty) || 0])),
+            new Map(bars.map(b => [String(b.order_code), Number(b.barQty) || 0])));
+    }
+    catch (e) { console.warn(`[order-status] order totals skipped in the stranded check — ${e.message}`); return new Set(); }
 }
 
 // The rows (of `ids`) that a standing PO group carries through notes.idList —

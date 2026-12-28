@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { idListOf, groupHeldRows } from './parkedGroupCover.mjs';
+import { idListOf, groupHeldRows, ordersCarriedInFull } from './parkedGroupCover.mjs';
 
 const M = o => new Map(Object.entries(o).map(([k, v]) => [Number(k), v]));
 
@@ -35,4 +35,15 @@ test('strips without a group, and malformed notes, hold nothing', () => {
         { planned_quantity : 5, notes : null }, { planned_quantity : 5, notes : '[1,2]' }], { qtyOf : M({ 1 : 10 }) }).size, 0);
     assert.deepEqual(idListOf('{"idList":["7","7",0,"x",8]}'), [7, 8]);
     assert.equal(groupHeldRows(null).size, 0);
+});
+
+
+test('an order whose strips carry its plan quantity has no stranded row (26SUJCP022)', () => {
+    // 11,010 pcs → plan 11,340: 5,671 + 5,669 on two lines, shared out off the rows
+    const plan = new Map([['26SUJCP022', 518 + 254 + 6998 + 3570], ['SHORT', 15450], ['NOBAR', 500]]);
+    const bars = new Map([['26SUJCP022', 5671 + 5669], ['SHORT', 7657]]);
+    assert.deepEqual([...ordersCarriedInFull(plan, bars)], ['26SUJCP022']);
+    // rounding of the + 3 % over several strips is not a shortfall; a real gap is
+    assert.ok(ordersCarriedInFull(new Map([['A', 11340]]), new Map([['A', 11200]])).has('A'));
+    assert.ok(!ordersCarriedInFull(new Map([['A', 11340]]), new Map([['A', 11100]])).has('A'));
 });
