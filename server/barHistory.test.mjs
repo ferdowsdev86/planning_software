@@ -66,31 +66,27 @@ test('pull forward, strip efficiency, curve link — with the user the action re
     assert.equal(h[3].by, 'ferdows');
 });
 
-test('the whole history: ERP import facts, saves, production, notes, sewing output — oldest first', () => {
+test('the history: order set-up, the day on the board, field changes, notes — no moves, no production (planner, 2026-12-28)', () => {
     const rows = buildBarHistory({
         event : { id : 3671, event_code : 'EV-C6122892-SEW', created_at : '2026-10-11 18:28:18' },
         orders : [{ po_number : '1000659509', order_code : '26H1LEV467', buyer_name : 'LEVI STRAUSS & CO', style_no : '00ADN', product_category : 'Shorts',
             color : '00ADN-0018', order_quantity : 5666, smv : 14.2, pcd : '2026-10-15', shipment_date : '2026-11-19', created_at : '2026-09-21 10:00:00' }],
-        logs : [log('add', '2026-10-11 18:28:18', state())],
+        logs : [log('add', '2026-10-11 18:28:18', state()), log('update', '2026-10-13 10:00:00', state({ resourceId : 29 })), log('remove', '2026-10-14 10:00:00', null)],
         lineName : line,
-        production : [{ save_date : '2026-10-20', qty : 400, line : 'MBM Line 21' }, { save_date : '2026-10-20', qty : 150, line : 'MBM Line 21' }],
         notes : [{ note : 'fabric late by 2 days', created_by : 'kutub', created_at : '2026-10-16 09:30:00' }],
-        sewn : { qty : 3801, of : 5666 }, now : '2026-11-14 18:00:00'
+        changes : [{ field : 'pcd', old_value : '2026-10-15', new_value : '2026-10-22', changed_at : '2026-10-18 06:00:00', po_number : '1000659509' },
+            { field : 'order_quantity', old_value : '5666', new_value : '6000', changed_at : '2026-10-19 06:00:00', po_number : '1000659509' }]
     });
+    assert.deepEqual(rows.map(r => r.kind), ['import', 'import', 'import', 'create', 'note', 'change', 'change']);
     const texts = rows.map(r => r.text);
     assert.equal(texts[0], 'PO 1000659509 of order 26H1LEV467 received from the ERP');
-    assert.ok(texts.includes('Customer has been set to "LEVI STRAUSS & CO"'));
-    assert.ok(texts.includes('Product type has been set to Shorts'));
-    assert.ok(texts.includes('Order qty 5,666 · Sew work content (SMV) 14.200'));
-    assert.ok(texts.includes('PCD 15/10/26 · delivery 19/11/26'));
-    assert.ok(texts.includes('Production 20/10/26: 550 pcs on MBM Line 21'));
-    assert.ok(texts.includes('fabric late by 2 days'));
-    assert.equal(texts.at(-1), 'Actual sewing output to date: 3,801 of 5,666 pcs — remaining 1,865');
-    // oldest first
+    assert.equal(texts[1], 'Order qty 5,666 · Sew work content (SMV) 14.200');
+    assert.equal(texts[2], 'PCD 15/10/26 · delivery 19/11/26');
+    assert.ok(texts[3].startsWith('Bar created on '));
+    assert.equal(texts[5], 'PCD changed: 15/10/26 → 22/10/26');
+    assert.equal(texts[6], 'Order qty changed: 5,666 → 6,000');
     const dates = rows.map(r => r.date);
     assert.deepEqual(dates, [...dates].sort());
-    // exactly one creation row (from the log — not a second one from created_at)
-    assert.equal(rows.filter(r => r.kind === 'create').length, 1);
 });
 
 test('a bar without any log still shows when it was created', () => {
@@ -98,11 +94,11 @@ test('a bar without any log still shows when it was created', () => {
     assert.deepEqual(rows.map(r => r.text), ['Bar created on the board (EV-C1-SEW)']);
 });
 
-test('a log that only knows the bar from a later moment (pull forward, removed, planned again) still starts with its creation', () => {
+test('a log that only knows the bar from a later moment (pull forward, removed, planned again) shows its creation only', () => {
     const rows = buildBarHistory({ event : { id : 4048, event_code : 'EV-C7-SEW', created_at : '2026-10-02 09:00:00' }, lineName : line, logs : [
         log('pull-forward', '2026-11-11 16:24:00', JSON.stringify({ line : 'Line 04', oldStart : '2026-11-18 19:02:00', newStart : '2026-11-18 15:04:00', user : 'unithead1' })),
         log('remove', '2026-11-12 01:08:00', null),
         log('update', '2026-11-14 15:44:00', state({ resourceId : 29 }))
     ] });
-    assert.deepEqual(rows.map(r => r.text.split(':')[0]), ['Bar created on the board (EV-C7-SEW)', 'Plan pull forward on Line 04', 'Bar removed', 'Planned again on MBM Line 21']);
+    assert.deepEqual(rows.map(r => r.text.split(':')[0]), ['Bar created on the board (EV-C7-SEW)']);
 });

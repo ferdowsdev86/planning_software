@@ -2499,7 +2499,7 @@ export function barHistoryIds(e) {
         : [e];
     return [...new Set(recs.map(idOf).filter(Boolean))];
 }
-const HIST_ICON = { import : '📥', create : '➕', plan : '✏️', remove : '✖', prod : '🧵', note : '📝', erp : '📊' };
+const HIST_ICON = { import : '📥', create : '➕', plan : '✏️', remove : '✖', prod : '🧵', note : '📝', erp : '📊', change : '🔁' };
 export function renderBarHistory(entry) {
     const enc = v => StringHelper.encodeHtml(String(v ?? ''));
     if (!entry) return '<div class="t4-empty">Loading the bar\'s history…</div>';

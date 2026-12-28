@@ -15475,7 +15475,7 @@ function snWhen(d) {
 // bar created, every saved change with its user, production, the planners'
 // notes, today's sewing output — oldest first, read from GET /bar-history
 const snHist = ref(null);          // { bars : [{ id, po, code, status, rows : [{ date, by, kind, text }] }] } | { error } | null (loading)
-const SN_ICON = { import : '📥', create : '➕', plan : '✏️', remove : '✖', prod : '🧵', note : '📝', erp : '📊' };
+const SN_ICON = { import : '📥', create : '➕', plan : '✏️', remove : '✖', prod : '🧵', note : '📝', erp : '📊', change : '🔁' };
 const snHistRows = computed(() => {
     const h = snHist.value;
     if (!h || h.error) return [];
@@ -21538,7 +21538,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             </div>
                         </template>
                     </div>
-                    <div class="st-hint">The bar's history: ERP import · bar created · every saved change with its user · production · the planners' notes (kept per PO — every piece of this PO shows them, 📝 on the bar). Only the author or a manager can delete a note.</div>
+                    <div class="st-hint">Order set-up from the ERP · the day the bar came on the board · PCD / ex-factory / SMV / order qty changes (logged from 28/12/26) · the planners' notes (kept per PO — every piece of this PO shows them, 📝 on the bar). Only the author or a manager can delete a note.</div>
                 </div>
             </div>
         </div>
