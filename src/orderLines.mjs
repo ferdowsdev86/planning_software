@@ -131,7 +131,7 @@ export function lineDayRows({ strips = [], finished = [], today = '', recent = [
                 key : `${st.id}|${d}`, d, si, stripId : String(st.id), strip : st.label || '', wd : wdOf(d),
                 off : !!p?.off && !has, planQ : Math.max(0, Number(p?.q) || 0),
                 prodQty : has ? Number(a.qty) || 0 : '', saved : has ? Number(a.qty) || 0 : null, has,
-                status : has ? (a.erp && a.manual ? 'ERP + manual' : a.erp ? 'ERP' : 'Updated')
+                status : has ? (Number(a.qty) < 0 ? 'Correction' : a.erp && a.manual ? 'ERP + manual' : a.erp ? 'ERP' : 'Updated')
                     : (d > today ? 'Future' : d === today ? 'Today — pending' : 'Pending'),
                 // ANY day takes a figure (planner, 2026-12-28: "the user gives the
                 // update on any day — remove every barrier"): past, today, a day

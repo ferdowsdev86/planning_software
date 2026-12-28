@@ -42,6 +42,7 @@ import { sameBarState, editedSince, keepEditsPending } from './savePending.mjs';
 import { savedStripId, splitUnsavedEntries, isSessionStripId } from './stripRef.mjs';
 import { stripColours } from './stripColours.mjs';
 import { spillSurplus } from './prodSpill.mjs';
+import { planBaseFrom, planBaseValid, stablePlanMap, belowZero } from './planBase.mjs';
 import { mergeSameSource, mergeColourRows } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
 import {
@@ -10466,7 +10467,7 @@ function applyErpQtyUpdates(s) {
                     progress : 0, status : 'draft', parked : true, holdReason : QTY_HOLD_REASON,
                     latePlan : false, filledLate : false, userPinned : true, manualGap : false,
                     made : 0, erpMade : 0, erpAhead : 0, erpSeen : 0, erpSeenAhead : 0, madeBase : 0, origStart : undefined, _cutStart : undefined, _cutMade : undefined, _lcBase : undefined, _prodCut : undefined,
-                    lc : undefined, lcDone : undefined, lcRun : undefined, lcLag : undefined, lcT : undefined, lcManual : undefined, lcLink : undefined,
+                    lc : undefined, lcDone : undefined, lcRun : undefined, lcLag : undefined, lcT : undefined, planBase : undefined, lcManual : undefined, lcLink : undefined,
                     sopDur : undefined, sop : undefined, fc : undefined, qtyLock : undefined,
                     split : { of : String(sr.split?.of || sr.id || `proj:${g.code}`), part : kept.length + 1, parts : kept.length + 1 }
                 };
@@ -14021,11 +14022,18 @@ function dayPlanMap(s, ev, lid = lineIdOf(s, ev)) {
     const out = {};
     if (!s || !raw || !lid || isHoldId(lid)) return out;
     const key = String(ev.id);
-    for (const d of planFromAnchor(s, ev, lid)?.days || []) out[ymdOf(d.date)] = { q : d.q, off : d.off };
+    const anchorDays = planFromAnchor(s, ev, lid)?.days || [];
+    let rest = null;
+    if (Number(raw.made) > 0) { try { rest = simulateStrip(s, raw, lid, ev.startDate); } catch { rest = null; } }
+    // THE PLAN DOES NOT FOLLOW THE PRODUCTION (planBase.mjs): the plan kept
+    // from before the first entry; a day the rest is scheduled on beyond it
+    // is a row without a plan figure — the total stays the strip's quantity
+    if (planBaseValid(raw.planBase, raw.qty, ev.startDate.getTime())) {
+        return stablePlanMap(raw.planBase, [...anchorDays, ...(rest?.days || [])].map(d => ({ ymd : ymdOf(d.date), off : d.off })));
+    }
+    for (const d of anchorDays) out[ymdOf(d.date)] = { q : d.q, off : d.off };
     const startY = ymdOf(ev.startDate);
     if (Number(raw.made) > 0) {
-        let rest = null;
-        try { rest = simulateStrip(s, raw, lid, ev.startDate); } catch { rest = null; }
         for (const d of rest?.days || []) {
             const y = ymdOf(d.date);
             if (y > startY || !out[y]) out[y] = { q : d.q, off : d.off };
@@ -14599,7 +14607,7 @@ function applyProdUpdates(s, { push = true, cut = true } = {}) {
             const raw = ev.data.raw;
             if (!raw || raw.stage) continue;
             // board production (entered by hand) + what the ERP holds beyond it
-            const made = madeOf(store, String(ev.id)) + (Number(raw.erpMade) || 0);
+            const made = Math.max(0, madeOf(store, String(ev.id)) + (Number(raw.erpMade) || 0));
             if (!made && !raw.made) continue;
             raw.made = made;
             raw.progress = raw.qty ? Math.min(100, Math.round(made / raw.qty * 100)) : 0;
@@ -14608,7 +14616,13 @@ function applyProdUpdates(s, { push = true, cut = true } = {}) {
             if (!cut) continue;
             const lid  = lineIdOf(s, ev);
             const line = LINE_BY_ID[lid];
-            if (!line || made <= 0) continue;
+            // PRODUCTION TAKEN BACK (planner, 2026-12-28, 26H1LEV940: "production
+            // reduced → the strip and the schedule get it back at once"): a strip
+            // production had cut is re-fitted when its figure falls too — down
+            // to nothing included (it stayed cut: 1,000 taken off a 2,598 strip,
+            // the figure back at 0, the strip still 1,598 long)
+            const wasCut = (Number(raw.madeBase) || 0) > 0 || (Number(raw._cutMade) || 0) > 0;
+            if (!line || (made <= 0 && !wasCut)) continue;
 
             // The bar is cut from `origStart`, where `madeBase` pieces were
             // ALREADY cut off (0 for a bar never saved in production). A saved
@@ -14620,11 +14634,26 @@ function applyProdUpdates(s, { push = true, cut = true } = {}) {
                 raw.origStart = new Date(ev.startDate);
                 raw.madeBase  = Number(raw._cutMade ?? made) || 0;
                 raw._lcBase   = rampDaysRun(raw, raw.origStart);
+                delete raw.planBase;
             }
             if (!raw.origStart) raw.origStart = new Date(ev.startDate);
             // ramp days already behind the bar AT its anchor (the plan from
             // the anchor is read with the ramp entry the bar had there)
             if (raw._lcBase == null) raw._lcBase = rampDaysRun(raw, raw.origStart);
+            // less made than the saved cut had taken off: the anchor holds all
+            // that is left again (nothing made at all → no ramp day has run)
+            const reduced = made < (Number(raw.madeBase) || 0) - 0.5;
+            if (reduced) {
+                raw.madeBase = made;
+                if (made <= 0) { raw._lcBase = 0; delete raw.lcDone; delete raw.lcRun; }
+            }
+            // the plan the strip stands on BEFORE production touches it is kept
+            // (planBase.mjs): the dialogs' Plan qty never follows the entries
+            if (!planBaseValid(raw.planBase, raw.qty, ev.startDate.getTime())) {
+                const whole = !((Number(raw.madeBase) || 0) > 0);
+                const base = whole ? planBaseFrom((planFromAnchor(s, ev, lid)?.days || []).map(d => ({ ymd : ymdOf(d.date), q : d.q, off : d.off })), raw.qty, ev.startDate.getTime()) : null;
+                if (base) raw.planBase = base; else delete raw.planBase;
+            }
             const barKey = String(ev.id);
             const dayRec = store[barKey] || {};     // production per date (hand entries / ERP rows)
             repairPeakRateCut(s, ev, lid, made, dayRec);
@@ -14633,7 +14662,7 @@ function applyProdUpdates(s, { push = true, cut = true } = {}) {
             // cut start, madeBase its production then): the bar stays EXACTLY
             // as saved — no end re-fit, nothing moves (a reload shows the
             // saved plan as it is). New production cuts it below.
-            if (raw._cutStart == null && made - madeBase <= 0) {
+            if (raw._cutStart == null && made - madeBase <= 0 && !reduced) {
                 raw._cutStart = ev.startDate.getTime();
                 raw._cutMade  = made;
                 continue;
@@ -14676,7 +14705,8 @@ function applyProdUpdates(s, { push = true, cut = true } = {}) {
                 const T = {};                    // …of the days that HAVE a record now
                 const judged = [];
                 let lag = 0;
-                for (const y of Object.keys(dayRec).filter(k => dayRec[k] != null).sort()) {
+                // (a minus figure is a correction, not that day's output: not judged)
+                for (const y of Object.keys(dayRec).filter(k => dayRec[k] != null && !(Number(dayRec[k]) < 0)).sort()) {
                     let t = 0;
                     if (inPlan.has(y) && y !== restDay) {
                         const x = planFromAnchor(s, ev, lid, lag)?.days.find(d => ymdOf(d.date) === y);
@@ -14759,6 +14789,18 @@ function applyProdUpdates(s, { push = true, cut = true } = {}) {
                 rampAt(newStart);
             }
 
+            // Production taken back puts the start EARLIER than it stands — only
+            // into free line: where another strip stands there now, the strip
+            // keeps its start and gets the pieces back at its end
+            if (reduced && newStart < ev.startDate
+                && barsOnLine(s, lid).some(o => o !== ev && o.data?.raw && !o.data.raw.stage && !o.data.raw.parked && o.startDate < ev.startDate && o.endDate > newStart)) {
+                newStart = new Date(ev.startDate);
+                raw.origStart = new Date(newStart);
+                raw.madeBase  = made;
+                raw._lcBase   = rampDaysRun(raw, newStart);
+                rampAt(newStart);
+            }
+
             // End = when the REMAINING qty is made from the cut start (same
             // model as the schedule dialog); a finished strip keeps its end
             let newEnd = end;
@@ -14782,6 +14824,7 @@ function applyProdUpdates(s, { push = true, cut = true } = {}) {
             }
             raw._cutStart = ev.startDate.getTime();
             raw._cutMade  = made;
+            if (raw.planBase) raw.planBase.at = raw._cutStart;    // its plan belongs to the strip standing here
         }
     }
     finally {
@@ -15733,13 +15776,20 @@ async function spSave() {
         if (!changed.length) return;
     }
     if (!changed.length && !spComplete.value) { toast('কোনো দিনের Prod qty বদলায়নি', 'warn'); return; }
+    // a minus figure is a correction — it takes pieces back, never more than
+    // the strip's own production (planBase.mjs)
+    const under = belowZero(spRows.value, changed.map(r => r.stripId));
+    if (under.length) {
+        toast(`⚠ Correction বেশি হয়ে গেছে — এই strip-এর মোট production ${fmtQty(under[0].total)} হয়ে যায়; মোট 0-র নিচে যেতে পারে না (the correction is more than the strip's own production)`, 'warn');
+        return;
+    }
     if (changed.length) {
         const store = loadProdStore();
         // a figure beyond what its strip still has to make goes to the order's
         // other strips on that line (prodSpill.mjs — 2627G-S145)
         const planOf = new Map(changed.map(r => [`${r.stripId}|${r.d}`, r.planQ]));
         const spill = spillSurplus({
-            entries : changed.map(r => ({ stripId : r.stripId, d : r.d, qty : Math.max(0, Number(r.prodQty) || 0) })),
+            entries : changed.map(r => ({ stripId : r.stripId, d : r.d, qty : Number(r.prodQty) || 0 })),
             strips  : Object.values(heads).filter(h => s.eventStore.getById(h.evId) && !isSessionStripId(h.evId)).map(h => ({
                 id : h.evId, qty : h.orderQty, lineKey : h.lineKey, hold : isHoldId(h.lineKey), start : +s.eventStore.getById(h.evId).startDate })),
             store
@@ -15757,7 +15807,7 @@ async function spSave() {
             return {
                 eventId : h.dbId, eventRef : h.evId, unit : h.unit, floor : h.floor, line : h.line,
                 operationType : 'Sewing', style : h.style, orderNo : h.order, po : h.po, color : h.color,
-                orderQty : h.orderQty, dayPlanQty : r.planQ, prodQty : Math.max(0, Number(r.prodQty) || 0), saveDate : r.d
+                orderQty : h.orderQty, dayPlanQty : r.planQ, prodQty : Number(r.prodQty) || 0, saveDate : r.d
             };
         });
         try {
@@ -21577,7 +21627,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                     <td class="od-num">{{ r.off ? 'off' : fmtQty(r.planQ) }}</td>
                                     <td class="od-num">{{ fmtQty(r.cumPlan) }}</td>
                                     <td class="od-num">
-                                        <input v-if="r.editable" v-model="spRows[i].prodQty" class="cal-in ef-in sp-in" type="number" min="0" placeholder="—">
+                                        <input v-if="r.editable" v-model="spRows[i].prodQty" class="cal-in ef-in sp-in" type="number" placeholder="—" title="A minus figure takes pieces back (a correction): the strip gets them back at once">
                                         <span v-else>{{ r.has ? fmtQty(r.prodQty) : '—' }}</span>
                                     </td>
                                     <td class="od-num">{{ fmtQty(r.cumAct) }}</td>

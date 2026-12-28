@@ -32,13 +32,14 @@ export function spillSurplus({ entries = [], strips = [], store = {} } = {}) {
     const work = {};
     for (const st of strips || []) work[String(st.id)] = { ...(store?.[String(st.id)] || {}) };
     const typedKey = new Set((entries || []).map(e => `${e.stripId}|${e.d}`));
-    for (const e of entries || []) (work[String(e.stripId)] ||= {})[e.d] = Math.max(0, num(e.qty));
+    // (a minus figure is a correction — it takes pieces back, planBase.mjs)
+    for (const e of entries || []) (work[String(e.stripId)] ||= {})[e.d] = num(e.qty);
 
     const out = new Map(), moved = [];
     const put = (stripId, d, qty, spilled) => out.set(`${stripId}|${d}`, { stripId, d, qty, ...(spilled ? { spilled : true } : {}) });
     for (const e of [...(entries || [])].sort((a, b) => String(a.d).localeCompare(String(b.d)))) {
         const id = String(e.stripId), a = byId.get(id);
-        const typed = Math.max(0, num(e.qty));
+        const typed = num(e.qty);
         put(id, e.d, typed, false);
         if (!a || a.hold || !(num(a.qty) > 0)) continue;
         const cap = Math.max(0, num(a.qty) - sumDays(work[id], e.d));
