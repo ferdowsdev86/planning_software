@@ -14647,7 +14647,11 @@ function applyProdUpdates(s, { push = true, cut = true } = {}) {
             const reduced = made < (Number(raw.madeBase) || 0) - 0.5;
             if (reduced) {
                 raw.madeBase = made;
-                if (made <= 0) { raw._lcBase = 0; delete raw.lcDone; delete raw.lcRun; }
+                // …and the strip is whole again: its plan is taken afresh from
+                // where it stands, so Production update lists the same days and
+                // figures as Planned schedule (planner, 2026-12-28: "the whole
+                // plan is shown here, as it is in the plan schedule")
+                if (made <= 0) { raw._lcBase = 0; delete raw.lcDone; delete raw.lcRun; delete raw.planBase; }
             }
             // the plan the strip stands on BEFORE production touches it is kept
             // (planBase.mjs): the dialogs' Plan qty never follows the entries
