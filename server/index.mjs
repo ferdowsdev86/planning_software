@@ -28,6 +28,7 @@ import { scopeToList } from './osListScope.mjs';
 import { orderCeilings, topUpGap } from './orderCeiling.mjs';
 import { STRIP_DONE_KEY, STRIP_DONE_REASON, STRIP_DONE_SQL, stripDoneNotes, finishedStripRows, groupRowsDone } from './stripDone.mjs';
 import { idListOf, groupHeldRows, ordersCarriedInFull } from './parkedGroupCover.mjs';
+import { CLIENT_RULES, saveAllowed, OLD_CLIENT_ERROR } from '../src/clientRules.mjs';
 import { positionChanged, overlapObstacle, overlapMessage } from './overlapRule.mjs';
 
 const {
@@ -38,6 +39,9 @@ const {
     DB_NAME = 'fastreact',
     PORT    = 4000
 } = process.env;
+
+// the oldest frontend rules version whose Saves are written (0 = no check)
+const MIN_CLIENT_RULES = process.env.MIN_CLIENT_RULES != null && process.env.MIN_CLIENT_RULES !== '' ? Number(process.env.MIN_CLIENT_RULES) || 0 : CLIENT_RULES;
 
 const pool = mysql.createPool({
     host            : DB_HOST,
@@ -1517,6 +1521,12 @@ async function overlapConflict(conn, projectId, ev, batchIds, visibleIds, stored
 }
 
 app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
+    // a browser tab still running a frontend from before the last rule change
+    // never saves a board (clientRules.mjs)
+    if (!saveAllowed(req.body?.rules, MIN_CLIENT_RULES)) {
+        console.warn(`[scheduler-sync] save refused — old frontend (rules ${req.body?.rules ?? 'none'}, required ${MIN_CLIENT_RULES}) by ${String(req.body?.by || '?').slice(0, 60)}`);
+        return res.status(409).json({ success : false, oldClient : true, error : OLD_CLIENT_ERROR });
+    }
     const projectId = Number(req.params.id);
     const { events = {}, requestId = null, allowConfirmPlanning = false } = req.body || {};
     const visibleIds = Array.isArray(req.body?.visibleIds) ? new Set(req.body.visibleIds.map(String)) : null;

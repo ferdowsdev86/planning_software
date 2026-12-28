@@ -3,6 +3,7 @@
 // (server/index.mjs -> 172.16.101.70 / fastreact). Falls back to the bundled
 // demo dataset when the API or database is unreachable.
 // ---------------------------------------------------------------------------
+import { CLIENT_RULES } from './clientRules.mjs';
 import { HOLD_AUTO_MANPOWER } from './holdManpower.mjs';
 import {
     calcRisk, computeLineUtil, WORK_MIN_PER_DAY, buildManpowerRanges,
@@ -1880,6 +1881,9 @@ export async function syncToApi(scheduler, { eventIds = null, unitId = null, pla
                 planLock  : Array.isArray(planLock) && planLock.length ? planLock : undefined,
                 // who saves — named in the bar history (tooltip → Notes)
                 by        : by || undefined,
+                // the rules version of this bundle — the API refuses a Save from
+                // a page opened before the last rule change (clientRules.mjs)
+                rules     : CLIENT_RULES,
                 events
             })
         });
