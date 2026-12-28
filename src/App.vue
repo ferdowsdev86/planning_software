@@ -12313,6 +12313,8 @@ const DP_META = [
     { k : 'pcd',        label : 'PCD', date : true },
     { k : 'groupQty',   label : 'Group Qty', num : true },
     { k : 'style',      label : 'Style' },
+    // the order's season in the ERP (planner, 2026-12-28: "add season after style")
+    { k : 'season',     label : 'Season' },
     { k : 'itemName',   label : 'Item Name' },
     { k : 'code',       label : 'code' },
     { k : 'smv',        label : 'SMV', num : true },
@@ -12907,6 +12909,14 @@ const dpCbAdj = dpNumPref('mbm-dp-cb-adj', CM_ADJ_PCT, -100, 1000);
 const dpCbCpmVal = computed(() => { const n = Number(dpCbCpm.value); return dpCbCpm.value !== '' && n >= 0 ? n : CPM_BUDGET; });
 const dpCbAdjVal = computed(() => { const n = Number(dpCbAdj.value); return dpCbAdj.value !== '' && Number.isFinite(n) ? n : CM_ADJ_PCT; });
 const dpCbEarnLabel = computed(() => `CM Earning (ERP${dpCbAdjVal.value ? (dpCbAdjVal.value > 0 ? '+' : '') + dpCbAdjVal.value + '%' : ''})`);
+// the order's season from the ERP order info (a GSL order: its MBM order's)
+function dpSeasonOf(raw) {
+    for (const code of [raw?.mbmOrder, mbmOrderNo(raw?.po, raw?.mbmOrder), barOrderNo(raw)]) {
+        const se = String(erpOrderInfo[String(code || '').trim()]?.season || '').trim();
+        if (se) return se;
+    }
+    return '—';
+}
 // the order's CM per piece from the ERP order info (a GSL order: its own row first)
 function dpErpCmOf(raw) {
     for (const code of [raw?.mbmOrder, mbmOrderNo(raw?.po, raw?.mbmOrder), barOrderNo(raw)]) {
@@ -13198,6 +13208,7 @@ function generateDayPlan({ quiet = false } = {}) {
             pcd         : raw.pcd ? fmtDdMon(raw.pcd) : '—',
             groupQty    : dpOrderQtyOf(raw, poQty),
             style       : dpStyleOf(raw) || '—',
+            season      : dpSeasonOf(raw),
             itemName    : pType,
             code        : String(raw.po || '').replace(/\D/g, '').slice(-6) || '—',
             smv,
