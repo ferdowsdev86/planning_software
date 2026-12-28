@@ -790,7 +790,7 @@ function isPinnedBar(ev) {
 // pushes them later like any other follower ("porer bar pichabe").
 // (raw.apLocked: a bar an unsaved Auto Plan run must preserve — the 10-day
 // plan lock; the flag lives only until that run is saved or the board reloads)
-function lockedBar(ev) {
+export function lockedBar(ev) {
     return ev.draggable === false || ev.data?.raw?.status === 'completed' || !!ev.data?.raw?.apLocked;
 }
 
@@ -1118,14 +1118,17 @@ export function isSewingRes(res) {
 // Completed bars never move - they act as fixed obstacles.
 // Returns the number of bars that were shifted.
 // ---------------------------------------------------------------------------
-export function pushFollowers(scheduler, lineId, placed) {
+// laterOnly (the overlap check after a drop / before a Save): only strips that
+// START at or after the given strip step back — one that began earlier keeps
+// its place in the line's order.
+export function pushFollowers(scheduler, lineId, placed, { laterOnly = false } = {}) {
     // Only locked/completed bars stay put — pinned followers shift later too
     const isFixed = lockedBar;
     const bars = barsOnLine(scheduler, lineId, placed.id);
     // Every bar that CONFLICTS with the placed spot shifts later — including
     // one that started earlier but still covers the drop point
     const followers = bars
-        .filter(ev => ev.endDate > placed.startDate)
+        .filter(ev => ev.endDate > placed.startDate && (!laterOnly || ev.startDate >= placed.startDate))
         .sort((a, b) => a.startDate - b.startDate);
     let prevEnd = new Date(placed.endDate);
     let pushed  = 0;

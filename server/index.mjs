@@ -28,6 +28,7 @@ import { scopeToList } from './osListScope.mjs';
 import { orderCeilings, topUpGap } from './orderCeiling.mjs';
 import { STRIP_DONE_KEY, STRIP_DONE_REASON, STRIP_DONE_SQL, stripDoneNotes, finishedStripRows, groupRowsDone } from './stripDone.mjs';
 import { idListOf, groupHeldRows, ordersCarriedInFull } from './parkedGroupCover.mjs';
+import { positionChanged, overlapObstacle, overlapMessage } from './overlapRule.mjs';
 
 const {
     DB_HOST = '10.135.50.27',
@@ -257,9 +258,11 @@ async function erpOrderInfo(codes) {
         const [rows] = await pool.query(
             `SELECT oe.order_code, MAX(gt.gmt_name) AS gmt, MAX(pt.prd_type_name) AS ptype,
                     MAX(c.cm) AS cm,
-                    MAX(CASE WHEN w.n > 0 OR oe.wash_booking > 0 THEN 1 ELSE 0 END) AS wash
+                    MAX(CASE WHEN w.n > 0 OR oe.wash_booking > 0 THEN 1 ELSE 0 END) AS wash,
+                    MAX(se.se_name) AS season
                FROM \`${ERP_DB}\`.mr_order_entry oe
                JOIN \`${ERP_DB}\`.mr_style s ON s.stl_id = oe.mr_style_stl_id
+               LEFT JOIN \`${ERP_DB}\`.mr_season se ON se.se_id = oe.mr_season_se_id
                LEFT JOIN \`${ERP_DB}\`.mr_garment_type gt ON gt.gmt_id = s.gmt_id
                LEFT JOIN \`${ERP_DB}\`.mr_product_type pt ON pt.prd_type_id = s.prd_type_id
                LEFT JOIN (SELECT mr_order_entry_order_id AS oid, MAX(cm) AS cm
@@ -269,7 +272,9 @@ async function erpOrderInfo(codes) {
               WHERE oe.order_code IN (${ph})
               GROUP BY oe.order_code`, list);
         const cmNum = v => { const n = parseFloat(String(v ?? '').replace(/[^0-9.]/g, '')); return Number.isFinite(n) && n > 0 ? n : null; };
-        for (const r of rows) out[r.order_code] = { gmt : r.gmt || null, ptype : r.ptype || null, cm : cmNum(r.cm), wash : r.wash == null ? null : Number(r.wash) === 1 };
+        for (const r of rows) out[r.order_code] = { gmt : r.gmt || null, ptype : r.ptype || null, cm : cmNum(r.cm), wash : r.wash == null ? null : Number(r.wash) === 1,
+            // the order's season (mr_season.se_name: "H127", "Spring") — the Day Plan report's Season column
+            season : String(r.season || '').trim() || null };
         // an OS order (GSL-…): the MBM order it is a part of and that order's
         // ORIGINAL buyer — the list, the tooltip and Find show both numbers
         // and both buyers ("GSL-251176 / 26SPJCP098", "GREAT SYNERGY / JCP")
@@ -287,10 +292,12 @@ async function erpOrderInfo(codes) {
                     MAX(o.odd) AS os_odd, MAX(CASE WHEN o.pcd >= '2020-01-01' THEN o.pcd END) AS os_pcd,
                     MAX(o.product_type) AS os_ptype, MAX(o.os_unit_id) AS os_unit,
                     MAX(CASE WHEN o.approved_cm > 0 THEN o.approved_cm ELSE o.cm END) AS os_cm,
-                    MAX(CASE WHEN w.n > 0 OR oe.wash_booking > 0 THEN 1 WHEN oe.order_id IS NULL THEN NULL ELSE 0 END) AS os_wash
+                    MAX(CASE WHEN w.n > 0 OR oe.wash_booking > 0 THEN 1 WHEN oe.order_id IS NULL THEN NULL ELSE 0 END) AS os_wash,
+                    MAX(se.se_name) AS season
                FROM \`${OS_DB}\`.os_orders o
                LEFT JOIN \`${ERP_DB}\`.mr_order_entry oe ON oe.order_id = o.mr_order_id AND oe.order_code = o.mr_order_code
                LEFT JOIN \`${ERP_DB}\`.mr_buyer b ON b.b_id = oe.mr_buyer_b_id
+               LEFT JOIN \`${ERP_DB}\`.mr_season se ON se.se_id = oe.mr_season_se_id
                LEFT JOIN \`${ERP_DB}\`.mr_buyer ob ON ob.b_id = o.buyer_id
                LEFT JOIN \`${ERP_DB}\`.mr_style s ON s.stl_id = oe.mr_style_stl_id
                LEFT JOIN \`${ERP_DB}\`.mr_garment_type gt ON gt.gmt_id = s.gmt_id
@@ -318,6 +325,8 @@ async function erpOrderInfo(codes) {
                 const osCm = Number(r.os_cm) > 0 ? Number(r.os_cm) : (cur.cm ?? null);
                 out[r.os_order_code] = { gmt : cur.gmt || r.gmt || null, ptype : cur.ptype || r.ptype || null,
                     cm : osCm, wash : r.os_wash == null ? (cur.wash ?? null) : Number(r.os_wash) === 1,
+                    // a GSL order wears its MBM order's season
+                    season : cur.season || String(r.season || '').trim() || null,
                     twin : r.mr_order_code && r.mr_order_code !== r.os_order_code ? r.mr_order_code : null,
                     twinBuyer : r.mr_buyer || null, twinStyle : r.twin_style || null, os : osSide };
             }
@@ -1469,45 +1478,35 @@ async function upsertPlanningEvent(conn, projectId, ev) {
     return { eventId, action, eventCode };
 }
 
-// Backend overlap validation (drag-drop spec rule 7): an incoming event that
-// would overlap an EXISTING saved event on the same line is shifted forward to
-// right after the conflicting bar — the saved bar is never moved. Duration is
-// preserved (calendar shift). Events in the same batch are skipped: their own
-// incoming positions are already client-validated and about to be written.
-// `visibleIds` (when the client sends it) = every DB bar that is on the saving
-// planner's board. Bars the board does not show — events of completed orders
-// the board hides, projection strips already replaced by their confirm order —
-// still sit on the line in the DB; counting them as obstacles threw a freshly
-// placed bar weeks or months later on Save.
-async function shiftIfOverlapping(conn, projectId, ev, batchIds, visibleIds = null) {
+// Backend overlap validation (planner, 2026-12-28, 27SIND006 — see
+// overlapRule.mjs): a strip this Save PLACES (new, another line, another start
+// or end) on top of a strip already saved on that line is REFUSED — the server
+// moves nothing. Before, the incoming strip was shifted behind the strip it
+// ran into, up to ten times in a row: on a packed line that stored a January
+// strip in March / April. Strips of the same batch are no obstacles (their
+// stored dates are about to be rewritten), nor are strips the saving planner's
+// board does not show (`visibleIds`). Returns the conflict, or null.
+async function overlapConflict(conn, projectId, ev, batchIds, visibleIds, storedById) {
     if (!ev || ev.onHold || !ev.resourceId || !ev.startDate || !ev.endDate) return null;
-    let start = new Date(ev.startDate);
-    let end   = new Date(ev.endDate);
+    const start = new Date(ev.startDate), end = new Date(ev.endDate);
     if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
-    const durMs = end - start;
-    let moved = false, obstacle = null;
-    for (let guard = 0; guard < 10; guard++) {
-        const [rows] = await conn.query(
-            `SELECT e.id, e.end_date FROM planning_events e
-             JOIN planning_assignments a ON a.event_id = e.id
-             WHERE a.resource_id = ? AND e.project_id = ?
-               AND e.event_status != 'cancelled'
-               AND e.start_date < ? AND e.end_date > ?
-             ORDER BY e.end_date DESC LIMIT 200`,
-            [ev.resourceId, projectId, end, start]
-        );
-        const hit = rows.find(r =>
-            String(r.id) !== String(ev.id ?? '') && !batchIds.has(String(r.id))
-            && (!visibleIds || visibleIds.has(String(r.id))));
-        if (!hit) break;
-        start = new Date(hit.end_date);
-        end   = new Date(start.getTime() + durMs);
-        moved = true; obstacle = hit.id;
-    }
-    if (!moved) return null;
-    ev.startDate = start;
-    ev.endDate   = end;
-    return { eventId : ev.id ?? null, eventCode : ev.eventCode ?? null, newStart : start, newEnd : end, obstacle };
+    if (ev.id != null && !positionChanged(ev, storedById.get(String(ev.id)))) return null;
+    const [rows] = await conn.query(
+        `SELECT e.id, e.event_name, e.start_date, e.end_date FROM planning_events e
+         JOIN planning_assignments a ON a.event_id = e.id
+         WHERE a.resource_id = ? AND e.project_id = ?
+           AND e.event_status != 'cancelled'
+           AND e.start_date < ? AND e.end_date > ?
+         ORDER BY e.start_date LIMIT 200`,
+        [ev.resourceId, projectId, end, start]
+    );
+    const hit = overlapObstacle(ev, rows, { batchIds, visibleIds });
+    if (!hit) return null;
+    return {
+        eventId : ev.id ?? null, eventCode : ev.eventCode ?? null, name : ev.name || storedById.get(String(ev.id ?? ''))?.event_name || null,
+        start : ev.startDate, end : ev.endDate, resourceId : ev.resourceId,
+        obstacle : hit.id, obstacleName : hit.event_name, obstacleStart : hit.start_date, obstacleEnd : hit.end_date
+    };
 }
 
 app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
@@ -1563,11 +1562,34 @@ app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
             ...(events.updated || []).map(e => String(e.id ?? '')),
             ...(events.removed || []).map(e => String(e.id ?? ''))
         ]);
-        const adjusted = [];
-        for (const ev of [...(events.updated || []), ...(events.added || [])]) {
-            const adj = await shiftIfOverlapping(conn, projectId, ev, batchIds, visibleIds);
-            if (adj) adjusted.push(adj);
+        // where the batch's strips stand in the DB now — one lookup (a strip
+        // saved where it already stands is not checked for overlap)
+        const storedById = new Map();
+        {
+            const ids = [...new Set((events.updated || []).map(e => e.id).filter(v => v != null))];
+            for (let i = 0; i < ids.length; i += 500) {
+                const part = ids.slice(i, i + 500);
+                const [rows] = await conn.query(
+                    `SELECT e.id, e.event_name, e.start_date, e.end_date, e.event_status,
+                            (SELECT a.resource_id FROM planning_assignments a WHERE a.event_id = e.id LIMIT 1) AS resource_id
+                     FROM planning_events e WHERE e.id IN (${part.map(() => '?').join(',')})`, part);
+                for (const r of rows) storedById.set(String(r.id), r);
+            }
         }
+        const overlaps = [];
+        for (const ev of [...(events.updated || []), ...(events.added || [])]) {
+            const hit = await overlapConflict(conn, projectId, ev, batchIds, visibleIds, storedById);
+            if (hit) overlaps.push(hit);
+        }
+        if (overlaps.length) {
+            await conn.rollback();
+            conn.release();
+            console.warn(`[scheduler-sync] save refused — ${overlaps.length} strip(s) would overlap a saved strip: `
+                + overlaps.map(o => `${o.eventId ?? o.eventCode} ↔ ${o.obstacle}`).join('; '));
+            return res.status(409).json({ success : false, code : 'OVERLAP', error : overlapMessage(overlaps), overlaps });
+        }
+        // (kept in the answer for older boards: the server shifts nothing any more)
+        const adjusted = [];
 
         // event_code is UNIQUE. A bar renamed on the board (a split piece, a
         // re-keyed strip) to a code ANOTHER row still holds — mostly a
@@ -1693,10 +1715,6 @@ app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
 
         await conn.commit();
         conn.release();
-        if (adjusted.length) {
-            console.warn(`[scheduler-sync] ${adjusted.length} event(s) shifted forward to avoid overlap with saved bars — `
-                + adjusted.map(a => `${a.eventId ?? a.eventCode} → ${new Date(a.newStart).toISOString().slice(0, 16)} (behind ${a.obstacle})`).join('; '));
-        }
         return res.json({ success : true, requestId, revision : bumpRev(projectId), mapped, adjusted, lockedSkipped, lockedSkippedIds, unitParked });
     }
     catch (e) {
