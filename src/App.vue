@@ -37,6 +37,7 @@ import { orderLineRows, lineDayRows, prodBaseRef } from './orderLines.mjs';
 import { groupOffBoard, poolOffBoard, capToList, spillDone } from './findOffBoard.mjs';
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
 import { stripDaySah, lineDaySah, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
+import { effPct as dpEffPct, lineEffDays, colSum as dpColSum } from './planEffService.mjs';
 import { sameBarState, editedSince, keepEditsPending } from './savePending.mjs';
 import { savedStripId, splitUnsavedEntries, isSessionStripId } from './stripRef.mjs';
 import { stripColours } from './stripColours.mjs';
@@ -12569,7 +12570,7 @@ const dpRangeLabel = computed(() =>
     `${fmtDdMmYy(new Date(dpFrom.value + 'T00:00:00'))} — ${fmtDdMmYy(new Date(dpTo.value + 'T00:00:00'))}`);
 
 // Grand summary across every line: order counts, quantities, CM, manpower,
-// plan-qty-weighted average efficiency and the day-wise grand totals
+// average efficiency (SAH ÷ man hours) and the day-wise grand totals
 const dpGrand = computed(() => {
     const g = {
         orders : 0, lines : dpGroups.value.length,
@@ -12584,15 +12585,14 @@ const dpGrand = computed(() => {
         g.allocQty += grp.totals.allocQty;
         g.totalCm  += grp.totals.totalCm;
         g.manpower += grp.totals.manpower;
-        for (const r of grp.rows) {
-            effSum += r.planEff * r.planQty;
-            effW   += r.planQty;
-        }
+        // Avg Eff = SAH ÷ man hours of the planned line-days (planEffService.mjs)
+        effSum += grp.totals.sahR || 0;
+        effW   += grp.totals.mhR || 0;
         for (const [k, v] of Object.entries(grp.totals.days)) {
             g.days[k] = (g.days[k] || 0) + v;
         }
     }
-    g.avgEff = effW ? Math.round(effSum / effW) : 0;
+    g.avgEff = dpEffPct(effSum, effW);
     g.rangeQty = Object.values(g.days).reduce((a, v) => a + v, 0);
     return g;
 });
@@ -12614,14 +12614,17 @@ const dpSummary = computed(() => {
     const rows = lineGroups.flatMap(g => g.rows);
     const planQty = rows.reduce((a, r) => a + r.planQty, 0);
     const sah     = rows.reduce((a, r) => a + r.planQty * (Number(r.smv) || 0), 0) / 60;
-    const effW    = rows.reduce((a, r) => a + r.planEff * r.planQty, 0);
+    // Plan Efficiency = SAH ÷ man hours of the planned line-days (planEffService.mjs)
+    const sahR    = rows.reduce((a, r) => a + (r.sahR || 0), 0);
+    const mhR     = rows.reduce((a, r) => a + (r.mhR || 0), 0);
     const buyers  = new Map();
     for (const r of rows) {
         const k = r.buyer || '—';
-        if (!buyers.has(k)) buyers.set(k, { qty : 0, sah : 0, effW : 0 });
+        if (!buyers.has(k)) buyers.set(k, { qty : 0, sah : 0, sahR : 0, mhR : 0 });
         const b = buyers.get(k);
         b.qty += r.planQty;
-        b.effW += r.planEff * r.planQty;
+        b.sahR += r.sahR || 0;
+        b.mhR  += r.mhR || 0;
         b.sah += r.planQty * (Number(r.smv) || 0) / 60;
     }
     // Working days = the board calendar's working days in the report range
@@ -12647,7 +12650,7 @@ const dpSummary = computed(() => {
     const floors = new Map();
     for (const g of lineGroups) {
         const key = g.floor || '—';
-        if (!floors.has(key)) floors.set(key, { floor : key, planQty : 0, sah : 0, effW : 0, manpower : 0, lines : 0, cm : 0 });
+        if (!floors.has(key)) floors.set(key, { floor : key, planQty : 0, sah : 0, sahR : 0, mhR : 0, manpower : 0, lines : 0, cm : 0 });
         const f = floors.get(key);
         f.lines++;
         f.manpower += g.totals.manpower;
@@ -12655,27 +12658,28 @@ const dpSummary = computed(() => {
         for (const r of g.rows) {
             f.planQty += r.planQty;
             f.sah     += r.planQty * (Number(r.smv) || 0) / 60;
-            f.effW    += r.planEff * r.planQty;
+            f.sahR    += r.sahR || 0;
+            f.mhR     += r.mhR || 0;
         }
     }
     const floorRows = [...floors.values()].map(f => ({
         ...f,
         sah    : Math.round(f.sah),
         avgSmv : f.planQty ? Math.round(f.sah * 60 * 100 / f.planQty) / 100 : 0,
-        eff    : f.planQty ? Math.round(f.effW / f.planQty) : 0
+        eff    : dpEffPct(f.sahR, f.mhR)
     }));
     return {
         planQty,
         sah      : Math.round(sah),
         avgSmv   : planQty ? Math.round(sah * 60 * 100 / planQty) / 100 : 0,
-        eff      : planQty ? Math.round(effW / planQty) : 0,
+        eff      : dpEffPct(sahR, mhR),
         workHrs  : hrsN ? Math.round(hrsSum * 100 / hrsN) / 100 : 0,
         days     : dayKeys.size,
         lines    : lineGroups.length,
         manpower : lineGroups.reduce((a, g) => a + g.totals.manpower, 0),
         cm       : lineGroups.reduce((a, g) => a + g.totals.totalCm, 0),
-        // Avg Eff = the buyer's plan efficiency weighted by plan qty (as Plan Efficiency above)
-        buyers   : [...buyers.entries()].map(([buyer, b]) => ({ buyer, qty : b.qty, sah : Math.round(b.sah), eff : b.qty ? Math.round(b.effW / b.qty) : 0 })).sort((a, b) => b.qty - a.qty),
+        // Avg Eff = the buyer's SAH ÷ its share of the man hours (as Plan Efficiency above)
+        buyers   : [...buyers.entries()].map(([buyer, b]) => ({ buyer, qty : b.qty, sah : Math.round(b.sah), eff : dpEffPct(b.sahR, b.mhR) })).sort((a, b) => b.qty - a.qty),
         floors   : floorRows
     };
 });
@@ -12982,8 +12986,8 @@ function dpCbCell(x, k) {
 const dpCbCls = (x, k) => k === 'profit' ? (x.profit < 0 ? 'dp-cb-loss' : 'dp-cb-gain')
     : k === 'earnedPerMin' ? (x.earnedPerMin < x.cpm ? 'dp-cb-loss' : 'dp-cb-gain') : '';
 
-// Plan Efficiency matrix: every sewing line × date with the plan-qty-weighted
-// planned efficiency % of that day (blank when nothing is planned)
+// Plan Efficiency matrix: every sewing line × date with the day's SAH ÷ man
+// hours (planEffService.mjs; blank when nothing is planned)
 const dpEffMatrix = computed(() => {
     const s = getInstance();
     if (!s) return { rows : [], avg : {}, manpower : 0 };
@@ -12994,8 +12998,8 @@ const dpEffMatrix = computed(() => {
         const days = {};
         for (const d of dpDates.value) {
             const k = dpColKey(d);
-            const q = g?.totals?.dayEffQ?.[k] || 0;
-            days[k] = q > 0 ? Math.round((g.totals.dayEffW[k] || 0) / q) : null;
+            const mh = dpColSum(g?.totals?.dayMh, k);
+            days[k] = mh > 0 ? dpEffPct(dpColSum(g.totals.daySahP, k), mh) : null;
         }
         return { floor : dpFloorLabel(r, LINE_BY_ID[r.id]), line : dpLineCode(r), manpower : Number(r.data?.manpower) || 0, days, _g : g };
     });
@@ -13003,8 +13007,8 @@ const dpEffMatrix = computed(() => {
     for (const d of dpDates.value) {
         const k = dpColKey(d);
         let w = 0, q = 0;
-        for (const x of rows) { const g = x._g; if (!g) continue; w += g.totals.dayEffW?.[k] || 0; q += g.totals.dayEffQ?.[k] || 0; }
-        avg[k] = q > 0 ? Math.round(w / q) : null;
+        for (const x of rows) { const g = x._g; if (!g) continue; w += dpColSum(g.totals.daySahP, k); q += dpColSum(g.totals.dayMh, k); }
+        avg[k] = q > 0 ? dpEffPct(w, q) : null;
     }
     return { rows : rows.map(({ _g, ...x }) => x), avg, manpower : rows.reduce((a, x) => a + x.manpower, 0) };
 });
@@ -13217,7 +13221,10 @@ function generateDayPlan({ quiet = false } = {}) {
             planEff,
             metric      : 'Plan Qty',
             days        : dpMode.value === 'month' ? dpCollapseMonths(dailyMap) : dailyMap,
-            dayEff      : dailyEff
+            dayEff      : dailyEff,
+            _dayQty     : dailyMap,     // ymd → pieces (always day keys)
+            _boardEff   : boardEff,     // the strip's plan efficiency, unrounded
+            sahR        : 0, mhR : 0    // its SAH and its share of the line's man hours in the range
         };
 
         if (!byLine.has(lid)) {
@@ -13230,7 +13237,7 @@ function generateDayPlan({ quiet = false } = {}) {
                 rows      : [],
                 totals    : {
                     poQty : 0, planQty : 0, allocQty : 0, totalCm : 0,
-                    manpower : row.manpower, avgEff : 0, effSum : 0, effW : 0,
+                    manpower : row.manpower, avgEff : 0, effSum : 0, effW : 0, sahR : 0, mhR : 0, daySahP : {}, dayMh : {},
                     days : {}, dayEffW : {}, dayEffQ : {}, daySah : {}, daySahRaw : {}, dayEffMax : {}, planDays : {}
                 }
             });
@@ -13283,6 +13290,38 @@ function generateDayPlan({ quiet = false } = {}) {
         g.totals.daySah = dpMode.value === 'month' ? dpCollapseMonths(sah) : sah;
     }
 
+    // PLAN EFFICIENCY = SAH ÷ MAN HOURS (planner, 2026-12-27 — planEffService.mjs):
+    // per line the SAH of its pieces and the man hours of the days it has a
+    // plan (in the report range); the line's Plan Eff %, the day cells, floor,
+    // buyer and Summary figures all divide these sums. A strip's own Plan
+    // Eff % column stays the efficiency the board plans it with.
+    {
+        const fromKey = dpDayKey(from), toKey = dpDayKey(to);
+        const inRange = dpScope.value === 'board' ? () => true : k => k >= fromKey && k <= toKey;
+        for (const g of byLine.values()) {
+            if (isHoldId(g.lineId)) continue;
+            const lineRef = { id : g.lineId, hours : s.resourceStore.getById(g.lineId)?.data?.hours };
+            const hours = {};
+            for (const r of g.rows) {
+                for (const k of Object.keys(r._dayQty)) {
+                    if (k in hours) continue;
+                    const d = new Date(k + 'T00:00:00');
+                    hours[k] = (isOffDay(d) || isLineOffDay(d, g.lineId)) ? 0 : hmToHours(lineHoursLabel(lineRef, d));
+                }
+            }
+            const e = lineEffDays({
+                manpower : g.totals.manpower, hours, inRange,
+                rows : g.rows.map(r => ({ days : r._dayQty, smv : r.smv, eff : r._boardEff }))
+            });
+            g.rows.forEach((r, i) => { r.sahR = e.rows[i].sah; r.mhR = e.rows[i].mh; });
+            g.totals.daySahP = e.daySah;
+            g.totals.dayMh   = e.dayMh;
+            g.totals.sahR    = e.sah;
+            g.totals.mhR     = e.mh;
+            g.totals.avgEff  = dpEffPct(e.sah, e.mh);
+        }
+    }
+
     dpDates.value = dates;
     // Within each line, list orders in the same sequence they are planned on
     // the board (by sewing start date/time)
@@ -13314,12 +13353,12 @@ function dpDayRaw(days, d) {
     return days?.[dpColKey(d)] || 0;
 }
 
-// Line-summary Eff % row: plan-qty-weighted applied efficiency of the day
-// (learning-curve days show the reduced ramp eff, FastReact style)
+// Line-summary Eff % row: the day's SAH ÷ man hours (planEffService.mjs — a
+// learning-curve or part day reads lower)
 function dpLineDayEff(g, d) {
     const k = dpColKey(d);
-    const q = g.totals.dayEffQ?.[k];
-    return q ? `${Math.round((g.totals.dayEffW[k] || 0) / q)}` : '-';
+    const mh = dpColSum(g.totals.dayMh, k);
+    return mh > 0 ? `${dpEffPct(dpColSum(g.totals.daySahP, k), mh)}` : '-';
 }
 
 // Line-summary Hour row: that line's working hours on the date —
@@ -20898,7 +20937,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                         <tr><th colspan="5">BUYER WISE PLAN QTY</th></tr>
                                         <tr>
                                             <th>Buyer</th><th class="od-num">Plan Qty</th><th class="od-num">Plan SAH</th>
-                                            <th class="od-num" title="The buyer's plan efficiency, weighted by plan qty">Avg Eff %</th>
+                                            <th class="od-num" title="The buyer's SAH ÷ its share of the man hours of the planned line-days">Avg Eff %</th>
                                             <th class="od-num" title="The buyer's share of the total man hours of the range: its Load SAH (Plan SAH ÷ plan efficiency) ÷ Capacity SAH — the buyers add up to Load %">Occupied %</th>
                                         </tr>
                                     </thead>
