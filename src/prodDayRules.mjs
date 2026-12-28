@@ -23,13 +23,20 @@ export const ymdLocal = d => {
  * date after it): what the board may count.
  * @param {Object<string, Object<string, number>>} store — { barKey : { 'yyyy-mm-dd' : qty } }
  * @param {string} todayYmd
+ * @param {Object<string, Object<string, number>>} [manual] — the figures the
+ *        PLANNER typed, same shape. They count on ANY date (planner,
+ *        2026-12-28: "whatever day the user gives the update on, it adds up
+ *        and comes off the total — remove every barrier"): the running day
+ *        and a day ahead too. Only what the ERP sync wrote for the running
+ *        day (bundle by bundle, not final) still waits for the day to end.
  */
-export function boardProduction(store, todayYmd) {
+export function boardProduction(store, todayYmd, manual = {}) {
     const out = {};
     for (const [key, days] of Object.entries(store || {})) {
         let kept = null;
         for (const [ymd, qty] of Object.entries(days || {})) {
             if (!todayYmd || ymd < todayYmd) (kept ||= {})[ymd] = qty;
+            else if (manual?.[key]?.[ymd] != null) (kept ||= {})[ymd] = manual[key][ymd];
         }
         if (kept) out[key] = kept;
     }

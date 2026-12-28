@@ -42,3 +42,9 @@ test('yesterday off on the board → the day before it; a run of off days → th
     // a calendar that is off throughout does not loop: yesterday
     assert.equal(ymdLocal(lastWorkingDayBefore(new Date(2026, 10, 28, 9), () => true)), '2026-11-27');
 });
+
+test('a figure the planner typed counts on any date; the ERP sync\'s running day still waits (planner, 2026-12-28)', () => {
+    const store  = { 'db-1' : { '2026-12-27' : 600, '2026-12-28' : 900, '2026-12-30' : 50 }, 'db-2' : { '2026-12-28' : 300 } };
+    const manual = { 'db-1' : { '2026-12-28' : 400, '2026-12-30' : 50 } };
+    assert.deepEqual(boardProduction(store, '2026-12-28', manual), { 'db-1' : { '2026-12-27' : 600, '2026-12-28' : 400, '2026-12-30' : 50 } });
+});

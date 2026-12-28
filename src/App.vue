@@ -4,7 +4,7 @@ import { BryntumSchedulerPro } from '@bryntum/schedulerpro-vue-3';
 import HighLevelBoard from './HighLevelBoard.vue';
 import {
     schedulerProConfig, uiHooks, colorState, searchState, stripNotesFor, noteKeyOf, stripNotesOf, setStripNotes, tipPoQuery, tipKeyOf, tipDataFromCache, warmTipCache, fetchBarHistory, barHistoryIds, invalidateBarHistory, buyerColorOf, autoBuyerColor, buyerKey, textOnColor, BUYER_PALETTE, styleColorOf, productTypeColor, PLAN_STATE_COLORS, recalcCapacity, planOrderDrop,
-    pushFollowers, pullFlushFollowers, packBoardGaps, enforceSequentialLines, buildLineIndex, computeInsertStart, invalidateBarsByLine, barsOnLine, tryMergeAdjacent, keptApart, joinSideBySide, splitBarIntoPieces, mergeBars, nextStripEventCode, noteManualGap, lineIdOf, isHoldingRes, isSewingRes, isHoldId, firstHoldId, pickHoldId, floorLabelOf, setBarTooltipEnabled, removedDbEventIds, finishedDbEventIds, applyLearningCurves, deriveLcForPlacement, invalidateWorkDayCache,
+    pushFollowers, lockedBar, pullFlushFollowers, packBoardGaps, enforceSequentialLines, buildLineIndex, computeInsertStart, invalidateBarsByLine, barsOnLine, tryMergeAdjacent, keptApart, joinSideBySide, splitBarIntoPieces, mergeBars, nextStripEventCode, noteManualGap, lineIdOf, isHoldingRes, isSewingRes, isHoldId, firstHoldId, pickHoldId, floorLabelOf, setBarTooltipEnabled, removedDbEventIds, finishedDbEventIds, applyLearningCurves, deriveLcForPlacement, invalidateWorkDayCache,
     refreshGrandTotals, beginBoardInteraction, endBoardInteraction, isBoardInteracting, BAR_H_RATIO,
     applyLineFormulaDuration, sopForRaw, lineCalcParams, tooltipEfficiency, simulateStrip, lcAtDone, rampDaysRun, holdCapacitySet, itemLabelOf, headerDayQty, prof, splitTargetAt, splitRunKeeping
 } from './AppConfig.js';
@@ -14312,12 +14312,16 @@ const loadProdStore = () => {
 const madeOf = (store, evId) =>
     Object.values(store[evId] || {}).reduce((a, v) => a + (Number(v) || 0), 0);
 
-// What the BOARD may count of that store: production up to YESTERDAY. The
-// running day has no final figure — its rows (typed, or synced from the ERP
-// through the day) stay in the production table for the dialogs and reports
-// and reach the strips when the day is over (planner, 2026-11-29: "under no
-// circumstances is the current date's production taken off the board").
-const boardProdStore = () => boardProduction(loadProdStore(), ymdOf(new Date()));
+// What the BOARD may count of that store. A figure the PLANNER typed counts
+// on any date — the running day and a day ahead too (planner, 2026-12-28:
+// "whatever day the user gives the update on, it adds up and comes off the
+// total — remove every barrier"; this ends the 2026-11-29 rule for typed
+// figures). Only the rows the ERP sync wrote for the running day (not final
+// while the day is sewn) still reach the strips when the day is over.
+const boardProdStore = () => boardProduction(loadProdStore(), ymdOf(new Date()), manualDayStore);
+// a figure typed in a production dialog is the planner's from the moment it
+// is saved (the next read of the table says the same)
+const noteManualProd = (key, ymd, qty) => { (manualDayStore[key] ||= {})[ymd] = qty; };
 
 // Push saved production totals into the strips: progress % and remaining.
 // FastReact behaviour: the produced part is CUT OFF the front of the bar -
@@ -14564,7 +14568,7 @@ async function persistProdCut(s, ids) {
 }
 function applyProdUpdates(s, { push = true, cut = true } = {}) {
     if (!s) return;
-    // up to yesterday — today's production never touches a strip (boardProdStore)
+    // every figure the planner typed, whatever its date (boardProdStore)
     const store = boardProdStore();
     try { applyErpOutput(s, store); }
     catch (e) { console.warn('[production] ERP output not applied:', e.message); }
@@ -15236,12 +15240,7 @@ function saveProdUpdate() {
     // no board open: the rows are other boards' bars — the DB save alone
     // (their strips pick the figures up when that board loads)
     const s = getInstance();
-    // a day that has not come has no production: the board would never count
-    // it (it counts up to yesterday) and the strip would stay as long as it is
-    if (String(puDate.value || '') > ymdOf(new Date())) {
-        toast(`⚠ ${puDate.value} এখনো আসেনি — ভবিষ্যতের তারিখে production save হয় না। যে দিনের production, সেই তারিখ বেছে নিন (a future date takes no production)`, 'warn');
-        return;
-    }
+    // any date takes a figure and the board counts it (planner, 2026-12-28)
     if (prodNeedsSavedBoard(s)) return;
     const store = loadProdStore();
     const typed = puRows.value.filter(r => !r.fromErp && r.prodQty !== '' && r.prodQty != null);
@@ -15257,6 +15256,7 @@ function saveProdUpdate() {
     for (const r of entries) {
         if (!store[r.evId]) store[r.evId] = {};
         store[r.evId][puDate.value] = Math.max(0, Number(r.prodQty) || 0);
+        noteManualProd(r.evId, puDate.value, store[r.evId][puDate.value]);
     }
     localStorage.setItem('mbm-prod-updates', JSON.stringify(store));
     let cutIds = [];
@@ -15288,9 +15288,7 @@ function saveProdUpdate() {
     }));
     saveProdUpdatesDb(payload)
         .then(res => { persistProdCut(s, cutIds); return res; })
-        .then(res => toast(puDate.value >= isoInputDate(new Date())
-            ? `Production of ${puDate.value} saved (${res.saved} row(s)) — a day still running: in the report only, the strips take it when the day is over`
-            : `Production saved to fastreact DB (day_production_update_plan) — ${res.saved} row(s), strips updated`, 'ok'))
+        .then(res => toast(`Production saved to fastreact DB (day_production_update_plan) — ${res.saved} row(s), strips updated`, 'ok'))
         .catch(e => toast(`DB save failed (${e.message}) — saved locally only`, 'warn'));
 }
 
@@ -15330,7 +15328,35 @@ function spShowLine(key) {
     const d = spData.lines.get(key);
     spSel.value = key;
     spUndated.value = d ? Math.round(d.undated || 0) : 0;
-    spRows.value = d ? lineDayRows({ strips : d.strips, finished : d.finished, today : ymdOf(new Date()), recent : spRecentDays() }) : [];
+    spRows.value = d ? lineDayRows({ strips : d.strips, finished : d.finished, today : ymdOf(new Date()), recent : spRecentDays(),
+        fill : spFillDays(), extra : spExtra.value[key] || [], hostId : spRec.value ? String(spRec.value.id) : '' }) : [];
+}
+// ANY DATE (planner, 2026-12-28): the line's working days up to today that
+// its strips' plan does not list (a plan that ended with pieces left) are
+// rows too, and "Add date" puts any other date in the table
+const spExtra   = ref({});       // line key → dates added by hand
+const spAddDate = ref('');
+function spFillDays() {
+    const out = [], d = new Date();
+    d.setHours(0, 0, 0, 0);
+    for (let i = 0; i < 120; i++) {
+        let off = false;
+        try { off = !!isOffDay(d); } catch { off = false; }
+        if (!off) out.push(ymdOf(d));
+        d.setDate(d.getDate() - 1);
+    }
+    return out;
+}
+function spAddDay() {
+    const d = String(spAddDate.value || '').slice(0, 10), key = spSel.value;
+    if (!key || !/^\d{4}-\d\d-\d\d$/.test(d)) { toast('তারিখ বেছে নিন', 'warn'); return; }
+    if (spRows.value.some(r => r.d === d && r.editable)) { toast(`${fmtDate(new Date(d + 'T00:00:00'))} আগে থেকেই তালিকায় আছে`, 'warn'); return; }
+    // what is typed and not saved yet stays in its boxes
+    const typed = new Map(spRows.value.filter(r => r.editable && r.prodQty !== '' && r.prodQty != null && Number(r.prodQty) !== Number(r.saved)).map(r => [r.key, r.prodQty]));
+    spExtra.value = { ...spExtra.value, [key] : [...(spExtra.value[key] || []), d] };
+    spShowLine(key);
+    for (const r of spRows.value) if (typed.has(r.key)) r.prodQty = typed.get(r.key);
+    spAddDate.value = '';
 }
 // the last working days before today (5 calendar days back): where a strip
 // planned ahead of today takes the production its line already made
@@ -15533,6 +15559,8 @@ async function openStripProd(rec) {
     spRec.value = rec;
     spComplete.value = false;
     spSel.value = '';
+    spExtra.value = {};
+    spAddDate.value = '';
     spOpen.value = true;
     spMin.value = false;
     await spBuild();
@@ -15712,7 +15740,7 @@ async function spSave() {
             store
         });
         const saveRows = spill.rows.map(x => ({ stripId : x.stripId, d : x.d, prodQty : x.qty, planQ : planOf.get(`${x.stripId}|${x.d}`) || 0 }));
-        for (const r of saveRows) (store[r.stripId] ||= {})[r.d] = r.prodQty;
+        for (const r of saveRows) { (store[r.stripId] ||= {})[r.d] = r.prodQty; noteManualProd(r.stripId, r.d, r.prodQty); }
         localStorage.setItem('mbm-prod-updates', JSON.stringify(store));
         // the day's plan figure goes to the DB with the entry (day_plan_qty)
         // — known here at once: the curve lag judges the day against it
@@ -15729,13 +15757,7 @@ async function spSave() {
         });
         try {
             const res = await saveProdUpdatesDb(payload);
-            const todayY = ymdOf(new Date());
-            const later = saveRows.filter(r => r.d >= todayY && r.prodQty > 0);
-            if (later.length === saveRows.length && later.length) {
-                // the running day is not the board's (prodDayRules): no cut today
-                toast(`Production saved — ${head.order}: আজকের (${fmtDate(new Date())}) figure report-এ আছে; board-এর strip কাল থেকে ছোট হবে (চলতি দিনের production board থেকে বাদ যায় না)। গতকাল পর্যন্ত production হলে সেই তারিখের ঘরে লিখুন`, 'warn');
-            }
-            else toast(`Production saved — ${res.saved} day(s) of ${head.order} on ${spSelLine.value?.line || head.line} (day_production_update_plan), strip updated`, 'ok');
+            toast(`Production saved — ${res.saved} day(s) of ${head.order} on ${spSelLine.value?.line || head.line} (day_production_update_plan), strip updated`, 'ok');
             if (spill.moved.length) {
                 const q = spill.moved.reduce((t, m) => t + m.qty, 0);
                 toast(`${fmtQty(q)} pcs ছিল ওই strip-এর বাকি qty-র বেশি — ${head.order}-এর এই line-এর অন্য strip-এ ধরা হয়েছে (${fmtQty(q)} pcs beyond that strip went to the order's other strip on the line)`, 'ok');
@@ -17912,6 +17934,7 @@ async function placeCarried(date, resourceRecord) {
         return;
     }
     const raw = rec.data.raw;
+    const rawBefore = cloneData(raw);   // a drop that is refused leaves the strip as it was
 
     if (resourceRecord?.data?.subtotalRow || resourceRecord?.id === 'subtot') {
         toast('Cannot place orders on the Subtotal row', 'error');
@@ -18038,6 +18061,24 @@ async function placeCarried(date, resourceRecord) {
         // are ONE strip (a group drop sets them down flush)
         const joined = joinSideBySide(s, [targetId]);
         if (joined.length) { applyLearningCurves(s, { lineIds : [targetId] }); toast(`${joined.length} side-by-side strip(s) of the same order + colour joined into one`, 'ok'); }
+        // NO OVERLAP (planner, 2026-12-28): whatever the steps above left
+        // overlapping on this line — a strip that grew after the push, a
+        // join — is cleared now, in order: the strips behind step back. If
+        // that cannot be done, the strip is NOT placed: the board goes back
+        // to what it was before the drop.
+        const ovFix = enforceNoOverlapBeforeSave(s, { lineIds : [targetId], extraChanged : [String(rec.id)], quiet : true });
+        if (ovFix.unresolved.length) {
+            const entry = undoStack.pop();
+            undoDepth.value = undoStack.length;
+            restoreCarriedCls();
+            if (entry) restoreUndoSnapshot(s, entry.snap);
+            else cancelCarry();
+            for (const k of Object.keys(raw)) delete raw[k];
+            Object.assign(raw, rawBefore);
+            toast(`${raw.po || rec.name}: NOT placed — it would overlap ${ovFix.unresolved[0].b} and the strips behind cannot be moved back. The board is as it was before the drop`, 'error');
+            return;
+        }
+        if (ovFix.pushed) toast(`${ovFix.pushed} more strip(s) behind moved back — nothing overlaps`, 'warn');
         // Rule: a bar pushed past the visible range must stay real & visible —
         // extend the timeline instead of letting it render nowhere
         let maxEnd = end;
@@ -18487,7 +18528,7 @@ onMounted(() => {
     };
 
     // Dev-console access for diagnostics
-    window.__mbm = { prof, syncOpts, autoPlan : autoPlanUnitBoard, save : () => saveToDb(), apiBase : () => API_BASE, settle : scheduleBoardSettle, pendingChanges : () => collectPendingChanges(getInstance()), boardState : () => snapshotBoardState(getInstance()), pickUp, placeCarried, cancelCarry, carried, uiHooks, carryDurOnLine, computeCarryPreview, runPlan : (o = {}) => runLiveOrderPlan(getInstance(), o), barDayQty, showDayPlanChips, clearDayPlanChips, resizeBars, snapSelectedToDayStart, boardReadOnly, boardLockHolder, syncBoardLock, groupMembersOf, consolidate, whatIfView, whatIfActive, applyLineHourRanges, apLockWindow, apGuard : () => apLockGuard, apReview : () => apReview.value, apPlanNotes : () => apPlanNotes.value, loadDiff : () => loadDiffFromDb(getInstance()), saveCheck : () => verifySavedPlan(getInstance()), applyStored : rows => applyStoredPositions(getInstance(), rows), apHorizon, confirmCompletion : () => lastConfirmCompletion, replaceProjections : (o = {}) => replaceProjectionsWithConfirms(getInstance(), o), dedupe : { run : () => dedupeConfirmBars(getInstance()), last : () => lastDedupe }, goneOrders : { run : () => removeGoneOrderBars(getInstance()), last : () => lastGoneOrders }, joinOnOpen : { run : () => joinFlushOnOpen(getInstance()), last : () => lastOpenJoin }, offBoard : { run : () => removeOffBoardBars(getInstance()), last : () => lastOffBoard }, projectionRestore : { run : () => restoreIncompleteProjections(getInstance()), last : () => lastRestore }, shortGroups : () => shortConfirmGroups(getInstance()), qtyUpdates : { run : () => applyErpQtyUpdates(getInstance()), last : () => lastQtyUpdate, schedule : () => scheduleQtyUpdates(getInstance()) }, newOrderPlan : { run : () => autoPlanNewOrders(getInstance()), last : () => lastNewOrderPlan }, ordersSummary : () => ordersSummary.value, ordersTile, tileAction, listRows : () => filteredErpOrders.value, rowShares, forecast : { feed : () => sewingFeed, refresh : () => loadSewingActualsForBoard(getInstance()), of : id => getInstance()?.eventStore.getById(id)?.data?.raw?.fc || null, window : FORECAST_WINDOW_DAYS },
+    window.__mbm = { prof, syncOpts, autoPlan : autoPlanUnitBoard, save : () => saveToDb(), apiBase : () => API_BASE, settle : scheduleBoardSettle, pendingChanges : () => collectPendingChanges(getInstance()), boardState : () => snapshotBoardState(getInstance()), pickUp, placeCarried, cancelCarry, carried, uiHooks, carryDurOnLine, computeCarryPreview, runPlan : (o = {}) => runLiveOrderPlan(getInstance(), o), barDayQty, showDayPlanChips, clearDayPlanChips, resizeBars, snapSelectedToDayStart, boardReadOnly, boardLockHolder, syncBoardLock, groupMembersOf, consolidate, whatIfView, whatIfActive, applyLineHourRanges, apLockWindow, apGuard : () => apLockGuard, apReview : () => apReview.value, apPlanNotes : () => apPlanNotes.value, loadDiff : () => loadDiffFromDb(getInstance()), saveCheck : () => verifySavedPlan(getInstance()), applyStored : rows => applyStoredPositions(getInstance(), rows), noOverlap : (o = {}) => enforceNoOverlapBeforeSave(getInstance(), o), serverOverlaps : list => resolveServerOverlaps(getInstance(), list), apHorizon, confirmCompletion : () => lastConfirmCompletion, replaceProjections : (o = {}) => replaceProjectionsWithConfirms(getInstance(), o), dedupe : { run : () => dedupeConfirmBars(getInstance()), last : () => lastDedupe }, goneOrders : { run : () => removeGoneOrderBars(getInstance()), last : () => lastGoneOrders }, joinOnOpen : { run : () => joinFlushOnOpen(getInstance()), last : () => lastOpenJoin }, offBoard : { run : () => removeOffBoardBars(getInstance()), last : () => lastOffBoard }, projectionRestore : { run : () => restoreIncompleteProjections(getInstance()), last : () => lastRestore }, shortGroups : () => shortConfirmGroups(getInstance()), qtyUpdates : { run : () => applyErpQtyUpdates(getInstance()), last : () => lastQtyUpdate, schedule : () => scheduleQtyUpdates(getInstance()) }, newOrderPlan : { run : () => autoPlanNewOrders(getInstance()), last : () => lastNewOrderPlan }, ordersSummary : () => ordersSummary.value, ordersTile, tileAction, listRows : () => filteredErpOrders.value, rowShares, forecast : { feed : () => sewingFeed, refresh : () => loadSewingActualsForBoard(getInstance()), of : id => getInstance()?.eventStore.getById(id)?.data?.raw?.fc || null, window : FORECAST_WINDOW_DAYS },
         api : { saveProdUpdatesDb, syncToApi, addStripNoteDb, loadProdUpdatesDb },
         unplanned, orderKeysOf, orderBoardKeys, erpOrderInfo, currentUnitId, enforceSewStartFloor, retireSewnProjections,
         ap  : { open : openAutoPlanAvail, run : runAutoPlanAvail, from : apFrom, to : apTo, lock : apApplyLock, keepStarted : apKeepStarted, busy : apBusy, last : () => apLastRun },
@@ -18613,62 +18654,126 @@ async function saveToDb() {
     }
 }
 
-// Pre-save validation (drag-drop spec rule 7): no bar may overlap another on
-// the same line. If a conflict slipped through (e.g. a curve/resize grew a
-// bar), ONLY bars the user moved/changed THIS session are nudged forward to
-// the nearest free spot — bars from the saved plan are never touched.
-function enforceNoOverlapBeforeSave(s) {
-    const current = snapshotBoardState(s);
-    const changedIds = new Set(Object.keys(current).filter(id => {
-        const was = boardBaseline?.[id];
-        const now = current[id];
-        return !was || was.line !== now.line || was.start !== now.start || was.end !== now.end;
-    }));
-    let nudged = 0;
-    for (let pass = 0; pass < 5; pass++) {
-        let fixedThisPass = 0;
-        const ovIndex = buildLineIndex(s);
+// NO OVERLAP — after a drop and before every Save (planner, 2026-12-28,
+// 27SIND006: "a strip the user sets down over another order must push the
+// strips behind it back — first priority; if it cannot, it is not placed; and
+// no overlap is saved: check first, resolve first").
+// Every overlap on a line that involves a strip moved / resized this session
+// is resolved IN ORDER: the strip that starts later — and the strips behind it
+// — step back (pushFollowers); the line's order never changes. Only a strip
+// nothing may move (locked / completed) makes the changed strip in front of it
+// go right behind it instead. Old overlaps of the saved plan that nobody
+// touched stay the planner's. Before, the changed strip itself was hopped
+// behind the strip it ran into (27SIND006 jumped over two orders, 06/01 →
+// 22/01) and the server hopped it on, up to ten strips (→ 24/04).
+// Returns { pushed, unresolved : [{ line, a, b }] } — unresolved = an overlap
+// that could not be cleared: the caller does not save / does not place.
+function enforceNoOverlapBeforeSave(s, { extraChanged = null, lineIds = null, quiet = false } = {}) {
+    const out = { pushed : 0, unresolved : [] };
+    if (!s) return out;
+    const changedNow = () => {
+        const current = snapshotBoardState(s);
+        const set = new Set(Object.keys(current).filter(id => {
+            const was = boardBaseline?.[id];
+            const now = current[id];
+            return !was || was.line !== now.line || was.start !== now.start || was.end !== now.end;
+        }));
+        for (const id of extraChanged || []) set.add(String(id));
+        return set;
+    };
+    const wanted = lineIds ? new Set(lineIds) : null;
+    let changedIds = changedNow();
+    if (!changedIds.size) return out;
+    const firstPair = (lid, index) => {
+        const bars = s.eventStore.records
+            .filter(ev => ev.data?.raw && !ev.data.raw.stage && !ev.data.raw._carryGroup && lineIdOf(s, ev, index) === lid)
+            .map(ev => ({ id : String(ev.id), name : ev.name, start : ev.startDate, end : ev.endDate, rec : ev }))
+            // same start: the strip the planner placed keeps the spot
+            .sort((x, y) => (changedIds.has(y.id) ? 1 : 0) - (changedIds.has(x.id) ? 1 : 0));
+        return findLineOverlaps(bars).find(([a, b]) => changedIds.has(a.id) || changedIds.has(b.id)) || null;
+    };
+    beginBoardInteraction(s, 'batch');
+    try {
         for (const res of s.resourceStore.records) {
             if (!res.data?.lineRow && !LINE_BY_ID[res.id]) continue;
-            const bars = s.eventStore.records
-                .filter(ev => ev.data?.raw && !ev.data.raw.stage && lineIdOf(s, ev, ovIndex) === res.id)
-                .map(ev => ({ id : String(ev.id), name : ev.name, start : ev.startDate, end : ev.endDate, rec : ev }));
-            for (const [a, b] of findLineOverlaps(bars)) {
-                // Move the changed one; if both changed, the later-starting one
-                const mover = changedIds.has(b.id) || !changedIds.has(a.id) ? b : a;
-                const other = mover === b ? a : b;
-                if (!changedIds.has(mover.id) && !changedIds.has(other.id)) continue; // old DB overlap — the planner's to resolve
-                const rec = mover.rec;
-                const raw = rec.data.raw;
-                // The smallest move that clears the overlap: right behind the
-                // bar it runs into, and the bars behind it step back IN ORDER
-                // (pushFollowers). The earlier "first gap that fits" search
-                // (resolveDropPosition) threw a bar to the END of a packed
-                // line — on the sandbox CEIL board five Auto-plan bars of
-                // Line 28 jumped 02/01 → 31/01 at Save, a month the planner
-                // never saw before the reload.
-                const ns  = nextStartAfter(other.end);
-                const dur = raw.dur || elapsedDays(rec.startDate, rec.endDate) || 1;
-                const ne  = endOfWork(ns, dur);
-                rec.set({ startDate : ns, endDate : ne, duration : elapsedDays(ns, ne) });
-                raw.start = ns;
-                raw.end   = ne;
-                try { pushFollowers(s, res.id, rec); } catch { /* the next pass catches what is left */ }
-                nudged++;
-                fixedThisPass++;
-                break; // line changed — recompute this line's pairs next pass
+            if (wanted && !wanted.has(res.id)) continue;
+            for (let guard = 0; guard < 80; guard++) {
+                const pair = firstPair(res.id, buildLineIndex(s));
+                if (!pair) break;
+                const [a, b] = pair;
+                invalidateBarsByLine();
+                let moved = 0;
+                if (!lockedBar(b.rec)) {
+                    // the later strip and everything behind it step back
+                    moved = pushFollowers(s, res.id, a.rec, { laterOnly : true }) || 0;
+                }
+                else if (!lockedBar(a.rec)) {
+                    // b can never move: the strip in front goes right behind it
+                    const rec = a.rec, raw = rec.data.raw;
+                    const ns = nextStartAfter(b.end);
+                    raw.start = ns;
+                    try { applyLineFormulaDuration(s, raw, res.id); } catch { /* keeps its length */ }
+                    const ne = endOfWork(ns, raw.dur || elapsedDays(rec.startDate, rec.endDate) || 1);
+                    rec.set({ startDate : ns, endDate : ne, duration : elapsedDays(ns, ne) });
+                    raw.start = ns;
+                    raw.end   = ne;
+                    invalidateBarsByLine();
+                    moved = 1 + (pushFollowers(s, res.id, rec, { laterOnly : true }) || 0);
+                }
+                if (!moved) { out.unresolved.push({ line : res.name || res.id, a : a.name, b : b.name }); break; }
+                out.pushed += moved;
+                invalidateBarsByLine();
+                changedIds = changedNow();
             }
         }
-        if (!fixedThisPass) break;
     }
-    if (nudged) {
-        toast(`${nudged} of your moved bar(s) nudged forward before saving — bars cannot overlap (saved plan untouched)`, 'warn');
+    finally { endBoardInteraction(s); }
+    if (out.pushed) {
+        markBoardDirty();
+        touchBoardCache(s);
+        if (!quiet) toast(`${out.pushed} strip(s) behind an overlapping strip were moved back — nothing overlaps (check the board before you confirm the Save)`, 'warn');
     }
-    return nudged;
+    return out;
+}
+function overlapList(list) {
+    return list.slice(0, 3).map(u => `${u.a} ↔ ${u.b} (${u.line})`).join('; ') + (list.length > 3 ? ` … +${list.length - 3} more` : '');
+}
+// The server refused a Save: a strip would overlap a saved strip (409, see
+// server/overlapRule.mjs). The saved strip is shown where the DB holds it,
+// the strips behind are moved back on the screen, nothing was written — the
+// planner looks at the board and saves again.
+function resolveServerOverlaps(s, overlaps) {
+    const find = id => (id == null ? null
+        : s.eventStore.getById(`db-${id}`) || s.eventStore.records.find(ev => ev.data?.dbId != null && String(ev.data.dbId) === String(id)) || null);
+    const asDate = v => new Date(String(v).replace(' ', 'T'));
+    const rows = [], ids = [];
+    for (const o of overlaps || []) {
+        const ob = find(o.obstacle);
+        const me = find(o.eventId) || (o.eventCode ? s.eventStore.records.find(ev => ev.data?.raw?.eventCode === o.eventCode) : null);
+        if (me) ids.push(String(me.id));
+        if (!ob) continue;
+        ids.push(String(ob.id));
+        const st = asDate(o.obstacleStart), en = asDate(o.obstacleEnd);
+        if (Number.isNaN(+st) || Number.isNaN(+en)) continue;
+        if (Math.abs(+ob.startDate - +st) > 60000 || Math.abs(+ob.endDate - +en) > 60000) rows.push({ id : ob.id, start : st, end : en, line : null });
+    }
+    const patched = applyStoredPositions(s, rows);
+    const r = enforceNoOverlapBeforeSave(s, { extraChanged : ids, quiet : true });
+    scheduleUnsavedRefresh();
+    try { s.refreshRows?.(); } catch { /* repaints on the next change */ }
+    toast(r.unresolved.length
+        ? `⚠ NOT SAVED — ${overlaps.length} strip(s) would overlap a saved strip and could not be moved clear: ${overlapList(r.unresolved)}. Move them by hand, then Save`
+        : `⚠ NOT SAVED — ${overlaps.length} strip(s) would overlap a saved strip. ${r.pushed} strip(s) behind were moved back on the screen${patched ? `, ${patched} shown where the saved plan holds them` : ''} — check the board and press Save again`, r.unresolved.length ? 'error' : 'warn');
+    return r;
 }
 
 async function saveToDbInner(s) {
-    enforceNoOverlapBeforeSave(s);
+    // check first, resolve first: nothing that overlaps is saved
+    const ov = enforceNoOverlapBeforeSave(s);
+    if (ov.unresolved.length) {
+        toast(`⚠ NOT SAVED — ${ov.unresolved.length} overlap(s) could not be cleared (a locked / completed strip is in the way): ${overlapList(ov.unresolved)}. Move the strip by hand, then Save`, 'error');
+        return;
+    }
     // 10-day plan lock of an unsaved Auto Plan run: the preserved bars are
     // saved exactly as they were — whatever moved them since is undone here,
     // and the server drops any change to them as well (planLock)
@@ -18721,6 +18826,25 @@ async function saveToDbInner(s) {
     });
     if (missingLine.length) {
         toast('Cannot save — sewing line is not linked to the database. Reload the board and try again.', 'error');
+        return;
+    }
+    // a strip without valid dates on the screen is never sent: the server
+    // would keep its old dates and the screen and the saved plan part ways
+    const noDate = d => !(d instanceof Date) || Number.isNaN(d.getTime());
+    const undated = eventIds.map(id => s.eventStore.getById(id))
+        .filter(ev => ev?.data?.raw && !ev.data.raw.stage && (noDate(ev.startDate) || noDate(ev.endDate)));
+    if (undated.length) {
+        toast(`⚠ NOT SAVED — ${undated.length} strip(s) have no valid dates on the screen: ${undated.slice(0, 3).map(ev => ev.name).join('; ')}. Undo the last move (Ctrl+Z) or open the board again from the Planning menu, then Save`, 'error');
+        return;
+    }
+    // …checked once more right before it is sent: the confirm dialogs above
+    // took time, and a strip that grew meanwhile must not go out overlapping
+    const ovLate = enforceNoOverlapBeforeSave(s, { quiet : true });
+    if (ovLate.pushed || ovLate.unresolved.length) {
+        scheduleUnsavedRefresh();
+        toast(ovLate.unresolved.length
+            ? `⚠ NOT SAVED — ${ovLate.unresolved.length} overlap(s) could not be cleared: ${overlapList(ovLate.unresolved)}. Move the strip by hand, then Save`
+            : `⚠ NOT SAVED YET — ${ovLate.pushed} strip(s) were moved back to clear an overlap that appeared while the Save was prepared. Check the board and press Save again`, ovLate.unresolved.length ? 'error' : 'warn');
         return;
     }
     // the board as this save is built from — whatever the planner changes
@@ -18828,9 +18952,11 @@ async function saveToDbInner(s) {
                         : `⚠ ${patched} bar(s) are shown where the server stored them`, 'warn');
             }
         }
+        else if (res.overlaps?.length) resolveServerOverlaps(s, res.overlaps);
         else toast(`Save failed: ${res.error}`, 'error');
     }
     catch (e) {
+        if (e?.overlaps?.length) { resolveServerOverlaps(s, e.overlaps); toast(`Save stopped: ${e.message}`, 'error'); return; }
         const connIssue = e?.name === 'AbortError'
             || /failed to fetch|networkerror|load failed/i.test(String(e?.message || ''));
         if (connIssue) {
@@ -21444,6 +21570,10 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <div v-if="spSelLine" class="sp-day-cap">
                         <b>{{ spSelLine.line }}</b><template v-if="spSelLine.floor && spSelLine.floor !== '—'"> · {{ spSelLine.floor }}</template> — date-wise production update
                         <span class="ls-dim">· উপরের যেকোনো line-এ click করলে সেই line-এর দিনগুলো এখানে আসে</span>
+                        <span class="sp-add" title="যে তারিখ নিচের তালিকায় নেই সেটা যোগ করুন — যেকোনো তারিখে production লেখা যায়, Save করলে strip-এর বাকি qty থেকে কমে">
+                            <input v-model="spAddDate" class="cal-in dp-date" type="date">
+                            <button class="cal-btn st-btn" :disabled="!spAddDate" @click="spAddDay">＋ তারিখ যোগ করুন</button>
+                        </span>
                     </div>
                     <div class="sp-wrap">
                         <table class="st-table ef-table sp-table">
@@ -21651,7 +21781,6 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <label class="dp-range">Save date
                             <input v-model="puDate" class="cal-in dp-date" type="date">
                         </label>
-                        <span v-if="puDate >= isoInputDate(new Date())" class="pu-today-note" title="A day still being sewn has no final figure. Its production is kept for the report; the strips on the board count production up to yesterday and take this day's figure when the day is over.">⏳ চলতি দিন — শুধু report; board-এর strip থেকে কাটে না</span>
                         <button class="dp-act dp-act-gen" @click="buildPuRows">⟳ Load</button>
                         <button class="dp-act dp-act-gen" :disabled="puBusy" title="Pull the ERP's sewing output of this date (and the two days before) into the production table now — line to line, else the PO's / order's bars" @click="puSyncErpNow">⬇ Sync ERP now</button>
                         <button class="dp-act dp-act-xls" :disabled="!puRows.length" @click="saveProdUpdate">💾 Save</button>
@@ -24703,6 +24832,8 @@ body {
 .sp-lines .sp-line.sp-line-sel td { background : #cfe0ff; font-weight : 700; }
 .sp-line-mark { width : 16px; text-align : center; color : #1b52ad; padding-left : 2px !important; padding-right : 2px !important; }
 .sp-day-cap { font-size : 12px; margin : 2px 0 4px; }
+.sp-add { display : inline-flex; gap : 4px; align-items : center; margin-left : 10px; }
+.sp-add .cal-btn { padding : 2px 8px; }
 .sp-strip { max-width : 190px; overflow : hidden; text-overflow : ellipsis; font-size : 11px; color : #33415c; }
 /* 2026-12-20 (planner: the whole form inside the window, Save reachable without
    scrolling the page): the window is a column that never passes the viewport —

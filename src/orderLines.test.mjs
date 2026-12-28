@@ -75,11 +75,11 @@ test('a line\'s dates: strip after strip, running plan, status by date', () => {
         ]
     });
     assert.deepEqual(rows.map(r => [r.d, r.stripId, r.planQ, r.cumPlan, r.prodQty, r.status, r.editable, r.off]), [
-        ['2026-11-27', 'a', 500, 500, 450, 'ERP', false, false],
+        ['2026-11-27', 'a', 500, 500, 450, 'ERP', true, false],     // 2026-12-28: an ERP day takes the planner's figure too
         ['2026-11-28', 'a', 0, 500, '', 'Pending', true, true],
         ['2026-11-29', 'a', 500, 1000, '', 'Today — pending', true, false],
         ['2026-11-29', 'b', 100, 1100, 80, 'Updated', true, false],
-        ['2026-11-30', 'b', 600, 1700, '', 'Future', false, false]
+        ['2026-11-30', 'b', 600, 1700, '', 'Future', true, false]
     ]);
     assert.equal(rows[0].wd, 'Fri');
     assert.equal(rows[0].lines, 'Line 1');
@@ -114,7 +114,7 @@ test('production of strips off the board: read-only rows, one per date', () => {
     assert.deepEqual(lineDayRows(), []);
 });
 
-test('a strip planned ahead of today: the last working days take its production, a future day does not', () => {
+test('a strip planned ahead of today: the last working days take its production (a future day too since 2026-12-28)', () => {
     // CEIL Line 01, 26H1LEV636 on 25/12: planned 26 → 27/12, already sewn on the line
     const rows = lineDayRows({
         today : '2026-12-25', recent : ['2026-12-24', '2026-12-23', '2026-12-22'],
@@ -124,8 +124,8 @@ test('a strip planned ahead of today: the last working days take its production,
         ['2026-12-22', 0, 'Pending — before the plan', true],
         ['2026-12-23', 0, 'Pending — before the plan', true],
         ['2026-12-24', 0, 'Pending — before the plan', true],
-        ['2026-12-26', 1885, 'Future', false],
-        ['2026-12-27', 1466, 'Future', false]
+        ['2026-12-26', 1885, 'Future', true],
+        ['2026-12-27', 1466, 'Future', true]
     ]);
     assert.equal(rows[2].cumPlan, 0);
     assert.equal(rows[4].cumPlan, 3351);
@@ -156,4 +156,23 @@ test('recent days: under the line\'s first strip only, not when a strip has a da
     assert.equal(lineDayRows({ today : '2026-12-26', recent : ['2026-12-24', '2026-12-23'], strips : running }).filter(r => r.early).length, 0);
     // a Holding Row lane has no days at all
     assert.equal(lineDayRows({ today : '2026-12-26', recent : ['2026-12-24'], strips : [ahead[0]] }).filter(r => r.early).length, 0);
+});
+
+test('any date: every day is editable, days without a plan up to today become rows, a date added by hand too (planner, 2026-12-28)', () => {
+    const strips = [{ id : 'db-1', plan : { '2026-12-24' : { q : 700 }, '2026-12-26' : { q : 700 }, '2026-12-30' : { q : 500 } },
+        actual : { '2026-12-24' : { qty : 650, erp : true } } }];
+    const rows = lineDayRows({ today : '2026-12-28', strips,
+        fill : ['2026-12-28', '2026-12-27', '2026-12-26', '2026-12-24', '2026-12-23'], extra : ['2027-01-02', '2026-12-20'], hostId : 'db-1' });
+    assert.deepEqual(rows.map(r => r.d), ['2026-12-20', '2026-12-24', '2026-12-26', '2026-12-27', '2026-12-28', '2026-12-30', '2027-01-02']);
+    assert.ok(rows.every(r => r.editable && r.stripId === 'db-1'));          // ERP day, future day, added days: all take a figure
+    assert.deepEqual(rows.filter(r => r.noPlan).map(r => r.d), ['2026-12-20', '2026-12-27', '2026-12-28', '2027-01-02']);
+    assert.equal(rows.find(r => r.d === '2026-12-23'), undefined);           // before the line's first day: only by hand
+    // two strips: the day goes to the strip that started last before it; the Holding Row takes a date only by hand
+    const two = [{ id : 'a', plan : { '2026-12-20' : { q : 1 } }, actual : {} }, { id : 'b', plan : { '2026-12-24' : { q : 1 } }, actual : {} }];
+    const r2 = lineDayRows({ today : '2026-12-28', strips : two, fill : ['2026-12-22', '2026-12-26'] });
+    assert.equal(r2.find(r => r.d === '2026-12-22').stripId, 'a');
+    assert.equal(r2.find(r => r.d === '2026-12-26').stripId, 'b');
+    const hold = [{ id : 'h', hold : true, plan : {}, actual : {} }];
+    assert.equal(lineDayRows({ today : '2026-12-28', strips : hold, fill : ['2026-12-27'] }).length, 0);
+    assert.deepEqual(lineDayRows({ today : '2026-12-28', strips : hold, extra : ['2026-12-27'] }).map(r => r.stripId), ['h']);
 });

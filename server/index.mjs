@@ -28,6 +28,7 @@ import { scopeToList } from './osListScope.mjs';
 import { orderCeilings, topUpGap } from './orderCeiling.mjs';
 import { STRIP_DONE_KEY, STRIP_DONE_REASON, STRIP_DONE_SQL, stripDoneNotes, finishedStripRows, groupRowsDone } from './stripDone.mjs';
 import { idListOf, groupHeldRows, ordersCarriedInFull } from './parkedGroupCover.mjs';
+import { positionChanged, overlapObstacle, overlapMessage } from './overlapRule.mjs';
 
 const {
     DB_HOST = '10.135.50.27',
@@ -1484,45 +1485,35 @@ async function upsertPlanningEvent(conn, projectId, ev) {
     return { eventId, action, eventCode };
 }
 
-// Backend overlap validation (drag-drop spec rule 7): an incoming event that
-// would overlap an EXISTING saved event on the same line is shifted forward to
-// right after the conflicting bar — the saved bar is never moved. Duration is
-// preserved (calendar shift). Events in the same batch are skipped: their own
-// incoming positions are already client-validated and about to be written.
-// `visibleIds` (when the client sends it) = every DB bar that is on the saving
-// planner's board. Bars the board does not show — events of completed orders
-// the board hides, projection strips already replaced by their confirm order —
-// still sit on the line in the DB; counting them as obstacles threw a freshly
-// placed bar weeks or months later on Save.
-async function shiftIfOverlapping(conn, projectId, ev, batchIds, visibleIds = null) {
+// Backend overlap validation (planner, 2026-12-28, 27SIND006 — see
+// overlapRule.mjs): a strip this Save PLACES (new, another line, another start
+// or end) on top of a strip already saved on that line is REFUSED — the server
+// moves nothing. Before, the incoming strip was shifted behind the strip it
+// ran into, up to ten times in a row: on a packed line that stored a January
+// strip in March / April. Strips of the same batch are no obstacles (their
+// stored dates are about to be rewritten), nor are strips the saving planner's
+// board does not show (`visibleIds`). Returns the conflict, or null.
+async function overlapConflict(conn, projectId, ev, batchIds, visibleIds, storedById) {
     if (!ev || ev.onHold || !ev.resourceId || !ev.startDate || !ev.endDate) return null;
-    let start = new Date(ev.startDate);
-    let end   = new Date(ev.endDate);
+    const start = new Date(ev.startDate), end = new Date(ev.endDate);
     if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
-    const durMs = end - start;
-    let moved = false, obstacle = null;
-    for (let guard = 0; guard < 10; guard++) {
-        const [rows] = await conn.query(
-            `SELECT e.id, e.end_date FROM planning_events e
-             JOIN planning_assignments a ON a.event_id = e.id
-             WHERE a.resource_id = ? AND e.project_id = ?
-               AND e.event_status != 'cancelled'
-               AND e.start_date < ? AND e.end_date > ?
-             ORDER BY e.end_date DESC LIMIT 200`,
-            [ev.resourceId, projectId, end, start]
-        );
-        const hit = rows.find(r =>
-            String(r.id) !== String(ev.id ?? '') && !batchIds.has(String(r.id))
-            && (!visibleIds || visibleIds.has(String(r.id))));
-        if (!hit) break;
-        start = new Date(hit.end_date);
-        end   = new Date(start.getTime() + durMs);
-        moved = true; obstacle = hit.id;
-    }
-    if (!moved) return null;
-    ev.startDate = start;
-    ev.endDate   = end;
-    return { eventId : ev.id ?? null, eventCode : ev.eventCode ?? null, newStart : start, newEnd : end, obstacle };
+    if (ev.id != null && !positionChanged(ev, storedById.get(String(ev.id)))) return null;
+    const [rows] = await conn.query(
+        `SELECT e.id, e.event_name, e.start_date, e.end_date FROM planning_events e
+         JOIN planning_assignments a ON a.event_id = e.id
+         WHERE a.resource_id = ? AND e.project_id = ?
+           AND e.event_status != 'cancelled'
+           AND e.start_date < ? AND e.end_date > ?
+         ORDER BY e.start_date LIMIT 200`,
+        [ev.resourceId, projectId, end, start]
+    );
+    const hit = overlapObstacle(ev, rows, { batchIds, visibleIds });
+    if (!hit) return null;
+    return {
+        eventId : ev.id ?? null, eventCode : ev.eventCode ?? null, name : ev.name || storedById.get(String(ev.id ?? ''))?.event_name || null,
+        start : ev.startDate, end : ev.endDate, resourceId : ev.resourceId,
+        obstacle : hit.id, obstacleName : hit.event_name, obstacleStart : hit.start_date, obstacleEnd : hit.end_date
+    };
 }
 
 app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
@@ -1578,11 +1569,34 @@ app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
             ...(events.updated || []).map(e => String(e.id ?? '')),
             ...(events.removed || []).map(e => String(e.id ?? ''))
         ]);
-        const adjusted = [];
-        for (const ev of [...(events.updated || []), ...(events.added || [])]) {
-            const adj = await shiftIfOverlapping(conn, projectId, ev, batchIds, visibleIds);
-            if (adj) adjusted.push(adj);
+        // where the batch's strips stand in the DB now — one lookup (a strip
+        // saved where it already stands is not checked for overlap)
+        const storedById = new Map();
+        {
+            const ids = [...new Set((events.updated || []).map(e => e.id).filter(v => v != null))];
+            for (let i = 0; i < ids.length; i += 500) {
+                const part = ids.slice(i, i + 500);
+                const [rows] = await conn.query(
+                    `SELECT e.id, e.event_name, e.start_date, e.end_date, e.event_status,
+                            (SELECT a.resource_id FROM planning_assignments a WHERE a.event_id = e.id LIMIT 1) AS resource_id
+                     FROM planning_events e WHERE e.id IN (${part.map(() => '?').join(',')})`, part);
+                for (const r of rows) storedById.set(String(r.id), r);
+            }
         }
+        const overlaps = [];
+        for (const ev of [...(events.updated || []), ...(events.added || [])]) {
+            const hit = await overlapConflict(conn, projectId, ev, batchIds, visibleIds, storedById);
+            if (hit) overlaps.push(hit);
+        }
+        if (overlaps.length) {
+            await conn.rollback();
+            conn.release();
+            console.warn(`[scheduler-sync] save refused — ${overlaps.length} strip(s) would overlap a saved strip: `
+                + overlaps.map(o => `${o.eventId ?? o.eventCode} ↔ ${o.obstacle}`).join('; '));
+            return res.status(409).json({ success : false, code : 'OVERLAP', error : overlapMessage(overlaps), overlaps });
+        }
+        // (kept in the answer for older boards: the server shifts nothing any more)
+        const adjusted = [];
 
         // event_code is UNIQUE. A bar renamed on the board (a split piece, a
         // re-keyed strip) to a code ANOTHER row still holds — mostly a
@@ -1708,10 +1722,6 @@ app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
 
         await conn.commit();
         conn.release();
-        if (adjusted.length) {
-            console.warn(`[scheduler-sync] ${adjusted.length} event(s) shifted forward to avoid overlap with saved bars — `
-                + adjusted.map(a => `${a.eventId ?? a.eventCode} → ${new Date(a.newStart).toISOString().slice(0, 16)} (behind ${a.obstacle})`).join('; '));
-        }
         return res.json({ success : true, requestId, revision : bumpRev(projectId), mapped, adjusted, lockedSkipped, lockedSkippedIds, unitParked });
     }
     catch (e) {
