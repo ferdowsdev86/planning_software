@@ -80,3 +80,39 @@ export function belowZero(rows = [], touched = []) {
     for (const id of new Set([...touched].map(String))) if (num(tot.get(id)) < 0) out.push({ stripId : id, total : num(tot.get(id)) });
     return out;
 }
+
+/**
+ * A STRIP WITHOUT A KEPT PLAN (cut by production before 2026-12-28, or moved
+ * since): its Plan qty column was the plan figures saved with the days worked
+ * PLUS the schedule of what is left — two plans added up (26H1LEV940 after a
+ * reload: 874 + 1,319 saved with the entries, + 569 of the rest on 12/01 =
+ * 2,762 for a strip of 2,598). The column adds up to the strip's quantity:
+ * the days worked keep the figure they were planned with, the days after them
+ * take what is left of the quantity, in date order; what no day holds goes to
+ * the last working day.
+ * @param {Object<string,{q:number, off:boolean}>} map  plan per date
+ * @param {number} qty  the strip's quantity
+ * @param {string[]} fixed  dates whose figure was saved with a production entry
+ */
+export function fitPlanToQty(map = {}, qty = 0, fixed = []) {
+    const total = num(qty);
+    if (!(total > 0)) return map;
+    const out = {}, keep = new Set(fixed || []);
+    const days = Object.keys(map).sort();
+    let left = total;
+    for (const y of days) if (keep.has(y)) { const q = Math.min(left, Math.max(0, num(map[y].q))); out[y] = { q, off : false }; left -= q; }
+    let last = null;
+    for (const y of days) {
+        if (keep.has(y)) continue;
+        const d = map[y];
+        const q = d.off ? 0 : Math.min(left, Math.max(0, num(d.q)));
+        out[y] = { q, off : !!d.off };
+        left -= q;
+        if (!d.off) last = y;
+    }
+    if (left > 0) {
+        const y = last || days.filter(k => !out[k].off).pop();
+        if (y) out[y] = { q : out[y].q + left, off : false };
+    }
+    return out;
+}

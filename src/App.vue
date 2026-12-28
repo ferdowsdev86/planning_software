@@ -42,7 +42,7 @@ import { sameBarState, editedSince, keepEditsPending } from './savePending.mjs';
 import { savedStripId, splitUnsavedEntries, isSessionStripId } from './stripRef.mjs';
 import { stripColours } from './stripColours.mjs';
 import { spillSurplus } from './prodSpill.mjs';
-import { planBaseFrom, planBaseValid, stablePlanMap, belowZero } from './planBase.mjs';
+import { planBaseFrom, planBaseValid, stablePlanMap, belowZero, fitPlanToQty } from './planBase.mjs';
 import { mergeSameSource, mergeColourRows } from './deliveryRows.mjs';
 import { allotByPieces, queueGroupsIntoPieces } from './confirmReplaceService.mjs';
 import {
@@ -14040,11 +14040,13 @@ function dayPlanMap(s, ev, lid = lineIdOf(s, ev)) {
         }
     }
     const rec = loadProdStore()[key] || {};
+    const fixed = [];
     for (const y of Object.keys(rec)) {
         const t = Number(raw.lcT?.[y]) || Number(savedPlanStore[key]?.[y]) || 0;
-        if (t > 0) out[y] = { q : t, off : false };
+        if (t > 0) { out[y] = { q : t, off : false }; fixed.push(y); }
     }
-    return out;
+    // …and the column adds up to the strip's quantity (planBase.mjs fitPlanToQty)
+    return fitPlanToQty(out, raw.qty, fixed);
 }
 
 // Column filters of the "Update a date" table: text = contains; number
@@ -14651,7 +14653,10 @@ function applyProdUpdates(s, { push = true, cut = true } = {}) {
             // (planBase.mjs): the dialogs' Plan qty never follows the entries
             if (!planBaseValid(raw.planBase, raw.qty, ev.startDate.getTime())) {
                 const whole = !((Number(raw.madeBase) || 0) > 0);
-                const base = whole ? planBaseFrom((planFromAnchor(s, ev, lid)?.days || []).map(d => ({ ymd : ymdOf(d.date), q : d.q, off : d.off })), raw.qty, ev.startDate.getTime()) : null;
+                // (a strip cut before its plan was kept, or moved since: the days
+                // worked keep their plan figure, the rest of the quantity follows)
+                const base = whole ? planBaseFrom((planFromAnchor(s, ev, lid)?.days || []).map(d => ({ ymd : ymdOf(d.date), q : d.q, off : d.off })), raw.qty, ev.startDate.getTime())
+                    : planBaseFrom(Object.entries(dayPlanMap(s, ev, lid)).map(([ymd, d]) => ({ ymd, q : d.q, off : d.off })), raw.qty, ev.startDate.getTime());
                 if (base) raw.planBase = base; else delete raw.planBase;
             }
             const barKey = String(ev.id);

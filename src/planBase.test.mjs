@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planBaseFrom, planBaseValid, stablePlanMap, belowZero } from './planBase.mjs';
+import { planBaseFrom, planBaseValid, stablePlanMap, belowZero, fitPlanToQty } from './planBase.mjs';
 import { spillSurplus } from './prodSpill.mjs';
 import { lineDayRows, lineDayView } from './orderLines.mjs';
 
@@ -66,4 +66,18 @@ test('the dialog: 1,000 then -1,000 → Cum. actual 0, the row reads Correction,
     assert.equal(v.plan, 2598);
     assert.equal(rows.find(r => r.d === '2027-01-11').status, 'Correction');
     assert.equal(rows.find(r => r.d === '2027-01-11').prodQty, -1000);
+});
+
+test('26H1LEV940 after a reload: 874 + 1,319 + 569 = 2,762 becomes 874 / 1,319 / 405 = 2,598', () => {
+    const m = fitPlanToQty({ '2027-01-10' : { q : 874, off : false }, '2027-01-11' : { q : 1319, off : false }, '2027-01-12' : { q : 569, off : false } },
+        2598, ['2027-01-10', '2027-01-11']);
+    assert.deepEqual(Object.values(m).map(d => d.q), [874, 1319, 405]);
+});
+
+test('a plan that already adds up is left as it is; a short one is completed on its last working day', () => {
+    const ok = { a : { q : 405, off : false }, b : { q : 0, off : true }, c : { q : 2193, off : false } };
+    assert.deepEqual(fitPlanToQty(ok, 2598, []), ok);
+    const short = fitPlanToQty({ a : { q : 400, off : false }, b : { q : 100, off : false }, c : { q : 0, off : true } }, 600, ['a']);
+    assert.deepEqual(short, { a : { q : 400, off : false }, b : { q : 200, off : false }, c : { q : 0, off : true } });
+    assert.equal(Object.values(fitPlanToQty({ a : { q : 900, off : false }, b : { q : 900, off : false } }, 1000, ['a', 'b'])).reduce((t, d) => t + d.q, 0), 1000);
 });
