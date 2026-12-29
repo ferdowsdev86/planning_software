@@ -67,18 +67,20 @@ test('a projection is the strip that says so — never guessed from the PO numbe
     assert.equal(isProjectionRaw(null), false);
 });
 
-// planner, 2026-12-29 (2727G-S013, POs 4500403590 + 4500403596 = the order's
-// 554): the confirm order stands in the projection's place, the strip kept
-// its 'ev-proj:' code and stayed red
-test('a confirm order standing in its projection\'s place is not a projection', () => {
+// planner, 2026-12-29 (2727G-S013 / 2727G-S019): "PO ache → confirm order er
+// rule, colour change; PO na thakle projected" — the strip kept its
+// 'ev-proj:' code and stayed red although the order has its POs
+test('an order with a PO is not a projection — only an order without one is', () => {
     const swapped = { orderType : 'projection', id : 'proj:2727G-S013', eventCode : 'ev-proj:2727G-S013', swapAnchor : 14027587, po : '4500403590' };
     assert.equal(isSwappedConfirmRaw(swapped), true);
     assert.equal(isProjectionRaw(swapped), false);
-    // a projection without a PO row behind it stays a projection
+    // no PO anywhere: a projection
     assert.equal(isProjectionRaw({ ...swapped, swapAnchor : undefined, po : '' }), true);
-    // linked to its own projection row (no PO number): a projection
-    assert.equal(isProjectionRaw({ ...swapped, po : '' }), true);
-    // confirm quantity ≠ order quantity: the projection stays (rule of 2026-12-05)
-    assert.equal(isProjectionRaw({ ...swapped, confirmMismatch : { confirmed : 8232, full : 8652 } }), true);
-    assert.equal(isProjectionRaw({ ...swapped, groupIncomplete : { state : 'short' } }), true);
+    // linked to its own projection row (no PO number), the order has no PO rows: a projection
+    assert.equal(isProjectionRaw({ ...swapped, po : '', linkedPoCount : 0 }), true);
+    // the order's POs stand elsewhere (other strips / Holding Row / pool): confirm
+    assert.equal(isProjectionRaw({ ...swapped, swapAnchor : undefined, po : '', linkedPoCount : 3 }), false);
+    // 2727G-S019: POs 693 + 56 + 1 in different places, the strip flagged for its quantity — still confirm
+    assert.equal(isProjectionRaw({ ...swapped, confirmMismatch : { confirmed : 59, full : 750 } }), false);
+    assert.equal(isProjectionRaw({ ...swapped, groupIncomplete : { state : 'short' } }), false);
 });

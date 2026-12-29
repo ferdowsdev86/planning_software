@@ -465,16 +465,20 @@ export function isDeliveryDelay(end, ship, wash) {
  *  'proj:' row id or its 'ev-proj' event code), never guessed */
 export const isProjectionRaw = raw => !!raw && !isSwappedConfirmRaw(raw) && (raw.orderType === 'projection'
     || String(raw.id || '').startsWith('proj:') || String(raw.eventCode || '').startsWith('ev-proj'));
-/** A CONFIRM order standing in its projection's place (planner, 2026-12-29,
- *  2727G-S013: "the PO is there — how is it a projection, and red?"). A strip
- *  a confirm order took over in place keeps its 'ev-proj:' code, so it loads
- *  as a projection; once the swap is saved its PO rows are planned and the
- *  swap never runs again — the strip stayed red although it carries the PO.
- *  It is a confirm strip when its saved row stands for a PO row (swapAnchor +
- *  that row's PO number) and the order's group quantity is complete (no
- *  confirm ≠ order quantity flag: such an order's projection stays). */
-export const isSwappedConfirmRaw = raw => !!raw && raw.swapAnchor != null && !!String(raw.po || '').trim()
-    && !raw.confirmMismatch && !raw.groupIncomplete;
+/** AN ORDER WITH A PO IS A CONFIRM ORDER (planner, 2026-12-29, 2727G-S013 /
+ *  2727G-S019: "the PO is there, even when its POs stand in different places
+ *  — put it under the confirm order rule and change the colour; no PO → it
+ *  is projected"). A strip a confirm order took over in place keeps its
+ *  'ev-proj:' code and loads as a projection; so does a projection whose
+ *  order got PO rows that stand elsewhere (other strips, the Holding Row,
+ *  the pool). Both wear the confirm colour:
+ *    · its saved row stands for a PO row (swapAnchor + that row's PO number), or
+ *    · the order has confirm PO rows by now (linkedPoCount, server
+ *      attachProjectionTotals).
+ *  A confirm quantity that differs from the order quantity keeps its own
+ *  mark (the orange outline) — the colour only says "PO or no PO". */
+export const isSwappedConfirmRaw = raw => !!raw
+    && ((raw.swapAnchor != null && !!String(raw.po || '').trim()) || Number(raw.linkedPoCount) > 0);
 export const fmtDate = d => {
     if (!d) return '';
     const x = d instanceof Date ? d : new Date(d);
