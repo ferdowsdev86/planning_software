@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calendarState, erpOrderInfo, backWorkDays, sewCloseDay, isDeliveryDelay, orderWashOf, finishLeadDays, isProjectionRaw, ymdOf } from './planningData.js';
+import { calendarState, erpOrderInfo, backWorkDays, sewCloseDay, isDeliveryDelay, orderWashOf, finishLeadDays, isProjectionRaw, isSwappedConfirmRaw, ymdOf } from './planningData.js';
 
 // planner, 2026-12-29: "wash order → sewing has to close 7 working days
 // before delivery, non-wash → 4; a strip that closes later is blue" — before,
@@ -65,4 +65,20 @@ test('a projection is the strip that says so — never guessed from the PO numbe
     assert.equal(isProjectionRaw({ orderType : 'confirm', eventCode : 'EV-C1-SEW' }), false);
     assert.equal(isProjectionRaw({ po : '1000663627' }), false);   // no type: not red by a hash of the PO
     assert.equal(isProjectionRaw(null), false);
+});
+
+// planner, 2026-12-29 (2727G-S013, POs 4500403590 + 4500403596 = the order's
+// 554): the confirm order stands in the projection's place, the strip kept
+// its 'ev-proj:' code and stayed red
+test('a confirm order standing in its projection\'s place is not a projection', () => {
+    const swapped = { orderType : 'projection', id : 'proj:2727G-S013', eventCode : 'ev-proj:2727G-S013', swapAnchor : 14027587, po : '4500403590' };
+    assert.equal(isSwappedConfirmRaw(swapped), true);
+    assert.equal(isProjectionRaw(swapped), false);
+    // a projection without a PO row behind it stays a projection
+    assert.equal(isProjectionRaw({ ...swapped, swapAnchor : undefined, po : '' }), true);
+    // linked to its own projection row (no PO number): a projection
+    assert.equal(isProjectionRaw({ ...swapped, po : '' }), true);
+    // confirm quantity ≠ order quantity: the projection stays (rule of 2026-12-05)
+    assert.equal(isProjectionRaw({ ...swapped, confirmMismatch : { confirmed : 8232, full : 8652 } }), true);
+    assert.equal(isProjectionRaw({ ...swapped, groupIncomplete : { state : 'short' } }), true);
 });

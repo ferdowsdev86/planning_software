@@ -8,7 +8,7 @@ import {
     clampIntoWorkWindow,
     elapsedDays, orderTypeOf, barDisplayLine, barStyleLine, barProductLine, addCalDays, randSmv, productTypeFor,
     mbmOrderNo, orderDeliveryOf, fmtDateDdMonRr, erpOrderInfo, orderTwinOf, osInfoOf, barOrderNo, barStyleOf, barBuyerOf, buyerShortOf, garmentTypeOf, resolveProfileType, resolveProfileEfficiency,
-    formulaWorkingDays, applyFormulaToRaw, snapWorkMinutes, WORK_MIN_PER_DAY, WORK_SNAP_MIN, isLateVsDelivery, isLateVsTarget, isDeliveryDelay, isProjectionRaw, orderWashOf, sewCloseDay, finishLeadDays, earliestSewStart, sewTargetDay,
+    formulaWorkingDays, applyFormulaToRaw, snapWorkMinutes, WORK_MIN_PER_DAY, WORK_SNAP_MIN, isLateVsDelivery, isLateVsTarget, isDeliveryDelay, isProjectionRaw, isSwappedConfirmRaw, orderWashOf, sewCloseDay, finishLeadDays, earliestSewStart, sewTargetDay,
     dayCapacityFactor, hmToHours, calendarState,
     workDayUnits, planQtyOf, workingMinutesBetween,
     buyerDefaultEff, deliveryMonthColor
@@ -3262,7 +3262,7 @@ export const schedulerProConfig = {
           : { low : 'green', moderate : 'yellow', high : 'orange', critical : 'red' }[r.risk?.level] || 'green';
 
         renderData.cls.add(`mb-risk-${colorKey}`);
-        if (orderTypeOf(r.po, r.orderType) === 'confirm') renderData.cls.add('mb-confirm-order');
+        if (orderTypeOf(r.po, r.orderType) === 'confirm' || isSwappedConfirmRaw(r)) renderData.cls.add('mb-confirm-order');
         if (r.confirmMismatch) renderData.cls.add('mb-qty-mismatch');
         if (stripNotesOf(r).length) renderData.cls.add('mb-has-note');
 
@@ -3860,7 +3860,7 @@ function renderTip4(e, r, { detail, poSummary, pending = false }) {
                 ? (bk.is_store_sent ? '<span class="tip-badge tip-ok">✓ Store received</span>' : '<span class="tip-badge tip-pend">Not received</span>')
                 : '<span class="tip-dim">No booking</span>';
 
-            const isConfirm  = orderTypeOf(r.po, r.orderType) === 'confirm';
+            const isConfirm  = orderTypeOf(r.po, r.orderType) === 'confirm' || isSwappedConfirmRaw(r);
             const allPos     = tipAllPos(r);
 
             const colorHtml  = r.color

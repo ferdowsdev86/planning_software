@@ -463,8 +463,18 @@ export function isDeliveryDelay(end, ship, wash) {
 }
 /** a projection order's strip — said by the strip itself (its type, its
  *  'proj:' row id or its 'ev-proj' event code), never guessed */
-export const isProjectionRaw = raw => !!raw && (raw.orderType === 'projection'
+export const isProjectionRaw = raw => !!raw && !isSwappedConfirmRaw(raw) && (raw.orderType === 'projection'
     || String(raw.id || '').startsWith('proj:') || String(raw.eventCode || '').startsWith('ev-proj'));
+/** A CONFIRM order standing in its projection's place (planner, 2026-12-29,
+ *  2727G-S013: "the PO is there — how is it a projection, and red?"). A strip
+ *  a confirm order took over in place keeps its 'ev-proj:' code, so it loads
+ *  as a projection; once the swap is saved its PO rows are planned and the
+ *  swap never runs again — the strip stayed red although it carries the PO.
+ *  It is a confirm strip when its saved row stands for a PO row (swapAnchor +
+ *  that row's PO number) and the order's group quantity is complete (no
+ *  confirm ≠ order quantity flag: such an order's projection stays). */
+export const isSwappedConfirmRaw = raw => !!raw && raw.swapAnchor != null && !!String(raw.po || '').trim()
+    && !raw.confirmMismatch && !raw.groupIncomplete;
 export const fmtDate = d => {
     if (!d) return '';
     const x = d instanceof Date ? d : new Date(d);
