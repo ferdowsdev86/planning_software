@@ -8,7 +8,7 @@ import {
     clampIntoWorkWindow,
     elapsedDays, orderTypeOf, barDisplayLine, barStyleLine, barProductLine, addCalDays, randSmv, productTypeFor,
     mbmOrderNo, orderDeliveryOf, fmtDateDdMonRr, erpOrderInfo, orderTwinOf, osInfoOf, barOrderNo, barStyleOf, barBuyerOf, buyerShortOf, garmentTypeOf, resolveProfileType, resolveProfileEfficiency,
-    formulaWorkingDays, applyFormulaToRaw, snapWorkMinutes, WORK_MIN_PER_DAY, WORK_SNAP_MIN, isLateVsDelivery, isLateVsTarget, earliestSewStart, sewTargetDay,
+    formulaWorkingDays, applyFormulaToRaw, snapWorkMinutes, WORK_MIN_PER_DAY, WORK_SNAP_MIN, isLateVsDelivery, isLateVsTarget, isDeliveryDelay, isProjectionRaw, orderWashOf, sewCloseDay, finishLeadDays, earliestSewStart, sewTargetDay,
     dayCapacityFactor, hmToHours, calendarState,
     workDayUnits, planQtyOf, workingMinutesBetween,
     buyerDefaultEff, deliveryMonthColor
@@ -568,8 +568,12 @@ export const PLAN_STATE_COLORS = {
 };
 export function planStateOf(raw, startDate, endDate) {
     if (!raw) return 'onTime';
-    if (orderTypeOf(raw.po, raw.orderType) === 'projection') return 'projection';
-    if (raw.status !== 'completed' && isLateVsDelivery(endDate || raw.end, raw.ship)) return 'late';
+    // a projection is the strip that says so (planner, 2026-12-29): a strip
+    // without a type was once guessed from its PO number — some red, some not
+    if (isProjectionRaw(raw)) return 'projection';
+    // delivery delay = sewing closes later than delivery − 7 working days
+    // (wash) / − 4 (non-wash), not only after the delivery date itself
+    if (raw.status !== 'completed' && isDeliveryDelay(endDate || raw.end, raw.ship, orderWashOf(raw))) return 'late';
     const pcd = raw.pcd ? new Date(raw.pcd) : null;
     const st  = startDate || raw.start;
     if (pcd && !Number.isNaN(+pcd) && st && new Date(st) < pcd) return 'beforePcd';
@@ -3309,7 +3313,8 @@ export const schedulerProConfig = {
         else if (colorState.mode === 'latesplit') {
             // Late strip qty: the part planned up to the delivery date stays
             // grey, the part after it is blue (overlay below) — one bar, two parts
-            renderData.style = 'background-color:#9e9e9e;border-color:#000;color:#fff';
+            // …and a projection order keeps its red (planner, 2026-12-29)
+            renderData.style = isProjectionRaw(r) ? `background-color:${PLAN_STATE_COLORS.projection.bg};border-color:#000;color:#fff` : 'background-color:#9e9e9e;border-color:#000;color:#fff';
         }
         else {
             // Product delivery: the bar wears its delivery month's colour
@@ -3380,13 +3385,12 @@ export const schedulerProConfig = {
         // end, with the quantity that falls after the date
         let lateHtml = '';
         if (colorState.mode === 'latesplit' && r.ship && r.status !== 'completed' && renderData.width > 0) {
-            // Desired sewing finish = delivery date minus the finishing lead:
-            // 6 days with wash, 4 days without (wash from the ERP style
-            // detail when the tooltip cache has it, else the bar's own flag)
-            const det  = tipDataFromCache(r)?.detail?.style;
-            const wash = det ? !!(det.wash_type || det.wash_name) : !!(r.wash || r.washType);
-            const lead = wash ? 6 : 4;
-            const shipEnd = new Date(r.ship); shipEnd.setDate(shipEnd.getDate() - lead); shipEnd.setHours(23, 59, 59, 999);
+            // Sewing has to close delivery − 7 WORKING days with a wash, − 4
+            // without (sewCloseDay; wash = the ERP style, as the Orders list
+            // shows it) — what is planned after that day is the blue part
+            const wash = orderWashOf(r);
+            const lead = finishLeadDays(wash);
+            const shipEnd = sewCloseDay(r.ship, wash) || new Date(r.ship); shipEnd.setHours(23, 59, 59, 999);
             if (e.endDate > shipEnd) {
                 let x = renderData.left;
                 try { x = this.getCoordinateFromDate(shipEnd, true); } catch { /* keep left */ }
@@ -3407,7 +3411,7 @@ export const schedulerProConfig = {
                 }
                 if (e.startDate > shipEnd && !lateQty) lateQty = Number(r.qty) || 0;
                 const wide = renderData.width * (1 - frac) > 46;
-                lateHtml = `<div class="mb-late-part" style="left:${(frac * 100).toFixed(2)}%" title="after the desired sewing finish ${StringHelper.encodeHtml(fmtDate(shipEnd))} (delivery ${StringHelper.encodeHtml(fmtDate(r.ship))} − ${lead} days, ${wash ? 'wash' : 'non-wash'}): ${StringHelper.encodeHtml(fmtQty(lateQty))} pcs">${wide && lateQty ? `<span class="mb-late-qty">late ${StringHelper.encodeHtml(fmtQty(lateQty))}</span>` : ''}</div>`;
+                lateHtml = `<div class="mb-late-part" style="left:${(frac * 100).toFixed(2)}%" title="after the desired sewing finish ${StringHelper.encodeHtml(fmtDate(shipEnd))} (delivery ${StringHelper.encodeHtml(fmtDate(r.ship))} − ${lead} working days, ${wash === false ? 'non-wash' : wash ? 'wash' : 'wash not known — taken as wash'}): ${StringHelper.encodeHtml(fmtQty(lateQty))} pcs">${wide && lateQty ? `<span class="mb-late-qty">late ${StringHelper.encodeHtml(fmtQty(lateQty))}</span>` : ''}</div>`;
             }
         }
         const sibHtml = lateSib

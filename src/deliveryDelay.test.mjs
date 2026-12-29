@@ -1,0 +1,68 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { calendarState, erpOrderInfo, backWorkDays, sewCloseDay, isDeliveryDelay, orderWashOf, finishLeadDays, isProjectionRaw, ymdOf } from './planningData.js';
+
+// planner, 2026-12-29: "wash order → sewing has to close 7 working days
+// before delivery, non-wash → 4; a strip that closes later is blue" — before,
+// only a strip that ended after the delivery date itself was blue
+const weekly = () => {
+    for (let i = 0; i < 7; i++) calendarState.days[i] = { ...(calendarState.days[i] || {}), hours : i === 5 ? '0:00' : '10:00' };   // Friday off
+    for (const k of Object.keys(calendarState.overrides)) delete calendarState.overrides[k];
+};
+const D = s => new Date(`${s}T00:00:00`);
+
+test('working days back from the delivery date skip the weekly off day', () => {
+    weekly();
+    // delivery Thu 04/02/27: Wed 3, Tue 2, Mon 1, Sun 31 → 4 working days back = 31 Jan
+    assert.equal(ymdOf(backWorkDays(D('2027-02-04'), 4)), '2027-01-31');
+    // 7 back: … Sat 30, (Fri 29 off), Thu 28, Wed 27 → 27 Jan
+    assert.equal(ymdOf(backWorkDays(D('2027-02-04'), 7)), '2027-01-27');
+});
+
+test('a holiday (0 hours) is not a working day either', () => {
+    weekly();
+    calendarState.overrides['2027-02-02'] = 0;
+    assert.equal(ymdOf(backWorkDays(D('2027-02-04'), 4)), '2027-01-30');
+    delete calendarState.overrides['2027-02-02'];
+});
+
+test('lead: wash 7, non-wash 4, unknown counts as wash', () => {
+    assert.equal(finishLeadDays(true), 7);
+    assert.equal(finishLeadDays(false), 4);
+    assert.equal(finishLeadDays(null), 7);
+});
+
+test('delivery delay: the strip closes after the sewing close day', () => {
+    weekly();
+    const ship = D('2027-02-04');
+    assert.equal(ymdOf(sewCloseDay(ship, false)), '2027-01-31');
+    // non-wash: closing on 31 Jan is in time, 1 Feb is a delay — although before delivery
+    assert.equal(isDeliveryDelay(new Date('2027-01-31T17:00:00'), ship, false), false);
+    assert.equal(isDeliveryDelay(new Date('2027-02-01T09:00:00'), ship, false), true);
+    // wash: 27 Jan in time, 28 Jan a delay
+    assert.equal(isDeliveryDelay(new Date('2027-01-27T17:00:00'), ship, true), false);
+    assert.equal(isDeliveryDelay(new Date('2027-01-28T09:00:00'), ship, true), true);
+    // 27H1LEV016 (wash, delivery 04/02/27, strip to 07/02/27) is a delay
+    assert.equal(isDeliveryDelay(new Date('2027-02-07T15:10:00'), ship, true), true);
+    assert.equal(isDeliveryDelay(null, ship, true), false);
+    assert.equal(isDeliveryDelay(new Date('2027-02-07'), null, true), false);
+});
+
+test('wash comes from the ERP order info (the Orders list Wash column)', () => {
+    erpOrderInfo['T-WASH'] = { wash : true }; erpOrderInfo['T-DRY'] = { wash : false }; erpOrderInfo['T-NA'] = { wash : null };
+    assert.equal(orderWashOf({ mbmOrder : 'T-WASH' }), true);
+    assert.equal(orderWashOf({ mbmOrder : 'T-DRY' }), false);
+    assert.equal(orderWashOf({ mbmOrder : 'T-NA' }), null);
+    assert.equal(orderWashOf({ mbmOrder : 'T-NONE' }), null);
+    assert.equal(orderWashOf({ mbmOrder : 'GSL-1', os : { mbm : 'T-DRY' } }), false);   // an OS strip through its MBM order
+    for (const k of ['T-WASH', 'T-DRY', 'T-NA']) delete erpOrderInfo[k];
+});
+
+test('a projection is the strip that says so — never guessed from the PO number', () => {
+    assert.equal(isProjectionRaw({ orderType : 'projection' }), true);
+    assert.equal(isProjectionRaw({ id : 'proj:27H1LEV090' }), true);
+    assert.equal(isProjectionRaw({ eventCode : 'ev-proj:27H1LEV090-2' }), true);
+    assert.equal(isProjectionRaw({ orderType : 'confirm', eventCode : 'EV-C1-SEW' }), false);
+    assert.equal(isProjectionRaw({ po : '1000663627' }), false);   // no type: not red by a hash of the PO
+    assert.equal(isProjectionRaw(null), false);
+});

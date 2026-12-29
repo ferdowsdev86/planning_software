@@ -19535,7 +19535,7 @@ const colorModes = [
     { icon : '👕', label : 'Buyer',            mode : 'buyer',     hint : 'Colour · buyer' },
     { icon : '👖', label : 'Item',             mode : 'product',   hint : 'Colour · garment type' },
     { icon : '🏷', label : 'Product/Order',    mode : 'ptype',     hint : 'Qty made, Started' },
-    { icon : '⏱', label : 'Late strip qty',   mode : 'latesplit', hint : 'Blue part · pcs after delivery' }
+    { icon : '⏱', label : 'Late strip qty',   mode : 'latesplit', hint : 'Blue part · pcs after the sewing close day' }
 ];
 const planStateLegend = Object.entries(PLAN_STATE_COLORS).map(([key, c]) => ({ key, ...c }));
 const colorModeLabel = computed(() => colorModes.find(c => c.mode === colorMode.value)?.label || '');
@@ -20408,11 +20408,13 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <div v-if="colorMode === 'ptype'" class="fr-colormenu-legend">
                             <div class="fr-colormenu-legend-t">Plan state · bars show the style</div>
                             <span v-for="c in planStateLegend" :key="c.key" class="fr-colormenu-chip" :style="{ background : c.bg, color : c.fg }">{{ c.label }}</span>
+                            <div class="t4dim">Delivery delay = sewing closes later than delivery − 7 working days (wash) / − 4 working days (non-wash)</div>
                         </div>
                         <div v-if="colorMode === 'latesplit'" class="fr-colormenu-legend">
-                            <div class="fr-colormenu-legend-t">One strip, two parts · desired sewing finish = delivery − 6 days (wash) / − 4 days (non-wash)</div>
+                            <div class="fr-colormenu-legend-t">One strip, two parts · sewing has to close delivery − 7 working days (wash) / − 4 working days (non-wash)</div>
                             <span class="fr-colormenu-chip" style="background:#9e9e9e;color:#fff">on time — up to the desired finish</span>
                             <span class="fr-colormenu-chip" style="background:#1e88e5;color:#fff">late — planned after it (qty shown)</span>
+                            <span class="fr-colormenu-chip" style="background:#ee2e24;color:#fff">projection order</span>
                         </div>
                         <div v-if="colorMode === 'product'" class="fr-colormenu-legend">
                             <div class="fr-colormenu-legend-t">Items on this board <a class="fr-colormenu-link" @click.stop="openEffProfiles">colours…</a></div>

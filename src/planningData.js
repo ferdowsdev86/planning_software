@@ -415,6 +415,56 @@ export function isLateVsTarget(end, ship) {
     e.setHours(0, 0, 0, 0);
     return e > t;
 }
+// DELIVERY DELAY — the blue strip (planner, 2026-12-29): sewing has to close
+// a number of WORKING days before the delivery date, the time wash /
+// finishing / packing need after the line:
+//   an order with a wash      → 7 working days
+//   an order without a wash   → 4 working days
+// A strip that ends later than that is a delay (blue) although it still ends
+// before the delivery date. Working days follow the board calendar (the
+// weekly off day and the dates set to 0 hours are not counted).
+export const FINISH_LEAD_WASH_DAYS    = 7;
+export const FINISH_LEAD_NONWASH_DAYS = 4;
+export const finishLeadDays = wash => (wash === false ? FINISH_LEAD_NONWASH_DAYS : FINISH_LEAD_WASH_DAYS);
+/** `days` working days BEFORE the date (00:00) — the date itself is not counted */
+export function backWorkDays(date, days) {
+    const d = calDay(date, 0);
+    if (!d) return null;
+    let left = Math.max(0, Math.round(Number(days) || 0)), guard = 0;
+    while (left > 0 && ++guard < 400) {
+        d.setDate(d.getDate() - 1);
+        if (!isOffDay(d)) left--;
+    }
+    return d;
+}
+/** whether the order has a wash: the ERP style (wash types / a wash booking —
+ *  the Orders list's Wash column), true / false; null = the ERP did not say */
+export function orderWashOf(raw) {
+    if (!raw) return null;
+    for (const code of [raw.mbmOrder, raw.os?.mbm, raw.os?.code]) {
+        const w = erpOrderInfo[String(code || '').trim()]?.wash;
+        if (w === true || w === false) return w;
+    }
+    if (raw.wash === true || raw.wash === false) return raw.wash;
+    return null;
+}
+/** the last day sewing may close (00:00 of that day): delivery − the finish
+ *  lead in working days. An order the ERP says nothing about counts as wash
+ *  (the longer lead — a delay is never hidden). */
+export const sewCloseDay = (ship, wash) => backWorkDays(ship, finishLeadDays(wash));
+/** the strip ends after the last day sewing may close → delivery delay */
+export function isDeliveryDelay(end, ship, wash) {
+    const t = sewCloseDay(ship, wash);
+    if (!end || !t) return false;
+    const e = new Date(end);
+    if (Number.isNaN(e.getTime())) return false;
+    e.setHours(0, 0, 0, 0);
+    return e > t;
+}
+/** a projection order's strip — said by the strip itself (its type, its
+ *  'proj:' row id or its 'ev-proj' event code), never guessed */
+export const isProjectionRaw = raw => !!raw && (raw.orderType === 'projection'
+    || String(raw.id || '').startsWith('proj:') || String(raw.eventCode || '').startsWith('ev-proj'));
 export const fmtDate = d => {
     if (!d) return '';
     const x = d instanceof Date ? d : new Date(d);
