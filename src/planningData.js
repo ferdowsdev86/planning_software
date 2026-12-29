@@ -479,6 +479,12 @@ export const isProjectionRaw = raw => !!raw && !isSwappedConfirmRaw(raw) && (raw
  *  mark (the orange outline) — the colour only says "PO or no PO". */
 export const isSwappedConfirmRaw = raw => !!raw
     && ((raw.swapAnchor != null && !!String(raw.po || '').trim()) || Number(raw.linkedPoCount) > 0);
+/** THE STRIP'S PO IS GONE FROM THE ERP (planner, 2026-12-29, 26H1LEV785 on
+ *  CEIL Line 40: PO 2100270062 cancelled in the ERP, the strip kept its
+ *  confirm grey — "its status says the PO is not there, it has to be red").
+ *  The sync flags such a strip (server boardHygiene reason, notes.erpFlag);
+ *  no PO → it is shown as a projection: red. Display only. */
+export const isPoGoneRaw = raw => !!raw && /^PO \/ colour no longer in ERP/.test(String(raw.erpFlag || ''));
 export const fmtDate = d => {
     if (!d) return '';
     const x = d instanceof Date ? d : new Date(d);

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calendarState, erpOrderInfo, backWorkDays, sewCloseDay, isDeliveryDelay, orderWashOf, finishLeadDays, isProjectionRaw, isSwappedConfirmRaw, ymdOf } from './planningData.js';
+import { calendarState, erpOrderInfo, backWorkDays, sewCloseDay, isDeliveryDelay, orderWashOf, finishLeadDays, isProjectionRaw, isSwappedConfirmRaw, isPoGoneRaw, ymdOf } from './planningData.js';
 
 // planner, 2026-12-29: "wash order → sewing has to close 7 working days
 // before delivery, non-wash → 4; a strip that closes later is blue" — before,
@@ -83,4 +83,15 @@ test('an order with a PO is not a projection — only an order without one is', 
     // 2727G-S019: POs 693 + 56 + 1 in different places, the strip flagged for its quantity — still confirm
     assert.equal(isProjectionRaw({ ...swapped, confirmMismatch : { confirmed : 59, full : 750 } }), false);
     assert.equal(isProjectionRaw({ ...swapped, groupIncomplete : { state : 'short' } }), false);
+});
+
+// planner, 2026-12-29, 26H1LEV785: the PO was cancelled in the ERP, the strip
+// stayed grey — "the PO is not there, it has to be red"
+test('a strip whose PO is gone from the ERP is red like a projection', () => {
+    const flag = 'PO / colour no longer in ERP — row kept, bar stays until you remove it';
+    assert.equal(isPoGoneRaw({ orderType : 'confirm', po : '2100270062', erpFlag : flag }), true);
+    assert.equal(isPoGoneRaw({ orderType : 'confirm', po : '2100270062' }), false);
+    // another finding of the sync (order moved unit) is not "no PO"
+    assert.equal(isPoGoneRaw({ erpFlag : 'order moved to production unit 3 (line belongs to unit 2)' }), false);
+    assert.equal(isPoGoneRaw(null), false);
 });

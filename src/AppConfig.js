@@ -8,7 +8,7 @@ import {
     clampIntoWorkWindow,
     elapsedDays, orderTypeOf, barDisplayLine, barStyleLine, barProductLine, addCalDays, randSmv, productTypeFor,
     mbmOrderNo, orderDeliveryOf, fmtDateDdMonRr, erpOrderInfo, orderTwinOf, osInfoOf, barOrderNo, barStyleOf, barBuyerOf, buyerShortOf, garmentTypeOf, resolveProfileType, resolveProfileEfficiency,
-    formulaWorkingDays, applyFormulaToRaw, snapWorkMinutes, WORK_MIN_PER_DAY, WORK_SNAP_MIN, isLateVsDelivery, isLateVsTarget, isDeliveryDelay, isProjectionRaw, isSwappedConfirmRaw, orderWashOf, sewCloseDay, finishLeadDays, earliestSewStart, sewTargetDay,
+    formulaWorkingDays, applyFormulaToRaw, snapWorkMinutes, WORK_MIN_PER_DAY, WORK_SNAP_MIN, isLateVsDelivery, isLateVsTarget, isDeliveryDelay, isProjectionRaw, isSwappedConfirmRaw, isPoGoneRaw, orderWashOf, sewCloseDay, finishLeadDays, earliestSewStart, sewTargetDay,
     dayCapacityFactor, hmToHours, calendarState,
     workDayUnits, planQtyOf, workingMinutesBetween,
     buyerDefaultEff, deliveryMonthColor
@@ -561,7 +561,7 @@ export function styleColorOf(style) {
 // states per bar — Projection order (red) · Delivery delay / late strip
 // (blue) · Before PCD plan (yellow) · On-time delivery (grey)
 export const PLAN_STATE_COLORS = {
-    projection : { bg : '#ee2e24', fg : '#fff', label : 'Projection Order' },
+    projection : { bg : '#ee2e24', fg : '#fff', label : 'Projection Order / PO not in ERP' },
     late       : { bg : '#1e88e5', fg : '#fff', label : 'Delivery Delay (Late Strip)' },
     beforePcd  : { bg : '#f9a825', fg : '#222', label : 'Before PCD Plan' },
     onTime     : { bg : '#9e9e9e', fg : '#fff', label : 'On-Time Delivery' }
@@ -570,7 +570,8 @@ export function planStateOf(raw, startDate, endDate) {
     if (!raw) return 'onTime';
     // a projection is the strip that says so (planner, 2026-12-29): a strip
     // without a type was once guessed from its PO number — some red, some not
-    if (isProjectionRaw(raw)) return 'projection';
+    // …and so is a strip whose PO the ERP no longer has (cancelled PO): no PO → red
+    if (isProjectionRaw(raw) || isPoGoneRaw(raw)) return 'projection';
     // delivery delay = sewing closes later than delivery − 7 working days
     // (wash) / − 4 (non-wash), not only after the delivery date itself
     if (raw.status !== 'completed' && isDeliveryDelay(endDate || raw.end, raw.ship, orderWashOf(raw))) return 'late';
@@ -3314,7 +3315,7 @@ export const schedulerProConfig = {
             // Late strip qty: the part planned up to the delivery date stays
             // grey, the part after it is blue (overlay below) — one bar, two parts
             // …and a projection order keeps its red (planner, 2026-12-29)
-            renderData.style = isProjectionRaw(r) ? `background-color:${PLAN_STATE_COLORS.projection.bg};border-color:#000;color:#fff` : 'background-color:#9e9e9e;border-color:#000;color:#fff';
+            renderData.style = isProjectionRaw(r) || isPoGoneRaw(r) ? `background-color:${PLAN_STATE_COLORS.projection.bg};border-color:#000;color:#fff` : 'background-color:#9e9e9e;border-color:#000;color:#fff';
         }
         else {
             // Product delivery: the bar wears its delivery month's colour
