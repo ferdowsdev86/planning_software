@@ -12699,8 +12699,15 @@ const dpSummary = computed(() => {
 //   Working Days      = unit calendar days with hours in the range
 //   Avg. Working Hour = line-hours ÷ (lines × working days)
 //   Capacity SAH      = Σ lines Σ days  manpower × hours   (man-hours at 100 %)
-//   Load SAH          = Σ bars  plan qty × SMV ÷ 60 ÷ plan efficiency  (hours the
-//                       plan really needs at the efficiency it is planned on)
+//   Load SAH          = the man hours the plan really occupies: man power ×
+//                       hours of every line-day that has a plan (planner,
+//                       2026-12-29 — CEIL January: every line full on the
+//                       board, the report said 75 % / 142,931 SAH free. Load
+//                       was plan SAH ÷ the strip's own Plan Eff %, so the
+//                       learning-curve and part-day hours inside the strips
+//                       read as free although no strip fits there). Same man
+//                       hours as Plan Efficiency (planEffService.mjs):
+//                       Planned SAH ÷ Load SAH = Plan Efficiency %
 //   Load %            = Load ÷ Capacity · Free = Capacity − Load
 //   Planned Qty / SAH / Avg SMV / Plan Eff % = the Summary figures
 //   Fty Eff           = average line efficiency (planning_resources)
@@ -12740,12 +12747,12 @@ const dpLoadCap = computed(() => {
     const ftyEff = effs.length ? effs.reduce((a, b) => a + b, 0) / effs.length : 0;
     // Occupied % of a buyer (planner, 2026-12-20: "how many % of the total man
     // hours is planned for which buyer's orders") = the buyer's Load SAH ÷
-    // Capacity SAH — the buyers add up to Load %
+    // Capacity SAH — the buyers add up to Load %. A strip's load is its share
+    // of the man hours of the line-days it is planned on (r.mhR)
     let loadSah = 0;
     const buyerLoad = {};
     for (const r of rows) {
-        const eff = Number(r.planEff) > 0 ? Number(r.planEff) : (sm.eff || ftyEff || 50);
-        const h = (r.planQty * (Number(r.smv) || 0) / 60) / (eff / 100);
+        const h = Number(r.mhR) || 0;
         loadSah += h;
         const k = r.buyer || '—';
         buyerLoad[k] = (buyerLoad[k] || 0) + h;
@@ -21145,7 +21152,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                         <tr>
                                             <th>Buyer</th><th class="od-num">Plan Qty</th><th class="od-num">Plan SAH</th>
                                             <th class="od-num" title="The buyer's SAH ÷ its share of the man hours of the planned line-days">Avg Eff %</th>
-                                            <th class="od-num" title="The buyer's share of the total man hours of the range: its Load SAH (Plan SAH ÷ plan efficiency) ÷ Capacity SAH — the buyers add up to Load %">Occupied %</th>
+                                            <th class="od-num" title="The buyer's share of the total man hours of the range: its Load SAH (the man hours of the line-days its orders are planned on) ÷ Capacity SAH — the buyers add up to Load %">Occupied %</th>
                                         </tr>
                                     </thead>
                                     <tbody>
