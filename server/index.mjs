@@ -2359,6 +2359,16 @@ const OS_DB       = 'mbm_os';
 const OS_UNIT_MAP = { 19 : 1, 48 : 2, 20 : 3 };  // os_units.id → planning prod unit (hr)
 const OS_UNIT_IDS = Object.keys(OS_UNIT_MAP).map(Number);
 const osUnitsForProdUnit = pu => OS_UNIT_IDS.filter(id => OS_UNIT_MAP[id] === Number(pu));
+// SEWING SMV OF AN ORDER (planner, 2026-12-29): the ERP keeps one production
+// SMV per unit in mr_style.unit_wise_production_smv — JSON {"mbm","ceil","aql"}.
+// The order takes the figure of the unit that PRODUCES it; a unit without a
+// figure (0 / no JSON) falls back to the style SMV, then the production SMV,
+// as before.
+const UNIT_SMV_KEY = { 1 : 'mbm', 2 : 'ceil', 3 : 'aql' };
+const smvSql = (unitExpr, pairs, s = 's') => `COALESCE(NULLIF(CASE ${unitExpr} ${pairs.map(([u, k]) => `WHEN ${Number(u)} THEN JSON_VALUE(${s}.unit_wise_production_smv, '$.${k}')`).join(' ')} END + 0, 0), NULLIF(${s}.stl_smv, 0), NULLIF(${s}.production_smv, 0), 0)`;
+// mr_order_entry order (alias oe) / os_orders order (alias o, its OS unit mapped to the planning unit)
+const MR_SMV_SQL = smvSql('COALESCE(oe.prod_unit, oe.unit_id)', Object.entries(UNIT_SMV_KEY));
+const OS_SMV_SQL = smvSql('o.os_unit_id', Object.entries(OS_UNIT_MAP).filter(([, u]) => UNIT_SMV_KEY[u]).map(([o, u]) => [o, UNIT_SMV_KEY[u]]));
 // Delivery cut-off: orders (projection AND confirm, every unit) whose
 // delivery is BEFORE this date are out of the plan — not in the Orders
 // list, not in the unplanned pool, not synced, and their bars leave every
@@ -2476,7 +2486,7 @@ const ERP_QUERY = (cutoff, mrLoserIds = []) => [`
         s.stl_no                                          AS style_no,
         po.po_qty                                         AS order_quantity,
         po.po_qty                                         AS remaining_quantity,
-        COALESCE(NULLIF(s.stl_smv, 0), NULLIF(s.production_smv, 0), 0)         AS smv,
+        ${MR_SMV_SQL} AS smv,
         pt.prd_type_name                                  AS product_category,
         COALESCE(po.po_ex_fty, oe.order_delivery_date)   AS shipment_date,
         CASE WHEN oe.pcd >= '2020-01-01' THEN oe.pcd ELSE NULL END AS pcd,
@@ -3954,7 +3964,7 @@ app.get(`${BASE}/projected-orders`, async (req, res) => {
                     COALESCE(NULLIF(o.product_type, ''), pt.prd_type_name, s.stl_type) AS product_category,
                     o.order_qty                                            AS order_qty,
                     o.odd                                                  AS shipment_date,
-                    COALESCE(NULLIF(s.stl_smv, 0), NULLIF(s.production_smv, 0), 0)               AS smv,
+                    ${OS_SMV_SQL} AS smv,
                     oe.unit_id, o.os_unit_id AS prod_unit,
                     COALESCE(o.pcd, oe.pcd)                                AS source_pcd,
                     o.mr_order_code, o.mr_order_id,
@@ -4019,7 +4029,7 @@ app.get(`${BASE}/projected-orders`, async (req, res) => {
                 COALESCE(pt.prd_type_name, s.stl_type)                 AS product_category,
                 COALESCE(NULLIF(oe.order_qty, 0), NULLIF(SUM(po.po_qty), 0), 0) AS order_qty,
                 COALESCE(MIN(po.po_ex_fty), oe.order_delivery_date)    AS shipment_date,
-                COALESCE(NULLIF(s.stl_smv, 0), NULLIF(s.production_smv, 0), 0)               AS smv,
+                ${MR_SMV_SQL} AS smv,
                 oe.unit_id, oe.prod_unit,
                 oe.pcd                                                  AS source_pcd,
                 oe.order_type
@@ -4035,7 +4045,7 @@ app.get(`${BASE}/projected-orders`, async (req, res) => {
               ${puf}
             GROUP BY oe.order_id, oe.order_code, oe.order_status, b.b_name, s.stl_no,
                      pt.prd_type_name, s.stl_type, oe.unit_id, oe.prod_unit, oe.order_qty,
-                     oe.order_delivery_date, s.production_smv, s.stl_smv, oe.pcd, oe.order_type
+                     oe.order_delivery_date, s.production_smv, s.stl_smv, s.unit_wise_production_smv, oe.pcd, oe.order_type
             HAVING COALESCE(MIN(po.po_ex_fty), oe.order_delivery_date) >= ?
         `, [...pbp, cutoff]);
 
@@ -4200,7 +4210,7 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
                     o.mr_order_code                                        AS erp_order_code,
                     COALESCE(NULLIF(s.stl_no, ''), o.mr_style)             AS erp_style,
                     b.b_name                                               AS erp_buyer_name,
-                    COALESCE(NULLIF(s.stl_smv, 0), NULLIF(s.production_smv, 0), 0)               AS smv,
+                    ${OS_SMV_SQL} AS smv,
                     oe.unit_id,
                     o.os_unit_id                                           AS prod_unit,
                     COALESCE(o.pcd, oe.pcd)                                AS source_pcd,
@@ -4238,7 +4248,7 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
                 NULL                                                       AS color,
                 COALESCE(MIN(po.po_ex_fty), oe.order_delivery_date)       AS shipment_date,
                 oe.order_delivery_date                                     AS order_delivery_date,
-                COALESCE(NULLIF(s.stl_smv, 0), NULLIF(s.production_smv, 0), 0)                  AS smv,
+                ${MR_SMV_SQL} AS smv,
                 oe.unit_id,
                 oe.prod_unit,
                 oe.pcd                                                     AS source_pcd,
@@ -4256,7 +4266,7 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
               ${puf}
             GROUP BY oe.order_id, oe.order_code, b.b_name, s.stl_no,
                      pt.prd_type_name, s.stl_type, oe.unit_id, oe.prod_unit, oe.order_qty,
-                     oe.order_delivery_date, s.production_smv, s.stl_smv, oe.pcd
+                     oe.order_delivery_date, s.production_smv, s.stl_smv, s.unit_wise_production_smv, oe.pcd
             HAVING COALESCE(MIN(po.po_ex_fty), oe.order_delivery_date) >= ?
             ORDER BY shipment_date, order_code
         `, [...pbp, cutoff]);
@@ -5111,7 +5121,7 @@ async function runAutoSync() {
                 o.style                                             AS style_no,
                 q.qty                                               AS order_quantity,
                 q.qty_src, q.size_count,
-                COALESCE(NULLIF(s.stl_smv, 0), NULLIF(s.production_smv, 0), 0)            AS smv,
+                ${OS_SMV_SQL} AS smv,
                 COALESCE(NULLIF(o.product_type, ''), pt.prd_type_name, s.stl_type) AS product_category,
                 COALESCE(oc.delivery_date, po.po_ex_fty, o.odd)     AS shipment_date,
                 CASE WHEN o.pcd >= '2020-01-01' THEN o.pcd ELSE NULL END AS pcd,
@@ -5232,7 +5242,7 @@ async function runAutoSync() {
                    oe.order_qty                                       AS order_quantity,
                    oe.order_delivery_date                             AS shipment_date,
                    CASE WHEN oe.pcd >= '2020-01-01' THEN oe.pcd ELSE NULL END AS pcd,
-                   COALESCE(NULLIF(s.stl_smv, 0), NULLIF(s.production_smv, 0), 0)          AS smv,
+                   ${MR_SMV_SQL} AS smv,
                    oe.unit_id, oe.prod_unit
             FROM \`${ERP_DB}\`.mr_order_entry oe
             JOIN \`${ERP_DB}\`.mr_buyer b ON b.b_id = oe.mr_buyer_b_id
@@ -5257,7 +5267,7 @@ async function runAutoSync() {
                    o.order_qty                                         AS order_quantity,
                    o.odd                                               AS shipment_date,
                    CASE WHEN o.pcd >= '2020-01-01' THEN o.pcd ELSE NULL END AS pcd,
-                   COALESCE(NULLIF(s.stl_smv, 0), NULLIF(s.production_smv, 0), 0)            AS smv,
+                   ${OS_SMV_SQL} AS smv,
                    oe.unit_id, o.os_unit_id                            AS prod_unit
             FROM \`${OS_DB}\`.os_orders o
             LEFT JOIN \`${ERP_DB}\`.mr_order_entry oe
