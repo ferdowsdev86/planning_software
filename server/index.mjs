@@ -2362,10 +2362,12 @@ const osUnitsForProdUnit = pu => OS_UNIT_IDS.filter(id => OS_UNIT_MAP[id] === Nu
 // SEWING SMV OF AN ORDER (planner, 2026-12-29): the ERP keeps one production
 // SMV per unit in mr_style.unit_wise_production_smv — JSON {"mbm","ceil","aql"}.
 // The order takes the figure of the unit that PRODUCES it; a unit without a
-// figure (0 / no JSON) falls back to the style SMV, then the production SMV,
-// as before.
+// figure (0 / no JSON) takes the style's PRODUCTION SMV, and only then the
+// style SMV (planner, 2026-12-30: style 00AFB, production SMV 30.06 entered
+// for MBM only — its CEIL orders read the style SMV 37).
 const UNIT_SMV_KEY = { 1 : 'mbm', 2 : 'ceil', 3 : 'aql' };
-const smvSql = (unitExpr, pairs, s = 's') => `COALESCE(NULLIF(CASE ${unitExpr} ${pairs.map(([u, k]) => `WHEN ${Number(u)} THEN JSON_VALUE(${s}.unit_wise_production_smv, '$.${k}')`).join(' ')} END + 0, 0), NULLIF(${s}.stl_smv, 0), NULLIF(${s}.production_smv, 0), 0)`;
+// (ROUND: the two style columns are FLOAT — 30.06 would read 30.0599994659…)
+const smvSql = (unitExpr, pairs, s = 's') => `ROUND(COALESCE(NULLIF(CASE ${unitExpr} ${pairs.map(([u, k]) => `WHEN ${Number(u)} THEN JSON_VALUE(${s}.unit_wise_production_smv, '$.${k}')`).join(' ')} END + 0, 0), NULLIF(${s}.production_smv, 0), NULLIF(${s}.stl_smv, 0), 0), 4)`;
 // mr_order_entry order (alias oe) / os_orders order (alias o, its OS unit mapped to the planning unit)
 const MR_SMV_SQL = smvSql('COALESCE(oe.prod_unit, oe.unit_id)', Object.entries(UNIT_SMV_KEY));
 const OS_SMV_SQL = smvSql('o.os_unit_id', Object.entries(OS_UNIT_MAP).filter(([, u]) => UNIT_SMV_KEY[u]).map(([o, u]) => [o, UNIT_SMV_KEY[u]]));
@@ -4353,7 +4355,10 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
                 po.po_number,
                 po.color,
                 po.shipment_date,
-                po.smv,
+                /* the ERP style's SMV as it stands NOW (planner, 2026-12-30: "not one
+                   mismatch in the list") — the stored figure follows only with the
+                   sync, and never for an order the sync no longer reads (completed) */
+                COALESCE(NULLIF(${MR_SMV_SQL}, 0), po.smv)                 AS smv,
                 po.pcd                                                     AS source_pcd,
                 po.unit_id,
                 po.planning_status                                         AS raw_status,
@@ -4367,6 +4372,8 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
                 pr.default_efficiency
             FROM planning_orders po
             LEFT JOIN \`${ERP_DB}\`.mr_purchase_order epo ON epo.po_id = po.erp_po_id
+            LEFT JOIN \`${ERP_DB}\`.mr_order_entry oe ON oe.order_id = epo.mr_order_entry_order_id AND oe.order_code = po.order_code
+            LEFT JOIN \`${ERP_DB}\`.mr_style s ON s.stl_id = oe.mr_style_stl_id
             LEFT JOIN planning_events pe ON pe.planning_order_id = po.id AND pe.event_status != 'cancelled'
             LEFT JOIN planning_assignments pa ON pa.event_id = pe.id AND pa.is_primary = 1
             LEFT JOIN planning_resources pr ON pr.id = pa.resource_id
@@ -4375,6 +4382,13 @@ app.get(`${BASE}/all-orders`, async (req, res) => {
               AND po.planning_status != 'cancelled'
             ORDER BY po.order_code, po.color, po.shipment_date
         `, [cutoff]);
+        // one order, one SMV: a PO row reads the figure of its order's own row
+        // above (the ERP as it stands now — also for a GSL order, and for a PO
+        // the ERP has since re-created under another id)
+        {
+            const smvOf = new Map(projRows.filter(r => Number(r.smv) > 0).map(r => [r.order_code, Number(r.smv)]));
+            for (const r of confRows) if (smvOf.has(r.order_code)) r.smv = smvOf.get(r.order_code);
+        }
 
         // Consolidated bars carry their member PO row ids in notes.idList — a row
         // with no anchored event is still planned when another row's event lists it
