@@ -10,7 +10,7 @@ import {
 } from './AppConfig.js';
 import { plan as sopPlan } from './sopTimeline.mjs';
 import {
-    UNPLANNED_INIT, LINES, LINE_BY_ID, calendarState, hmToHours, hoursToHm, ymdOf, dayHoursOf, dayCfgOf, dayCapacityFactor, buildManpowerRanges,
+    UNPLANNED_INIT, LINES, LINE_BY_ID, calendarState, hmToHours, hoursToHm, ymdOf, dayHoursOf, dayCfgOf, axisHours, dayCapacityFactor, buildManpowerRanges,
     buildOffDayRanges, nextWorkingDay, addWorkDays, endOfWork, startOfWorkDay, endOfWorkDay, workEndOfDay, startOfNextWorkDay,
     elapsedDays, isOffDay, calcRisk, fmtQty, fmtDate, fmtDateDdMonRr,
     addCalDays, randSmv, orderColor, mbmOrderNo, orderTypeOf, orderFamilyKey, VIEW_START, VIEW_END,
@@ -18349,18 +18349,18 @@ function applyCalendarToBoard({ pack = true, reflow = true } = {}) {
     // applyFactoryCalendarIntervals)
     applyFactoryCalendarIntervals(s);
 
-    // Visible day window on the axis = calendar start → the LONGEST working
-    // day anywhere in the plan (weekly hours, changed-hours dates, a line's
-    // own hours) — no overtime slot: an empty slot after every bar's day end
-    // showed as a hatch gap between consecutive bars
-    const workCfgs = Object.values(calendarState.days).filter(c => hmToHours(c.hours) > 0);
-    if (workCfgs.length) {
-        const fromHour = Math.floor(Math.min(...workCfgs.map(c => hmToHours(c.start))));
-        let maxHours = Math.max(...workCfgs.map(c => hmToHours(c.hours)));
-        for (const v of Object.values(calendarState.overrides || {})) maxHours = Math.max(maxHours, Number(v) || 0);
-        for (const m of Object.values(calendarState.lineOverrides || {})) for (const v of Object.values(m || {})) maxHours = Math.max(maxHours, Number(v) || 0);
-        for (const r of s.resourceStore?.records || []) if (r.data?.lineRow && Number(r.data.hours) > maxHours) maxHours = Number(r.data.hours);
-        const toHour = Math.ceil(fromHour + maxHours);
+    // Visible day window on the axis = THE DAY'S WORK WINDOW (planningData.js,
+    // planner 2026-12-30): calendar start → the longest window the UNIT still
+    // has in the plan (weekly hours, the unit's changed-hours dates of the
+    // last week and later). It used to reach the longest day ANYWHERE in the
+    // calendar — a line's own 13-hour dates of October (which never lengthen
+    // the window: a line's hours change what it makes per hour) kept two hours
+    // on the board for every CEIL day in which nothing is made.
+    const axFrom = new Date();
+    axFrom.setDate(axFrom.getDate() - 7);
+    const ax = axisHours(axFrom);
+    if (ax) {
+        const { fromHour, toHour } = ax;
         // toHour never 24 (planner, 2026-11-24, MBM board: months of the axis were
         // squeezed to ~1 px a day, "1111" / "222" in the header, a solid maroon
         // block): a 22-hour changed-hours date in the MBM calendar made
