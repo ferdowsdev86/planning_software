@@ -248,6 +248,32 @@ export function clampIntoLineWorkWindow(date, lineId) {
     return startOfWorkDay(nextLineWorkingDay(t, lineId));
 }
 
+// WHERE A DROPPED STRIP MAY START (planner, 2026-12-30: "a strip put near the
+// end of a day jumps to the next day, mostly inside the last hour — I must be
+// able to place it with 10 or 5 minutes of the day left, and the plan has to
+// show what that bit of the day makes"). The board's day column is as wide as
+// the LONGEST working day anywhere on the board (8–21 when one date has 13
+// hours), so on a shorter day the end of the column lies after that day's
+// working window: a drop there was sent to the next working day (a date with
+// changed hours), or stood after the day's end with no output that day (the
+// overtime slot of a normal day). A drop on a working day now ALWAYS stays in
+// that day: past the day's end it takes the day's last slot — DAY_TAIL_MIN
+// minutes before the end — and the schedule prices exactly those minutes
+// (simulateStrip: part-day window, learning-curve stage by the hour).
+// Off days (unit or line) still go to the next working day's first hour.
+export const DAY_TAIL_MIN = 5;
+export function clampDropIntoDay(date, lineId = null) {
+    const t = new Date(date);
+    if (Number.isNaN(t.getTime())) return t;
+    if (isOffDay(t) || (lineId && isLineOffDay(t, lineId))) {
+        return lineId ? clampIntoLineWorkWindow(t, lineId) : clampIntoWorkWindow(t);
+    }
+    const ws = startOfWorkDay(t);
+    if (t < ws) return ws;
+    const last = new Date(Math.max(ws.getTime(), workEndOfDay(t).getTime() - DAY_TAIL_MIN * 60000));
+    return t > last ? last : t;
+}
+
 // End of a day's working window: start + working hours + overtime
 // (08:00 + 10:00 + 02:00 -> 20:00; with 03:00 OT -> 21:00)
 export function endOfWorkDay(date) {
