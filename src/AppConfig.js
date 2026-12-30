@@ -356,6 +356,9 @@ export function simulateStrip(scheduler, raw, lineId, start, limitEnd = null) {
             }
         }
         const ws0  = startOfWorkDay(d), we0 = workEndOfDay(d);
+        // a start at / past the end of its day's window is a start on the next
+        // working day: the strip is not on that day at all (no "0 pcs" day)
+        if (!off && !days.length && t0.getTime() >= we0.getTime()) { d.setDate(d.getDate() + 1); continue; }
         const span = Math.max(60000, we0 - ws0);
         const ws   = Math.max(ws0.getTime(), t0.getTime());
         const we   = lim ? Math.min(we0.getTime(), lim.getTime()) : we0.getTime();
@@ -1205,7 +1208,8 @@ export function pullFlushFollowers(scheduler, lineId, shrunk, oldEnd) {
         const raw = ev.data.raw;
         if (lockedBar(ev) || raw.status === 'completed' || raw.manualGap) break;
         // was it flush against the previous bar's old end? (20 min tolerance)
-        if (Math.abs(ev.startDate.getTime() - nextStartAfter(prevOldEnd).getTime()) > MANUAL_GAP_MS) break;
+        // (a strip saved at the very end of a day stands where the next day begins)
+        if (Math.abs(clampIntoWorkWindow(new Date(ev.startDate)).getTime() - nextStartAfter(prevOldEnd).getTime()) > MANUAL_GAP_MS) break;
         let ns = nextStartAfter(prevNewEnd);
         if (isLineOffDay(ns, lineId)) ns = startOfWorkDay(nextLineWorkingDay(ns, lineId));
         // HARD floor: no bar is pulled forward to before its earliest sewing

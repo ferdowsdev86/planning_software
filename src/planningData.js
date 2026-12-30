@@ -248,19 +248,23 @@ export function clampIntoLineWorkWindow(date, lineId) {
     return startOfWorkDay(nextLineWorkingDay(t, lineId));
 }
 
-// End of a day's working window: start + working hours + overtime
-// (08:00 + 10:00 + 02:00 -> 20:00; with 03:00 OT -> 21:00)
-export function endOfWorkDay(date) {
-    const d    = new Date(date);
-    const cfg  = dayCfgOf(d);
-    const mins = Math.round((hmToHours(cfg.start || '08:00') +
-                             hmToHours(cfg.hours || '10:00') +
-                             hmToHours(cfg.ot || '00:00')) * 60);
-    d.setHours(Math.floor(mins / 60), mins % 60, 0, 0);
-    return d;
-}
-
-// Paid shift end (10h) — leftover capacity for the next order sits after this
+// ---------------------------------------------------------------------------
+// THE DAY'S WORK WINDOW (planner, 2026-12-30, 27SPJCP023 on CEIL Line 13: the
+// strip stood in the last hour of the 29th and that day's plan read 0 —
+// "whatever hours a day is planned for, ALL of them are production hours,
+// learning curve included; fewer hours = less capacity, more = more").
+// A date's window = the calendar's start + the hours the UNIT works that date
+// (weekly pattern, or the date's changed hours). Production is made inside
+// it and nowhere else — and nothing may START outside it either. Two things
+// broke that: the start clamp went on to start + hours + OVERTIME (an 11-hour
+// CEIL day let a strip start until 21:00, two hours in which the model makes
+// nothing), and the axis reached the longest day anywhere in the calendar
+// (a line's 13-hour dates of October kept those two dead hours on the board
+// for every day). Now the overtime figure opens no time: both ends are this
+// one moment, and the axis ends with the longest window still in the plan
+// (axisHours). A line's own longer / shorter day is inside the same window:
+// it makes more / less per hour (dayCapacityFactor).
+// ---------------------------------------------------------------------------
 export function workEndOfDay(date) {
     const d   = new Date(date);
     const cfg = dayCfgOf(d);
@@ -268,6 +272,26 @@ export function workEndOfDay(date) {
                              hmToHours(cfg.hours || '10:00')) * 60);
     d.setHours(Math.floor(mins / 60), mins % 60, 0, 0);
     return d;
+}
+// (kept as its own name for the callers that mean "the last moment of the day")
+export function endOfWorkDay(date) {
+    return workEndOfDay(date);
+}
+
+// The hours of the day the board's axis shows: the calendar's first hour →
+// the end of the LONGEST window of the unit from `from` on (weekly pattern and
+// the unit's changed-hours dates; dates before `from` are history and a line's
+// own hours never lengthen the window). → { fromHour, toHour } | null
+export function axisHours(from = null) {
+    const cfgs = Object.values(calendarState.days).filter(c => hmToHours(c?.hours) > 0);
+    if (!cfgs.length) return null;
+    const startH = Math.min(...cfgs.map(c => hmToHours(c.start || '08:00')));
+    let hours = Math.max(...cfgs.map(c => hmToHours(c.hours)));
+    const lo = from ? ymdOf(new Date(from)) : '';
+    for (const [ymd, v] of Object.entries(calendarState.overrides || {})) {
+        if (ymd >= lo && Number(v) > hours) hours = Number(v);
+    }
+    return { fromHour : Math.floor(startH), toHour : Math.ceil(startH + hours - 1e-9) };
 }
 
 export function startOfNextWorkDay(date) {
