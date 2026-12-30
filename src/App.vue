@@ -18,7 +18,7 @@ import {
     computeLineUtil, formulaWorkingDays, isLateVsDelivery, planQtyOf, buyerDefaultEff,
     isLateVsTarget, earliestSewStart, sewTargetDay, SEW_START_AFTER_PCD_DAYS, SEW_END_BEFORE_DELIVERY_DAYS, workingMinutesBetween
 } from './planningData.js';
-import { deliveryMonthColor, lineOverrideOf, isLineOffDay, clampIntoLineWorkWindow, productTypeFor, erpOrderInfo, orderTwinOf, barBuyerOf, barOrderNo, barStyleOf, WORK_SNAP_MIN, planLeftOf } from './planningData.js';
+import { deliveryMonthColor, lineOverrideOf, isLineOffDay, clampIntoLineWorkWindow, clampDropIntoDay, productTypeFor, erpOrderInfo, orderTwinOf, barBuyerOf, barOrderNo, barStyleOf, WORK_SNAP_MIN, planLeftOf } from './planningData.js';
 import { AP_LOCK_DAYS, AP_LOCK_CHOICES, AP_HOLD_SPACE, AP_GROUP_DELIVERY_WINDOW_DAYS, joinsDeliveryGroup, lockWindow, lockHoldReason, overlapsLock, holdReason, remainingToPlan, attributeErpOutput, erpOutputAhead } from './autoPlanRules.mjs';
 import { planAutoV2, AP2_NO_SPACE, scheduleMetrics } from './autoPlanV2.mjs';
 import { boardProduction, lastWorkingDayBefore } from './prodDayRules.mjs';
@@ -16436,8 +16436,11 @@ function pointerDateOnTimeline(s, clientX, rounding = null) {
 // Mirrors the first stage of computeInsertStart, so the ghost sits exactly
 // where the bar will land: any hour inside the working window is honoured,
 // only off days and the closed night window are pulled forward
-function clampToWorkWindow(date) {
-    return clampIntoWorkWindow(date);
+// A drop on a working day stays in that day (planner, 2026-12-30): past the
+// day's working window — the end of the day column on a day shorter than the
+// board's longest one — it takes the day's last slot (clampDropIntoDay)
+function clampToWorkWindow(date, lineId = null) {
+    return clampDropIntoDay(date, lineId);
 }
 
 // A pixel is roughly ten minutes on the day axis — quarter-hour steps keep the
@@ -16451,8 +16454,8 @@ function snapToStep(date) {
     return new Date(Math.round(d.getTime() / step) * step);
 }
 
-function previewSpanAtPointer(date, dur) {
-    const start = clampToWorkWindow(snapToStep(date));
+function previewSpanAtPointer(date, dur, lineId = null) {
+    const start = clampToWorkWindow(snapToStep(date), lineId);
     return { start, end : endOfWork(start, dur) };
 }
 
@@ -16576,7 +16579,7 @@ function computeCarryPreview(s, rec, clientX, clientY) {
     if (!pointerAt) return floatingCarrySnap(clientX, clientY);
 
     const lineId = res.id;
-    const { start } = previewSpanAtPointer(pointerAt, raw.dur || 1);
+    const { start } = previewSpanAtPointer(pointerAt, raw.dur || 1, lineId);
     // size the ghost by THIS line at THIS point — never larger than the
     // space the bar will really take when it is planned there
     const dur = carryDurOnLine(s, raw, lineId, start);
@@ -17884,7 +17887,7 @@ function requestPlace(clientX, clientY, hint = {}, { force = false } = {}) {
         toast('Click on a sewing line in the timeline to place the bar', 'warn');
         return;
     }
-    placeCarried(clampToWorkWindow(raw), resource)
+    placeCarried(clampToWorkWindow(raw, resource.id), resource)
         .catch(err => {
             // a placement that throws must not leave the bar hanging on the
             // pointer (its ghost over the board, every click "placing" again)
