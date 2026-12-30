@@ -26840,6 +26840,9 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
 }
 
 /* keep percent bar subtle under the text */
+/* no double-arrow cursor on the board (planner, 2026-12-30): strips are not
+   resized or their progress dragged by hand — the handle stays away */
+.mb-fr-vscroll-on .b-timeline-sub-grid .b-task-percent-bar-handle { display : none !important; }
 .b-sch-event .b-task-percent-bar {
     opacity : 0.25;
 }
