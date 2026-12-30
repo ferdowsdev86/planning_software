@@ -37,7 +37,7 @@ import { orderLineRows, lineDayRows, prodBaseRef, lineDayView } from './orderLin
 import { groupOffBoard, poolOffBoard, capToList, spillDone } from './findOffBoard.mjs';
 import { splitLimits, splitAnswer } from './splitDialog.mjs';
 import { stripDaySah, lineDaySah, dailySahMatrix, sahCell, sahTotal } from './dailySah.mjs';
-import { effPct as dpEffPct, lineEffDays, colSum as dpColSum } from './planEffService.mjs';
+import { effPct as dpEffPct, lineEffDays, colSum as dpColSum, planGroupRows, occPct } from './planEffService.mjs';
 import { sameBarState, editedSince, keepEditsPending } from './savePending.mjs';
 import { savedStripId, splitUnsavedEntries, isSessionStripId } from './stripRef.mjs';
 import { stripColours } from './stripColours.mjs';
@@ -12628,16 +12628,6 @@ const dpSummary = computed(() => {
     // Plan Efficiency = SAH ÷ man hours of the planned line-days (planEffService.mjs)
     const sahR    = rows.reduce((a, r) => a + (r.sahR || 0), 0);
     const mhR     = rows.reduce((a, r) => a + (r.mhR || 0), 0);
-    const buyers  = new Map();
-    for (const r of rows) {
-        const k = r.buyer || '—';
-        if (!buyers.has(k)) buyers.set(k, { qty : 0, sah : 0, sahR : 0, mhR : 0 });
-        const b = buyers.get(k);
-        b.qty += r.planQty;
-        b.sahR += r.sahR || 0;
-        b.mhR  += r.mhR || 0;
-        b.sah += r.planQty * (Number(r.smv) || 0) / 60;
-    }
     // Working days = the board calendar's working days in the report range
     // (unit off days and holidays excluded); working hours = the hours the
     // board actually plans with on those days — the unit calendar, the
@@ -12689,8 +12679,12 @@ const dpSummary = computed(() => {
         lines    : lineGroups.length,
         manpower : lineGroups.reduce((a, g) => a + g.totals.manpower, 0),
         cm       : lineGroups.reduce((a, g) => a + g.totals.totalCm, 0),
-        // Avg Eff = the buyer's SAH ÷ its share of the man hours (as Plan Efficiency above)
-        buyers   : [...buyers.entries()].map(([buyer, b]) => ({ buyer, qty : b.qty, sah : Math.round(b.sah), eff : dpEffPct(b.sahR, b.mhR) })).sort((a, b) => b.qty - a.qty),
+        // Buyer wise / Product wise plan qty: the same strips, the same sums,
+        // only the key differs (planGroupRows) — Avg Eff = the group's SAH ÷
+        // its share of the man hours (as Plan Efficiency above). The product
+        // is the strip's Item Name of the report (5 PKT, Shorts …)
+        buyers   : planGroupRows(rows, r => r.buyer),
+        products : planGroupRows(rows, r => r.itemName),
         floors   : floorRows
     };
 });
@@ -12748,20 +12742,12 @@ const dpLoadCap = computed(() => {
     // Occupied % of a buyer (planner, 2026-12-20: "how many % of the total man
     // hours is planned for which buyer's orders") = the buyer's Load SAH ÷
     // Capacity SAH — the buyers add up to Load %. A strip's load is its share
-    // of the man hours of the line-days it is planned on (r.mhR)
-    let loadSah = 0;
-    const buyerLoad = {};
-    for (const r of rows) {
-        const h = Number(r.mhR) || 0;
-        loadSah += h;
-        const k = r.buyer || '—';
-        buyerLoad[k] = (buyerLoad[k] || 0) + h;
-    }
+    // of the man hours of the line-days it is planned on (r.mhR) — summed per
+    // buyer / product in dpSummary (planGroupRows → load), ÷ cap in dpOccLabel
+    const loadSah = rows.reduce((a, r) => a + (Number(r.mhR) || 0), 0);
     const loadPct = capSah > 0 ? loadSah / capSah * 100 : 0;
-    const occ = {};
-    for (const [k, h] of Object.entries(buyerLoad)) occ[k] = capSah > 0 ? Math.round(h / capSah * 1000) / 10 : null;
     return {
-        occ, occTotal : capSah > 0 ? Math.round(loadPct * 10) / 10 : null,
+        cap : capSah, occTotal : occPct(loadSah, capSah),
         unit : dpUnitName.value, to : fmtDdMmYy(to), ftyEff : Math.round(ftyEff * 100) / 100,
         workDays, avgHours : lineDays ? Math.round(lineHours / lineDays * 100) / 100 : 0,
         capSah : Math.round(capSah), loadSah : Math.round(loadSah), loadPct : Math.round(loadPct),
@@ -12770,10 +12756,11 @@ const dpLoadCap = computed(() => {
     };
 });
 
-// Buyer wise plan qty: Occupied % as text ('—' where the capacity is not known — all units)
-function dpOccLabel(buyer) {
+// Buyer wise / Product wise plan qty: Occupied % of a row (null = the Total
+// row) as text ('—' where the capacity is not known — all units)
+function dpOccLabel(row) {
     const lc = dpLoadCap.value;
-    const v = !lc ? null : buyer == null ? lc.occTotal : lc.occ[buyer];
+    const v = !lc ? null : row == null ? lc.occTotal : occPct(row.load, lc.cap);
     return v == null ? '—' : `${v.toFixed(1)}%`;
 }
 
@@ -13489,11 +13476,14 @@ function dpBuildSummaryHtml() {
 <tr><td>Man power</td><td style="text-align:right">${fmtQty(s.manpower)}</td></tr>
 <tr><td>CM Plan (Pre-costing)</td><td style="text-align:right">$ ${fmtQty(Math.round(s.cm))}</td></tr>
 </tbody></table>`;
-    const buyers = `<table border="1" cellspacing="0" cellpadding="3">
-<thead><tr><th colspan="5">BUYER WISE PLAN QTY</th></tr><tr><th>Buyer</th><th>Plan Qty</th><th>Plan SAH</th><th>Avg Eff %</th><th>Occupied %</th></tr></thead><tbody>
-${s.buyers.map(b => `<tr><td>${dpEsc(b.buyer)}</td><td style="text-align:right">${fmtQty(b.qty)}</td><td style="text-align:right">${fmtQty(b.sah)}</td><td style="text-align:right">${b.eff}%</td><td style="text-align:right">${dpOccLabel(b.buyer)}</td></tr>`).join('')}
+    // Buyer wise and Product wise plan qty: one table shape, two keys
+    const wise = (title, head, rows) => `<table border="1" cellspacing="0" cellpadding="3">
+<thead><tr><th colspan="5">${title}</th></tr><tr><th>${head}</th><th>Plan Qty</th><th>Plan SAH</th><th>Avg Eff %</th><th>Occupied %</th></tr></thead><tbody>
+${rows.map(b => `<tr><td>${dpEsc(b.key)}</td><td style="text-align:right">${fmtQty(b.qty)}</td><td style="text-align:right">${fmtQty(b.sah)}</td><td style="text-align:right">${b.eff}%</td><td style="text-align:right">${dpOccLabel(b)}</td></tr>`).join('')}
 <tr class="dp-grand"><td>Total</td><td style="text-align:right">${fmtQty(s.planQty)}</td><td style="text-align:right">${fmtQty(s.sah)}</td><td style="text-align:right">${s.eff}%</td><td style="text-align:right">${dpOccLabel(null)}</td></tr>
 </tbody></table>`;
+    const buyers = wise('BUYER WISE PLAN QTY', 'Buyer', s.buyers);
+    const products = wise('PRODUCT WISE PLAN QTY', 'Product', s.products);
     const fl = s.floors;
     const frow = (label, fn) =>
         `<tr><td style="font-weight:bold">${label}</td>${fl.map(f => `<td style="text-align:right">${fn(f)}</td>`).join('')}<td style="text-align:right"><b>${fn(null)}</b></td></tr>`;
@@ -13521,7 +13511,7 @@ ${frow('CM Plan (Pre-costing)', f => '$ ' + fmtQty(Math.round(f ? f.cm : s.cm)))
 <tr><td></td><td style="background:#d9d4f7">Average SMV</td><td style="background:#d9d4f7;text-align:right">${lc.avgSmv}</td></tr>
 <tr><td></td><td style="background:#d9d4f7">Plan Efficiency %</td><td style="background:#d9d4f7;text-align:right">${lc.planEff}</td></tr>
 </tbody></table>` : '';
-    return `${kv}<br>${buyers}<br>${loadCap}<br>${floors}`;
+    return `${kv}<br>${buyers}<br>${products}<br>${loadCap}<br>${floors}`;
 }
 
 function dpBuildFloorsHtml() {
@@ -21159,9 +21149,9 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        <tr v-for="b in dpSummary.buyers" :key="b.buyer">
-                                            <td>{{ b.buyer }}</td><td class="od-num">{{ fmtQty(b.qty) }}</td><td class="od-num">{{ fmtQty(b.sah) }}</td>
-                                            <td class="od-num">{{ b.eff }}%</td><td class="od-num">{{ dpOccLabel(b.buyer) }}</td>
+                                        <tr v-for="b in dpSummary.buyers" :key="b.key">
+                                            <td>{{ b.key }}</td><td class="od-num">{{ fmtQty(b.qty) }}</td><td class="od-num">{{ fmtQty(b.sah) }}</td>
+                                            <td class="od-num">{{ b.eff }}%</td><td class="od-num">{{ dpOccLabel(b) }}</td>
                                         </tr>
                                         <tr class="dp-grand"><td>Total</td><td class="od-num">{{ fmtQty(dpSummary.planQty) }}</td><td class="od-num">{{ fmtQty(dpSummary.sah) }}</td><td class="od-num">{{ dpSummary.eff }}%</td><td class="od-num">{{ dpOccLabel(null) }}</td></tr>
                                     </tbody>
@@ -21185,7 +21175,9 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                     </tbody>
                                 </table>
                             </div>
-                            <table v-if="dpSummary.floors.length" class="st-table dp-table dps-floors">
+                            <!-- second row: per-floor block + Product wise plan qty (the Buyer wise table, keyed by product) -->
+                            <div class="dps-wrap">
+                            <table v-if="dpSummary.floors.length" class="st-table dp-table dps-floors" style="flex:0 0 auto">
                                 <thead>
                                     <tr><th></th><th v-for="f in dpSummary.floors" :key="f.floor" class="od-num">{{ f.floor }}</th><th class="od-num">Total</th></tr>
                                 </thead>
@@ -21199,6 +21191,24 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                     <tr><td>CM Plan (Pre-costing)</td><td v-for="f in dpSummary.floors" :key="'c'+f.floor" class="od-num">$ {{ fmtQty(Math.round(f.cm)) }}</td><td class="od-num"><b>$ {{ fmtQty(Math.round(dpSummary.cm)) }}</b></td></tr>
                                 </tbody>
                             </table>
+                                <table class="st-table dp-table dps-buyers" style="flex:0 0 auto">
+                                    <thead>
+                                        <tr><th colspan="5">PRODUCT WISE PLAN QTY</th></tr>
+                                        <tr>
+                                            <th>Product</th><th class="od-num">Plan Qty</th><th class="od-num">Plan SAH</th>
+                                            <th class="od-num" title="The product's SAH ÷ its share of the man hours of the planned line-days">Avg Eff %</th>
+                                            <th class="od-num" title="The product's share of the total man hours of the range: its Load SAH (the man hours of the line-days its orders are planned on) ÷ Capacity SAH — the products add up to Load %">Occupied %</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        <tr v-for="b in dpSummary.products" :key="b.key">
+                                            <td>{{ b.key }}</td><td class="od-num">{{ fmtQty(b.qty) }}</td><td class="od-num">{{ fmtQty(b.sah) }}</td>
+                                            <td class="od-num">{{ b.eff }}%</td><td class="od-num">{{ dpOccLabel(b) }}</td>
+                                        </tr>
+                                        <tr class="dp-grand"><td>Total</td><td class="od-num">{{ fmtQty(dpSummary.planQty) }}</td><td class="od-num">{{ fmtQty(dpSummary.sah) }}</td><td class="od-num">{{ dpSummary.eff }}%</td><td class="od-num">{{ dpOccLabel(null) }}</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
                         </template>
 
                         <!-- Plan Hours view: line × day working-hours matrix -->

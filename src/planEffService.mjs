@@ -64,3 +64,33 @@ export function colSum(map, colKey) {
     for (const [k, v] of Object.entries(map)) if (k.slice(0, 7) === colKey) t += num(v);
     return t;
 }
+
+/**
+ * The report's strips summed by any key (buyer, product …) — one code path for
+ * every "… WISE PLAN QTY" table, so their totals are the report's totals:
+ *   qty  = plan pieces            sah = pieces × SMV ÷ 60 (whole SAH)
+ *   eff  = the group's SAH ÷ its share of the man hours (effPct)
+ *   load = that share of the man hours — Occupied % = load ÷ Capacity SAH
+ * A strip without the key goes to one '—' row. Largest quantity first.
+ * @param {Array<{planQty:number, smv:number, sahR:number, mhR:number}>} rows
+ * @param {(row:object)=>string} keyOf
+ */
+export function planGroupRows(rows, keyOf) {
+    const m = new Map();
+    for (const r of rows || []) {
+        const raw = String(keyOf(r) ?? '').trim();
+        const k = raw && raw !== '_Default' ? raw : '—';
+        if (!m.has(k)) m.set(k, { key : k, qty : 0, sah : 0, sahR : 0, load : 0 });
+        const g = m.get(k);
+        g.qty  += num(r.planQty);
+        g.sah  += num(r.planQty) * num(r.smv) / 60;
+        g.sahR += num(r.sahR);
+        g.load += num(r.mhR);
+    }
+    return [...m.values()]
+        .map(g => ({ key : g.key, qty : g.qty, sah : Math.round(g.sah), eff : effPct(g.sahR, g.load), load : g.load }))
+        .sort((a, b) => b.qty - a.qty);
+}
+
+/** Occupied % (one decimal) = load man hours ÷ Capacity SAH; null when the capacity is not known */
+export const occPct = (load, capSah) => (num(capSah) > 0 ? Math.round(num(load) / num(capSah) * 1000) / 10 : null);
