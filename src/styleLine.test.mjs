@@ -70,3 +70,13 @@ test('OS order bar reads the MAIN order buyer (saved snapshot / server twin), ot
     // an ordinary order keeps its own buyer
     assert.equal(barBuyerOf({ buyer : 'Nautica', mbmOrder : '26SPNAU024', po : 'P2' }), 'Nautica');
 });
+
+// planner, 2026-12-31 (2627G-S132): the strip writes the delivery it has —
+// no week added (order and POs due 24/01/27, the strip read 31/01/27)
+test('a strip writes its own delivery date, projection and confirm alike', async () => {
+    const { barModeLine } = await import('./AppConfig.js').catch(() => ({}));
+    const ship = new Date(2027, 0, 24);
+    assert.equal(+orderDeliveryOf(ship), +ship);
+    assert.equal(orderDeliveryOf(null), null);
+    if (barModeLine) assert.equal(barModeLine({ ship, po : '4500402037', orderType : 'confirm' }, 'delivery'), '24/01/27');
+});

@@ -703,9 +703,13 @@ export function poDeliveryOf(ship) {
     return ship ? new Date(ship) : null;
 }
 
+// The delivery a strip WRITES is the delivery it has (planner, 2026-12-31,
+// 2627G-S132: order and every PO due 24/01/27, the strip read 31/01/27 while
+// its tooltip said 24/01/27). The demo data of the first version showed an
+// "order delivery" a week after the PO's; the ERP has one date, and the
+// colour, the late check and the tooltip always used it.
 export function orderDeliveryOf(ship) {
-    const po = poDeliveryOf(ship);
-    return po ? addCalDays(po, 7) : null;
+    return poDeliveryOf(ship);
 }
 
 // Plan-board bar + tooltip line
