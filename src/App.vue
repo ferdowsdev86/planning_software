@@ -12224,12 +12224,6 @@ function dpEsc(v) {
     return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function dpCmPerPc(po) {
-    let h = 0;
-    for (const c of String(po || '') + ':cm') h = ((h << 5) - h) + c.charCodeAt(0);
-    return Math.round(50 + Math.abs(h) % 180) / 100;
-}
-
 function dpLineCode(res) {
     const m = String(res?.id || '').match(/^l(\d+)$/);
     const unit = res?.data?.unit || res?.unit || 'AQL';
@@ -13212,7 +13206,12 @@ function generateDayPlan({ quiet = false } = {}) {
         const poQty = orderTypeOf(raw.po, raw.orderType) === 'confirm'
             ? qty
             : (Number(raw.orderQty ?? raw.qty) || 0);
-        const cmPc = dpCmPerPc(raw.po);
+        // CM/Pc = the order's CM in the ERP (mr_order_bom_other_costing.cm, the
+        // Orders list's CM column) — the column showed a made-up placeholder
+        // figure until 2026-12-31; an order with no CM there shows none and
+        // adds nothing to Total CM
+        const cmErp = dpErpCmOf(raw);
+        const cmPc  = cmErp > 0 ? cmErp : 0;
         const pType = showType(productTypeFromProfile(raw.po, lid, raw.productType));
         const orderType = orderTypeOf(raw.po, raw.orderType);
         const status = raw.status === 'completed' ? 'Completed'
@@ -13261,8 +13260,8 @@ function generateDayPlan({ quiet = false } = {}) {
             allocQty    : qty,
             cmPc,
             // the order's CM per piece as the ERP holds it (null = none there) —
-            // the Cost-Benefit tab earns on this, never on the cmPc above
-            cmErp       : dpErpCmOf(raw),
+            // the Cost-Benefit tab earns on this
+            cmErp,
             totalCm     : Math.round(qty * cmPc * 100) / 100,
             inputDate   : fmtDdMon(inputAt),
             sewStart    : fmtDdMon(start),
@@ -13388,7 +13387,7 @@ function generateDayPlan({ quiet = false } = {}) {
 function dpCell(row, col) {
     const v = row[col.k];
     if (col.num) {
-        if (col.k === 'cmPc' || col.k === 'totalCm') return Number(v).toFixed(2);
+        if (col.k === 'cmPc' || col.k === 'totalCm') return Number(v) > 0 ? Number(v).toFixed(2) : '—';
         return fmtQty(v);
     }
     return v ?? '—';
