@@ -12608,6 +12608,23 @@ const dpGrand = computed(() => {
     return g;
 });
 
+// INPUT DATE IS AT LEAST 2 WORKING DAYS BEFORE SEW START (planner, 2026-12-31:
+// the report showed the input on the sewing start day itself). The material
+// date of the strip stands when it is earlier still; a later one, or none,
+// gives sew start − 2 working days of the line (off days / holidays skipped).
+const DP_INPUT_LEAD_DAYS = 2;
+function dpInputDate(matReady, start, lineId) {
+    const st = new Date(start);
+    if (Number.isNaN(+st)) return matReady || start;
+    const d = new Date(st.getFullYear(), st.getMonth(), st.getDate());
+    for (let left = DP_INPUT_LEAD_DAYS, guard = 0; left > 0 && guard < 60; guard++) {
+        d.setDate(d.getDate() - 1);
+        if (!isOffDay(d) && !isLineOffDay(d, lineId)) left--;
+    }
+    const mr = matReady ? new Date(matReady) : null;
+    return mr && !Number.isNaN(+mr) && mr < d ? matReady : d;
+}
+
 // ---- Summary & Floor Target views (mirror of the factory Excel reports) ----
 const dpView = ref('report');   // 'report' | 'summary' | 'floors'
 
@@ -13216,6 +13233,7 @@ function generateDayPlan({ quiet = false } = {}) {
             }
         }
 
+        const inputAt = dpInputDate(raw.matReady, start, lid);
         const row = {
             _start      : +start,   // board plan sequence within the line
             unit        : res?.data?.unit || line.unit || currentBoard.value?.unitName || 'AQL',
@@ -13226,7 +13244,7 @@ function generateDayPlan({ quiet = false } = {}) {
             mbm         : barOrderNo(raw) || raw.mbmOrder || mbmOrderNo(raw.po),
             pcd         : raw.pcd ? fmtDdMon(raw.pcd) : '—',
             // the same dates as real dates — the Excel export writes them as date cells
-            _iso        : { pcd : dpIso(raw.pcd), exFty : dpIso(raw.ship), inputDate : dpIso(raw.matReady || start), sewStart : dpIso(start), sewEnd : dpIso(end) },
+            _iso        : { pcd : dpIso(raw.pcd), exFty : dpIso(raw.ship), inputDate : dpIso(inputAt), sewStart : dpIso(start), sewEnd : dpIso(end) },
             groupQty    : dpOrderQtyOf(raw, poQty),
             style       : dpStyleOf(raw) || '—',
             season      : dpSeasonOf(raw),
@@ -13246,7 +13264,7 @@ function generateDayPlan({ quiet = false } = {}) {
             // the Cost-Benefit tab earns on this, never on the cmPc above
             cmErp       : dpErpCmOf(raw),
             totalCm     : Math.round(qty * cmPc * 100) / 100,
-            inputDate   : fmtDdMon(raw.matReady || start),
+            inputDate   : fmtDdMon(inputAt),
             sewStart    : fmtDdMon(start),
             sewEnd      : fmtDdMon(end),
             manpower    : Number(res?.data?.manpower ?? line.manpower) || 0,
