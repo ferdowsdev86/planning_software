@@ -19997,6 +19997,15 @@ function findGoTo(i) {
     s.scrollEventIntoView?.(rec, { animate : true, block : 'center' });
 }
 
+// While a find / search dims the board, the line-hour tints under the strips
+// (light red = fewer hours, ash = more) go too: with every other strip pale
+// they stood out like lit strips (planner, 2026-12-31, Find 27MEJCP004 on
+// CEIL: "only the order's strips are highlighted, nothing else")
+watch([findIds, boardSearch], () => {
+    const on = !!findIds.value || !!String(boardSearch.value || '').trim();
+    try { getInstance()?.element?.classList.toggle('mb-search-on', on); } catch { /* board closed */ }
+}, { flush : 'post' });
+
 function clearFind(keepOpen = true) {
     findResults.value = [];
     findIds.value = null;
@@ -26864,9 +26873,16 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
     z-index      : 5;
 }
 
-.b-sch-event.mb-search-dim {
-    opacity : 0.18;
-    filter  : grayscale(0.45);
+/* Every strip that is NOT a hit is the same pale grey (planner, 2026-12-31,
+   Find 27MEJCP004 on CEIL: the red projection strips kept a pink of their own
+   through the dim and read as highlighted beside the grey ones) — no colour,
+   no outline, no overlay of its own survives the dim */
+.b-sch-event.mb-search-dim,
+.mb-fr-vscroll-on .b-timeline-sub-grid .b-sch-event.mb-search-dim {
+    opacity    : 0.18;
+    filter     : grayscale(1);
+    outline    : none !important;
+    box-shadow : none !important;
 }
 /* the black joint mark (the wrap's ::after) fades with its dimmed bar */
 .b-sch-event-wrap.mb-search-dim.mb-joint-end::after {
@@ -27825,6 +27841,9 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
 }
 .b-sch-resource-time-range.mb-lh-more { background : #dedede !important; }
 .b-sch-resource-time-range.mb-lh-less { background : #ffd9d9 !important; }
+/* a find / search is on: no tint competes with the lit strips */
+.mb-search-on .b-sch-resource-time-range.mb-lh-more,
+.mb-search-on .b-sch-resource-time-range.mb-lh-less { background : transparent !important; }
 .b-sch-resource-time-range.mb-lh-more, .b-sch-resource-time-range.mb-lh-more * { color : #555 !important; font-weight : bold !important; }
 .b-sch-resource-time-range.mb-lh-less, .b-sch-resource-time-range.mb-lh-less * { color : #8c1a1a !important; font-weight : bold !important; }
 .b-sch-resource-time-range.mb-lh-off * { color : #666 !important; }
