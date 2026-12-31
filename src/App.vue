@@ -12636,6 +12636,13 @@ const dpSummary = computed(() => {
     const s = getInstance();
     const from = new Date(dpFrom.value + 'T00:00:00'), to = new Date(dpTo.value + 'T00:00:00');
     let workDays = 0, hrsSum = 0, hrsN = 0;
+    // The per-floor block of the factory Excel (planner, 2026-12-31): Plan Hrs =
+    // the same average, of the floor's own planned line-days; Total Plan
+    // Working Day = the working days on which a line of the floor has a plan
+    // (Total: any line of the report); Plan Layout = the styles that come onto
+    // the floor's lines in the range (changeoversOf — the Cost-Benefit count)
+    const fHrs = new Map(), planDaysAll = new Set();
+    const fHrsOf = k => fHrs.get(k) || fHrs.set(k, { sum : 0, n : 0, days : new Set() }).get(k);
     if (!Number.isNaN(+from) && !Number.isNaN(+to) && from <= to && (+to - +from) < 1830 * 86400000) {
         for (const d = new Date(from); d <= to; d.setDate(d.getDate() + 1)) {
             if (isOffDay(d)) continue;
@@ -12643,7 +12650,11 @@ const dpSummary = computed(() => {
             for (const g of lineGroups) {
                 if (isLineOffDay(d, g.lineId) || !g.totals.planDays?.[dpDayKey(d)]) continue;
                 const h = hmToHours(lineHoursLabel({ id : g.lineId, hours : s?.resourceStore?.getById(g.lineId)?.data?.hours }, d));
-                if (h > 0) { hrsSum += h; hrsN++; }
+                if (!(h > 0)) continue;
+                hrsSum += h; hrsN++;
+                const fh = fHrsOf(g.floor || '—'), dk = dpDayKey(d);
+                fh.sum += h; fh.n++; fh.days.add(dk);
+                planDaysAll.add(dk);
             }
         }
     }
@@ -12651,9 +12662,10 @@ const dpSummary = computed(() => {
     const floors = new Map();
     for (const g of lineGroups) {
         const key = g.floor || '—';
-        if (!floors.has(key)) floors.set(key, { floor : key, planQty : 0, sah : 0, sahR : 0, mhR : 0, manpower : 0, lines : 0, cm : 0 });
+        if (!floors.has(key)) floors.set(key, { floor : key, planQty : 0, sah : 0, sahR : 0, mhR : 0, manpower : 0, lines : 0, cm : 0, layouts : 0 });
         const f = floors.get(key);
         f.lines++;
+        f.layouts  += changeoversOf(g.rows.map(x => ({ start : x._start, style : x.style })), +from, +to + 86399999);
         f.manpower += g.totals.manpower;
         f.cm       += g.totals.totalCm;
         for (const r of g.rows) {
@@ -12667,7 +12679,9 @@ const dpSummary = computed(() => {
         ...f,
         sah    : Math.round(f.sah),
         avgSmv : f.planQty ? Math.round(f.sah * 60 * 100 / f.planQty) / 100 : 0,
-        eff    : dpEffPct(f.sahR, f.mhR)
+        eff    : dpEffPct(f.sahR, f.mhR),
+        planHrs  : fHrs.get(f.floor)?.n ? Math.round(fHrs.get(f.floor).sum * 100 / fHrs.get(f.floor).n) / 100 : 0,
+        planDays : fHrs.get(f.floor)?.days.size || 0
     }));
     return {
         planQty,
@@ -12677,6 +12691,8 @@ const dpSummary = computed(() => {
         workHrs  : hrsN ? Math.round(hrsSum * 100 / hrsN) / 100 : 0,
         days     : dayKeys.size,
         lines    : lineGroups.length,
+        planDays : planDaysAll.size,
+        layouts  : floorRows.reduce((a, f) => a + f.layouts, 0),
         manpower : lineGroups.reduce((a, g) => a + g.totals.manpower, 0),
         cm       : lineGroups.reduce((a, g) => a + g.totals.totalCm, 0),
         // Buyer wise / Product wise plan qty: the same strips, the same sums,
@@ -13485,17 +13501,21 @@ ${rows.map(b => `<tr><td>${dpEsc(b.key)}</td><td style="text-align:right">${fmtQ
     const buyers = wise('BUYER WISE PLAN QTY', 'Buyer', s.buyers);
     const products = wise('PRODUCT WISE PLAN QTY', 'Product', s.products);
     const fl = s.floors;
-    const frow = (label, fn) =>
-        `<tr><td style="font-weight:bold">${label}</td>${fl.map(f => `<td style="text-align:right">${fn(f)}</td>`).join('')}<td style="text-align:right"><b>${fn(null)}</b></td></tr>`;
+    // the factory Excel's rows and colour bands: green floor heads, yellow
+    // totals of Plan Qty / Plan SAH, green Plan Hrs / Plan Layout labels
+    const frow = (label, fn, o = {}) =>
+        `<tr><td style="font-weight:bold;text-align:center${o.lab ? ';background:#92d050' : ''}">${label}</td>${fl.map(f => `<td style="text-align:center;font-weight:bold${o.band ? ';background:#dce1ea' : ''}">${fn(f)}</td>`).join('')}<td style="text-align:center;font-weight:bold${o.tot ? ';background:#ffff00' : o.band ? ';background:#dce1ea' : ''}">${fn(null)}</td></tr>`;
     const floors = fl.length ? `<table border="1" cellspacing="0" cellpadding="3">
-<thead><tr><th></th>${fl.map(f => `<th>${dpEsc(f.floor)}</th>`).join('')}<th>Total</th></tr></thead><tbody>
-${frow('Plan Qty.', f => fmtQty(f ? f.planQty : s.planQty))}
-${frow('Plan SAH', f => fmtQty(f ? f.sah : s.sah))}
+<thead><tr><th></th>${fl.map(f => `<th style="background:#00e600">${dpEsc(f.floor)}</th>`).join('')}<th style="background:#00e600">Total</th></tr></thead><tbody>
+${frow('Plan Qty.', f => fmtQty(f ? f.planQty : s.planQty), { tot : true })}
+${frow('Plan SAH', f => fmtQty(f ? f.sah : s.sah), { tot : true })}
 ${frow('Plan Efficiency', f => (f ? f.eff : s.eff) + '%')}
-${frow('Avg SMV/Floor', f => f ? f.avgSmv : s.avgSmv)}
+${frow('Avg SMV/Floor', f => (f ? f.avgSmv : s.avgSmv).toFixed(2))}
+${frow('Plan Hrs', f => (f ? f.planHrs : s.workHrs).toFixed(2), { lab : true, band : true })}
+${frow('Total Plan Working Day', f => f ? f.planDays : s.planDays, { lab : true })}
 ${frow('Plan Lines', f => f ? f.lines : s.lines)}
-${frow('Manpower', f => fmtQty(f ? f.manpower : s.manpower))}
-${frow('CM Plan (Pre-costing)', f => '$ ' + fmtQty(Math.round(f ? f.cm : s.cm)))}
+${frow('Plan Layout', f => f ? f.layouts : s.layouts, { lab : true })}
+${frow('CM Plan', f => '$ ' + fmtQty(Math.round(f ? f.cm : s.cm)))}
 </tbody></table>` : '';
     const lc = dpLoadCap.value;
     const loadCap = lc ? `<table border="1" cellspacing="0" cellpadding="3">
@@ -21179,16 +21199,18 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             <div class="dps-wrap">
                             <table v-if="dpSummary.floors.length" class="st-table dp-table dps-floors" style="flex:0 0 auto">
                                 <thead>
-                                    <tr><th></th><th v-for="f in dpSummary.floors" :key="f.floor" class="od-num">{{ f.floor }}</th><th class="od-num">Total</th></tr>
+                                    <tr><th></th><th v-for="f in dpSummary.floors" :key="f.floor">{{ f.floor }}</th><th>Total</th></tr>
                                 </thead>
                                 <tbody>
-                                    <tr><td>Plan Qty.</td><td v-for="f in dpSummary.floors" :key="'q'+f.floor" class="od-num">{{ fmtQty(f.planQty) }}</td><td class="od-num"><b>{{ fmtQty(dpSummary.planQty) }}</b></td></tr>
-                                    <tr><td>Plan SAH</td><td v-for="f in dpSummary.floors" :key="'s'+f.floor" class="od-num">{{ fmtQty(f.sah) }}</td><td class="od-num"><b>{{ fmtQty(dpSummary.sah) }}</b></td></tr>
-                                    <tr><td>Plan Efficiency</td><td v-for="f in dpSummary.floors" :key="'e'+f.floor" class="od-num">{{ f.eff }}%</td><td class="od-num">{{ dpSummary.eff }}%</td></tr>
-                                    <tr><td>Avg SMV/Floor</td><td v-for="f in dpSummary.floors" :key="'m'+f.floor" class="od-num">{{ f.avgSmv }}</td><td class="od-num">{{ dpSummary.avgSmv }}</td></tr>
-                                    <tr><td>Plan Lines</td><td v-for="f in dpSummary.floors" :key="'l'+f.floor" class="od-num">{{ f.lines }}</td><td class="od-num">{{ dpSummary.lines }}</td></tr>
-                                    <tr><td>Manpower</td><td v-for="f in dpSummary.floors" :key="'p'+f.floor" class="od-num">{{ fmtQty(f.manpower) }}</td><td class="od-num">{{ fmtQty(dpSummary.manpower) }}</td></tr>
-                                    <tr><td>CM Plan (Pre-costing)</td><td v-for="f in dpSummary.floors" :key="'c'+f.floor" class="od-num">$ {{ fmtQty(Math.round(f.cm)) }}</td><td class="od-num"><b>$ {{ fmtQty(Math.round(dpSummary.cm)) }}</b></td></tr>
+                                    <tr><td>Plan Qty.</td><td v-for="f in dpSummary.floors" :key="'q'+f.floor">{{ fmtQty(f.planQty) }}</td><td class="fl-tot">{{ fmtQty(dpSummary.planQty) }}</td></tr>
+                                    <tr><td>Plan SAH</td><td v-for="f in dpSummary.floors" :key="'s'+f.floor">{{ fmtQty(f.sah) }}</td><td class="fl-tot">{{ fmtQty(dpSummary.sah) }}</td></tr>
+                                    <tr><td>Plan Efficiency</td><td v-for="f in dpSummary.floors" :key="'e'+f.floor">{{ f.eff }}%</td><td>{{ dpSummary.eff }}%</td></tr>
+                                    <tr><td>Avg SMV/Floor</td><td v-for="f in dpSummary.floors" :key="'m'+f.floor">{{ f.avgSmv.toFixed(2) }}</td><td>{{ dpSummary.avgSmv.toFixed(2) }}</td></tr>
+                                    <tr class="fl-band" title="Average plan hours of the floor's lines on the days they have a plan"><td class="fl-lab">Plan Hrs</td><td v-for="f in dpSummary.floors" :key="'h'+f.floor">{{ f.planHrs.toFixed(2) }}</td><td>{{ dpSummary.workHrs.toFixed(2) }}</td></tr>
+                                    <tr title="Working days on which a line of the floor has a plan — Total: any line of the report"><td class="fl-lab">Total Plan Working Day</td><td v-for="f in dpSummary.floors" :key="'d'+f.floor">{{ f.planDays }}</td><td>{{ dpSummary.planDays }}</td></tr>
+                                    <tr><td>Plan Lines</td><td v-for="f in dpSummary.floors" :key="'l'+f.floor">{{ f.lines }}</td><td>{{ dpSummary.lines }}</td></tr>
+                                    <tr title="Styles that come onto the floor's lines in the range (a strip that starts on another style than the one before it on the line)"><td class="fl-lab">Plan Layout</td><td v-for="f in dpSummary.floors" :key="'y'+f.floor">{{ f.layouts }}</td><td>{{ dpSummary.layouts }}</td></tr>
+                                    <tr><td>CM Plan</td><td v-for="f in dpSummary.floors" :key="'c'+f.floor">$ {{ fmtQty(Math.round(f.cm)) }}</td><td>$ {{ fmtQty(Math.round(dpSummary.cm)) }}</td></tr>
                                 </tbody>
                             </table>
                                 <table class="st-table dp-table dps-buyers" style="flex:0 0 auto">
@@ -24521,7 +24543,13 @@ body {
 .dps-loadcap .lc-green { background : #c9f7c5; }
 .dps-loadcap .lc-pink  { background : #ff8fc8; font-weight : 600; }
 .dps-loadcap .lc-lav   { background : #d9d4f7; }
-.dps-floors thead th { background : #a5d6a7; }
+.dps-floors thead th { background : #a5d6a7; text-align : center; }
+/* the factory Excel's per-floor block: centred bold figures, yellow totals of
+   Plan Qty / Plan SAH, green Plan Hrs / Working Day / Layout labels */
+.dp-table.dps-floors tbody tr td { text-align : center; font-weight : 700; }
+.dp-table.dps-floors tbody tr td.fl-tot { background : #ffff00; }
+.dp-table.dps-floors tbody tr td.fl-lab { background : #92d050; }
+.dp-table.dps-floors tbody tr.fl-band td:not(.fl-lab) { background : #dce1ea; }
 .dp-day-click { cursor : pointer; }
 /* Daily SAH tab: the factory sheet's colours — MP green, totals amber, off
    days yellow (selectors outweigh the table's zebra striping) */
