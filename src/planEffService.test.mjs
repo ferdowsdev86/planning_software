@@ -38,3 +38,39 @@ test('effPct and colSum', () => {
     assert.equal(colSum({ '2027-01-02' : 3 }, '2027-01-02'), 3);
     assert.equal(colSum(null, '2027-01'), 0);
 });
+
+// ---- Buyer wise / Product wise plan qty: one grouping, any key ----
+{
+    const { planGroupRows, occPct } = await import('./planEffService.mjs');
+    const rows = [
+        { buyer : 'JCP',  itemName : '5 PKT',  planQty : 1000, smv : 24, sahR : 400, mhR : 500 },
+        { buyer : 'JCP',  itemName : 'Shorts', planQty :  600, smv : 12, sahR : 120, mhR : 200 },
+        { buyer : 'LEVI', itemName : '5 PKT',  planQty :  500, smv : 30, sahR : 250, mhR : 300 },
+        { buyer : '',     itemName : '—',      planQty :  100, smv :  6, sahR :  10, mhR :  40 },
+        { buyer : 'LEVI', itemName : '_Default', planQty : 50, smv : 12, sahR :  10, mhR :  20 }
+    ];
+    test('planGroupRows: product rows — qty, SAH, eff and load per product, largest first', () => {
+        const p = planGroupRows(rows, r => r.itemName);
+        assert.deepEqual(p.map(x => x.key), ['5 PKT', 'Shorts', '—']);
+        assert.deepEqual(p[0], { key : '5 PKT', qty : 1500, sah : 650, eff : 81, load : 800 });   // 650 SAH ÷ 800 mh
+        assert.deepEqual(p[1], { key : 'Shorts', qty : 600, sah : 120, eff : 60, load : 200 });
+        // no product and the profile's '_Default' share the one '—' row
+        assert.deepEqual(p[2], { key : '—', qty : 150, sah : 20, eff : 33, load : 60 });
+    });
+    test('planGroupRows: buyer and product tables add up to the same totals', () => {
+        const b = planGroupRows(rows, r => r.buyer), p = planGroupRows(rows, r => r.itemName);
+        assert.deepEqual(b.map(x => x.key), ['JCP', 'LEVI', '—']);
+        const sum = (a, f) => a.reduce((t, x) => t + x[f], 0);
+        for (const f of ['qty', 'load']) assert.equal(sum(b, f), sum(p, f));
+        assert.equal(sum(p, 'qty'), 2250);
+        assert.equal(sum(p, 'load'), 1060);
+        // Occupied % of the rows adds up to Load % (1,060 of 2,000 man hours)
+        assert.equal(occPct(1060, 2000), 53);
+        assert.ok(Math.abs(sum(p.map(x => ({ o : occPct(x.load, 2000) })), 'o') - 53) < 0.11);
+    });
+    test('occPct: one decimal, null without a capacity', () => {
+        assert.equal(occPct(279, 1000), 27.9);
+        assert.equal(occPct(100, 0), null);
+        assert.deepEqual(planGroupRows([], r => r.buyer), []);
+    });
+}

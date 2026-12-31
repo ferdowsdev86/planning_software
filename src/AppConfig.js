@@ -2838,7 +2838,10 @@ export const schedulerProConfig = {
     resourceTimeRangesFeature : true,
     timeRangesFeature         : { showCurrentTimeLine : true, showHeaderElements : false },
     nonWorkingTimeFeature     : true,
-    percentBarFeature         : true,
+    // the progress shading only — no drag handle on the strip: the handle put
+    // the double-arrow (resize) cursor on every strip and a drag on it changed
+    // the strip's progress by hand (planner, 2026-12-30)
+    percentBarFeature         : { allowResize : false },
     scheduleTooltipFeature    : false,
     eventDragCreateFeature    : false,
     // Drag-to-pan: press-and-drag on EMPTY schedule area moves the board
