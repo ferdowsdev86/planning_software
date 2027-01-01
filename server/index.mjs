@@ -566,11 +566,24 @@ async function attachOrderCeiling(staying, events) {
                      OR (synced_at IS NOT NULL AND synced_at < (SELECT MAX(x.synced_at) FROM planning_orders x) - INTERVAL 1 HOUR))`, [rowIds])
         : [[]];
     const dead = new Set(deadRows.map(r => Number(r.id)));
+    // ERP postings are an independent order-level control total. Do not
+    // add them to board entries or spread them across overlapping PO lists.
+    const posted = new Map();
+    try {
+        const [totals] = await pool.query(
+            `SELECT h.order_code, COALESCE(SUM(d.prod_qty),0) AS sewn
+               FROM \`${ERP_DB}\`.mr_order_entry h
+               LEFT JOIN \`${ERP_DB}\`.daily_productions d ON d.order_id=h.order_id
+                AND d.mr_operation_type_id=2 AND d.status='out' AND d.prod_date < ?
+              WHERE h.order_code IN (?) GROUP BY h.order_code`, [boardToday(), codes]);
+        for (const row of totals) posted.set(row.order_code, Number(row.sewn));
+    } catch (err) { console.warn('[board] ERP output total unavailable', err.code); }
     const caps = orderCeilings({ strips, orderQty, dead });
     for (const e of staying) {
         const c = caps.get(Number(e.id));
         if (!c) continue;
         e.order_qty_now = c.orderQty;
+        e.erp_output = posted.get(codeOf(e));
         e.order_else    = c.elsewhere;
         if (c.dead) e.rows_dead = true;
         if (Array.isArray(e.group_row_qty) && dead.size) e.group_row_qty = e.group_row_qty.map(r => (dead.has(Number(r.id)) ? { ...r, dead : 1 } : r));
@@ -3170,13 +3183,13 @@ async function completeStripRows(conn, ids) {
 // in the sync's own pass; completed / cancelled rows are never touched.
 // Runs after every ERP sync; GET /order-status/orphans previews it.
 let orderStatusBusy = false;   // one reconcile at a time — the 15-minute sync and a Tools click must not park against each other (deadlocks)
-async function reconcileOrderStatus(conn, tag = 'sync', { dry = false } = {}) {
+async function reconcileOrderStatus(conn, tag = 'sync', { dry = false, park = false } = {}) {
     if (!dry && orderStatusBusy) return { rows : 0, qty : 0, perUnit : {}, dry, parked : 0, parkedQty : 0, busy : true };
     if (!dry) orderStatusBusy = true;
-    try { return await reconcileOrderStatusRun(conn, tag, { dry }); }
+    try { return await reconcileOrderStatusRun(conn, tag, { dry, park }); }
     finally { if (!dry) orderStatusBusy = false; }
 }
-async function reconcileOrderStatusRun(conn, tag = 'sync', { dry = false } = {}) {
+async function reconcileOrderStatusRun(conn, tag = 'sync', { dry = false, park = false } = {}) {
     const covered = await coveredRowIds(conn);
     const [rows] = await conn.query(
         `SELECT id, order_code, color, buyer_name, unit_id, prod_unit, order_quantity, erp_po_id, po_number, shipment_date FROM planning_orders
@@ -3201,6 +3214,9 @@ async function reconcileOrderStatusRun(conn, tag = 'sync', { dry = false } = {})
         console.log(`[order-status] ${tag}: ${orphan.length} planned row(s) with no live bar on a line (${Math.round(out.qty)} pcs) back to unplanned — `
             + Object.entries(perUnit).map(([u, v]) => `unit ${u}: ${v.rows} row(s) / ${Math.round(v.qty)} pcs`).join(', '));
     }
+    // A background sync may release planning status, but must never
+    // manufacture, resize or remove strips behind the planner's back.
+    if (!dry && !park) return out;
     // The quantity planned NOWHERE goes ON THE BOARD (planner, 2026-12-09,
     // 26SPNAU027: "auto plan chalabo na but remaining qty board e chai"):
     // every STRANDED confirm row — unplanned, no live bar of its own, not
@@ -3291,14 +3307,15 @@ async function topUpOrderGaps(conn) {
     // never above the ERP order quantity (the Orders list's Order Qty)
     const erpQty = new Map();
     try {
-        const [hdr] = await conn.query(`SELECT order_code, MAX(order_qty) AS q FROM \`${ERP_DB}\`.mr_order_entry WHERE order_code IN (?) GROUP BY order_code`,
+        const [hdr] = await conn.query(`SELECT order_code, MAX(order_qty) AS q, MAX(os_status) AS outsourced FROM \`${ERP_DB}\`.mr_order_entry WHERE order_code IN (?) GROUP BY order_code`,
             [short.slice(0, CAP).map(o => o.order_code)]);
-        for (const h of hdr) if (Number(h.q) > 0) erpQty.set(String(h.order_code), Number(h.q));
+        for (const h of hdr) if (Number(h.q) > 0) erpQty.set(String(h.order_code), [1,2].includes(Number(h.outsourced)) ? 0 : Number(h.q));
     }
     catch (e) { console.warn(`[order-status] top-up: ERP order quantities skipped — ${e.message}`); }
     let topped = 0, toppedQty = 0;
     for (const o of short.slice(0, CAP)) {
       try {
+        if (!isGslCode(o.order_code) && !erpQty.get(String(o.order_code))) continue;
         // the order's raw ERP sewing output (uncapped, PO level)
         const [oRows] = await conn.query(
             `SELECT id, order_quantity, erp_po_id, po_number, prod_unit, unit_id, shipment_date, buyer_name, order_code, color
@@ -3309,7 +3326,7 @@ async function topUpOrderGaps(conn) {
             const sew = await sewingOutputForRows(oRows, conn);
             rawSewn = oRows.reduce((t, r) => t + (Number(sew.get(Number(r.id))?.sewn) || 0), 0);
         }
-        catch { /* no output data — the bars alone decide */ }
+        catch { continue; } // Unknown output is not zero.
         const offBoardSewn = Math.max(0, rawSewn - (Number(o.bar.madeQty) || 0));
         const gap = topUpGap({ rowsPlan : Number(o.planQty), orderQty : erpQty.get(String(o.order_code)) ?? null, barQty : Number(o.bar.barQty), offBoardSewn });
         // the row the top-up anchors on: the largest row with no live bar of
@@ -3489,7 +3506,30 @@ async function parkReleasedRows(conn, orphan) {
     // remaining = the row's ERP quantity minus its sewn output
     let sew = new Map();
     try { sew = await sewingOutputForRows(todo0, conn); }
-    catch (e) { console.warn(`[order-status] sewing output skipped in parking: ${e.message}`); }
+    catch (e) { throw new Error(`Cannot park without sewing output: ${e.message}`); }
+    // A PO may be partly carried by a split group. Only restore whole
+    // rows that fit the order budget. The order gap pass handles fractions.
+    const codes = [...new Set(todo0.map(r => r.order_code))];
+    const [limits] = await conn.query(
+        `SELECT po.order_code, SUM(ROUND(po.order_quantity*1.03)) AS plan,
+                MAX(h.order_qty) AS header, MAX(h.os_status) AS outsourced
+           FROM planning_orders po
+           LEFT JOIN (SELECT order_code, MAX(order_qty) AS order_qty, MAX(os_status) AS os_status
+                        FROM \`${ERP_DB}\`.mr_order_entry WHERE order_code IN (?) GROUP BY order_code) h
+             ON h.order_code=po.order_code
+          WHERE po.order_code IN (?) AND po.erp_po_id NOT LIKE 'proj-%'
+            AND po.planning_status NOT IN ('completed','cancelled')
+            AND NOT (po.erp_po_id REGEXP '^[0-9]+$' AND po.synced_at IS NOT NULL
+                     AND po.synced_at < (SELECT MAX(x.synced_at) FROM planning_orders x) - INTERVAL 1 HOUR)
+          GROUP BY po.order_code`, [codes, codes]);
+    const [live] = await conn.query(
+        `SELECT po.order_code, SUM(e.planned_quantity) AS qty
+           FROM planning_events e JOIN planning_orders po ON po.id=e.planning_order_id
+          WHERE po.order_code IN (?) AND e.production_stage='sewing' AND e.event_status!='cancelled'
+          GROUP BY po.order_code`, [codes]);
+    const used = new Map(live.map(x => [x.order_code, Number(x.qty)]));
+    const room = new Map(limits.map(x => [x.order_code, (!isGslCode(x.order_code) && !Number(x.header)) || [1,2].includes(Number(x.outsourced)) ? 0 :
+        topUpGap({ rowsPlan : x.plan, orderQty : x.header, barQty : used.get(x.order_code) || 0 })]));
     const todo = todo0.map(r => {
         const sewn = Number(sew.get(Number(r.id))?.sewn) || 0;
         return { ...r, remaining : Math.max(0, (Number(r.order_quantity) || 0) - sewn) };
@@ -3503,7 +3543,10 @@ async function parkReleasedRows(conn, orphan) {
       try {
         const hid = holdOf.get(Number(r.prod_unit));
         if (!hid) continue;   // the unit has no Holding Row — the pool row stands alone
-        const planQty = Math.round(r.remaining * 1.03);   // the board's +3 % plan allowance (pq3)
+        const planQty = Math.round(r.remaining * 1.03);
+        const available = room.get(r.order_code) || 0;
+        if (planQty > available) continue;
+        room.set(r.order_code, available - planQty);
         const start = new Date(); start.setHours(8, 0, 0, 0);
         const end = new Date(start); end.setDate(end.getDate() + 1); end.setHours(18, 0, 0, 0);
         const fmt = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:00:00`;
@@ -3552,7 +3595,7 @@ app.post(`${BASE}/order-status/reconcile`, async (req, res) => {
     try {
         const by = String(req.body?.by || '').trim();
         if (!(await isPlanningManager(by))) return res.status(403).json({ success : false, error : 'Planning Manager only' });
-        res.json({ success : true, ...(await reconcileOrderStatus(pool, `on demand by ${by}`)) });
+        res.json({ success : true, ...(await reconcileOrderStatus(pool, `on demand by ${by}`, { park : true })) });
     }
     catch (e) { res.status(500).json({ success : false, error : e.message }); }
 });

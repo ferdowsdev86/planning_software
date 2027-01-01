@@ -1,4 +1,5 @@
 <script setup>
+import { demandSummary, matchesOrder, carryBox, planBalance } from './findQuantities.mjs';
 import { ref, shallowRef, computed, watch, onMounted, toRaw } from 'vue';
 import { BryntumSchedulerPro } from '@bryntum/schedulerpro-vue-3';
 import HighLevelBoard from './HighLevelBoard.vue';
@@ -605,9 +606,8 @@ function finishBoardLoad(uid, data, s) {
         // writes the DB — so it runs now when the lock is ours, else the
         // moment the lock arrives (syncBoardLock); never a layout change.
         scheduleFinishedSweep(s);
-        // …and an order whose ERP quantity changed since it was planned is
-        // re-planned (applyErpQtyUpdates — unsaved changes, never a write)
-        scheduleQtyUpdates(s);
+        // Replanning can split, resize and park saved strips. Only run it
+        // when the planner explicitly requests it from Planning Tools.
     }
     if (AUTO_PLAN_ON_LOAD) scheduleBackgroundPlan(s);
 }
@@ -6978,8 +6978,9 @@ async function runOrderReconcile() {
         const lines = [];
         if (p.rows) lines.push(`${p.rows} planned row(s) have NO live bar — ${fmtQty(p.qty)} pcs planned nowhere${names ? ` (e.g. ${names}${p.rows > 5 ? ' …' : ''})` : ''}.`);
         if (p.stranded) lines.push(`${p.stranded} unplanned row(s) of orders ON the board hold ${fmtQty(p.strandedQty)} pcs on no bar — their remaining (unsewn) quantity goes to the Holding Row.`);
-        if (!window.confirm(`${lines.join('\n')}\n\nApply? (ghost rows → Unplanned · remaining quantity → Holding Row)`)) return;
+        if (!window.confirm(`${lines.join('\n')}\n\nApply across all units? Release uncovered rows and reconcile Holding Row strips, including order top-ups.`)) return;
         const r = await reconcileOrderStatusDb(authUser.value?.username || currentUser.value?.username);
+        if (r.busy) return toast('Reconciliation already running. Retry after sync.', 'warn');
         toast(`Reconciled: ${r.rows} row(s) released · ${r.parked} bar(s) parked (${fmtQty(r.parkedQty)} pcs) · ${r.topped || 0} order top-up bar(s) (${fmtQty(r.toppedQty || 0)} pcs) on the Holding Row — reopen the board to see them`, 'ok');
     }
     catch (e) { toast(`Reconcile failed: ${e.message}`, 'error'); }
@@ -7613,11 +7614,6 @@ async function syncBoardLock() {
                 autoCompleteAfterLock = false;
                 const sb = getInstance();
                 if (sb) autoCompleteFinished(sb).catch(() => { /* reported by its toasts */ });
-            }
-            if (qtyUpdateAfterLock) {
-                qtyUpdateAfterLock = false;
-                const sb = getInstance();
-                if (sb) scheduleQtyUpdates(sb);
             }
             if (wasReadOnly) {
                 // RULE (planner, 2026-11-18, made absolute 2026-11-28: "the
@@ -10741,26 +10737,32 @@ function dedupeConfirmBars(s) {
 // Asked for after a board load and when the edit lock arrives: one pass,
 // debounced, never under a strip in the planner's hand or while the
 // finished-strip sweep is saving
-let qtyUpdateTimer = null, qtyUpdateAfterLock = false;
+let qtyUpdateTimer = null;
+function requestReplan() {
+    openMenu.value = null;
+    const s = getInstance();
+    if (!s || boardFrozenNow() || whatIfActive.value || carried.value) return toast('Open an editable board first', 'warn');
+    if (window.confirm('Apply ERP changes and plan new orders? This can split, resize, remove, join or park strips. Review the changes before saving.')) scheduleQtyUpdates(s);
+}
 function scheduleQtyUpdates(s) {
     if (!s) return;
+    const board = currentUnitId.value;
     clearTimeout(qtyUpdateTimer);
     qtyUpdateTimer = setTimeout(() => {
         const sb = getInstance();
-        if (!sb || sb !== s) return;
+        if (!sb || sb !== s || board !== currentUnitId.value) return;
         if (carried.value || uiHooks.boardUserActive || finishedSweepRunning) { scheduleQtyUpdates(sb); return; }
-        // a board this user cannot change: the pass only names what the lock
-        // keeps unplanned; it runs again the moment the lock is ours
-        qtyUpdateAfterLock = boardFrozenNow();
+        // A lost lock cancels this request. Never replay it on another board.
+        if (boardFrozenNow() || whatIfActive.value) return;
         // strips of orders produced on no board leave first: no pass below
         // may re-plan, cut or grow a strip that is leaving
-        if (!qtyUpdateAfterLock) {
+        {
             try { removeOffBoardBars(sb); }
             catch (e) { console.warn('[off-board strips] skipped:', e); }
         }
         // …and the projections of orders whose group quantity is not complete
         // return before anything re-sizes or swaps strips
-        if (!qtyUpdateAfterLock) {
+        {
             try { restoreIncompleteProjections(sb); }
             catch (e) { console.warn('[projection restore] skipped:', e); }
         }
@@ -10773,7 +10775,7 @@ function scheduleQtyUpdates(s) {
         // remaining rows of an order parked on the Holding Row join it there
         // (2627G-S138, 2026-11-23 — one order was a projection on Line 05 AND
         // a confirm bar on the Holding Row until Auto plan ran)
-        if (!qtyUpdateAfterLock) {
+        {
             // an order standing on the board for MORE than its quantity (the
             // same PO rows on two bars) loses the duplicate first (26H1LEV701,
             // 2026-11-24) — the swap below then sees the order's true bars
@@ -10800,13 +10802,13 @@ function scheduleQtyUpdates(s) {
             const names = r.applied.slice(0, 4).map(a => `${a.order} ${fmtQty(a.from)} → ${fmtQty(a.to)}${a.toHold ? ` (${fmtQty(a.toHold)} to the Holding Row)` : ''}`).join(', ');
             toast(`ERP order quantity changed — ${r.applied.length} order(s) re-planned on the board: ${names}${r.applied.length > 4 ? ` … +${r.applied.length - 4} more` : ''}. Undo takes it back; Save keeps it`, 'ok');
         }
-        if (r.locked.length && !qtyUpdateAfterLock) {
+        if (r.locked.length) {
             toast(`🔒 ${r.locked.length} order(s) changed in the ERP but stand in the plan lock — ${fmtQty(r.locked.reduce((t, x) => t + x.blocked, 0))} pcs stay Unplanned until the lock is over (${r.locked.slice(0, 4).map(x => x.order).join(', ')})`, 'warn');
         }
         // …and the orders nobody has planned yet get their plan
         // (first the strips of the orders that are in no Orders list leave —
         // the lines they free are the new orders' to take)
-        if (!qtyUpdateAfterLock) {
+        {
             removeGoneOrderBars(sb).catch(e => console.warn('[gone orders] skipped:', e))
                 .then(() => autoPlanNewOrders(sb)).catch(e => console.warn('[auto plan new orders] skipped:', e));
         }
@@ -16164,7 +16166,7 @@ const GRAB_MAX_PX = 14;
 // Where the picked bar stood on screen (its real rectangle) and where the
 // pointer was: until the pointer really moves, the carried ghost is painted
 // exactly there — a click never makes the bar jump or grow
-let carryHome = null;
+let carryHome = null, sourceBox = null;
 const lastMouse    = { x : 400, y : 300 };
 let clockRaf       = 0;
 
@@ -16439,6 +16441,8 @@ function flushCarryPreview() {
         }
         else carryHome = null;
     }
+    // Destination capacity affects the landing slot, never the picked-up strip.
+    if (!carryHome) snap.barBox = carryBox(snap.barBox, sourceBox, p.clientX, p.clientY, carryGrabPx, carryGrabPy);
     paintCarryBox(els.bar, snap.barBox);
 
     const raw = rec.data.raw;
@@ -17713,10 +17717,11 @@ function pickUp(rec, domEvent, { grab = false, group = null } = {}) {
     const barRect = barEl?.getBoundingClientRect?.();
     const barH = Math.max(16, Math.round((s.rowHeight || 48) * BAR_H_RATIO));
     carryHome = null;
+    sourceBox = barRect?.width > 0 ? barRect : null;
     if (barRect && barRect.width > 0) {
         // the pointer keeps the spot it grabbed (inside the bar), so the bar
         // stays where it is and follows from there — no slide to the pointer
-        carryGrabPx = Math.min(Math.max(GRAB_MAX_PX, barRect.width - 4), Math.max(4, domEvent.clientX - barRect.left));
+        carryGrabPx = Math.min(barRect.width, Math.max(0, domEvent.clientX - barRect.left));
         carryGrabPy = Math.min(barRect.height - 2, Math.max(2, domEvent.clientY - barRect.top));
         carryHome = { x : domEvent.clientX, y : domEvent.clientY, left : barRect.left, top : barRect.top, width : barRect.width, height : barRect.height };
     }
@@ -19663,7 +19668,7 @@ watch(boardSearch, q => {
 // plain text = contains). Matches are highlighted, the rest dimmed, the
 // result list jumps to a bar, Next / Prev walk the matches in board order.
 // ---------------------------------------------------------------------------
-const FIND_BLANK = () => ({ style : '', order : '', product : '', buyer : '', shipFrom : '', shipTo : '', floor : '', unit : '' });
+const FIND_BLANK = () => ({ linked : false, style : '', order : '', product : '', buyer : '', shipFrom : '', shipTo : '', floor : '', unit : '' });
 const findOpen    = ref(false);
 const findForm    = ref(FIND_BLANK());
 const findResults = ref([]);           // [{ id, order, po, style, color, buyer, qty, line, floor, start, ship }]
@@ -19693,6 +19698,8 @@ function findRowInfo(s, ev) {
     // read "00ADN-0015", whose order qty is 1,808)
     const cols = stripColours(raw);
     return {
+        parent : tw.twin || raw.os?.mbm, header : raw.orderQtyNow || erpOrderInfo[code]?.os?.qty,
+        erpOutput : raw.erpOutput,
         id : String(ev.id), rec : ev, code : String(code || '').trim(),
         colors : cols.length > 1 ? cols : null,
         // MBM order first, the GSL number beside it — the same face as the bar
@@ -19745,7 +19752,7 @@ const findGroupId = raw => (Number(raw.groupQty) > 0 && raw.id && raw.orderType 
 function findOffRow(id, tpl, qty, done, status) {
     return {
         id, rec : null, off : true, offStatus : status, note : FIND_OFF_NOTE[status] || '',
-        code : tpl.code || '', order : tpl.order, po : tpl.po || '', style : tpl.style, color : tpl.color, buyer : tpl.buyer,
+        parent : tpl.parent, header : tpl.header, code : tpl.code || '', order : tpl.order, po : tpl.po || '', style : tpl.style, color : tpl.color, buyer : tpl.buyer,
         qty, line : FIND_OFF_LABEL[status] || 'Not on board', floor : '—', unit : tpl.unit,
         start : null, end : null, ship : tpl.ship || null, completed : false, hold : false,
         orderQty : Number(tpl.orderQty) || 0, fullOrderQty : Number(tpl.fullOrderQty) || 0, done, pos : []
@@ -19820,7 +19827,7 @@ function runFind() {
         // raw.style alone found nothing for the ERP style the row displays
         const os = raw.os && raw.os.code ? raw.os : null;
         if (!findAny(mStyle, [raw.style, tw.twinStyle, os?.style, os?.erpStyle])) continue;
-        if (!findAny(mOrder, [raw.mbmOrder, tw.twin, raw.po, os?.code, os?.mbm, ...(Array.isArray(raw.poList) ? raw.poList : [])])) continue;
+        if (!matchesOrder(mOrder, info.code, raw, tw.twin || os?.mbm, f.linked)) continue;
         if (!findAny(mProd,  [`${raw.style || ''} :: ${raw.color || ''}`, `${tw.twinStyle || ''} :: ${raw.color || ''}`, raw.color, raw.productType, raw.product,
             ...stripColours(raw).flatMap(c => [c.color, `${raw.style || ''} :: ${c.color}`])])) continue;
         if (!findAny(mBuyer, [raw.buyer, tw.twinBuyer])) continue;
@@ -19851,7 +19858,7 @@ function runFind() {
             const code = mbmOrderNo(u.po, u.mbmOrder);
             const tw = orderTwinOf(code);
             if (!findAny(mStyle, [u.style, tw.twinStyle])) continue;
-            if (!findAny(mOrder, [u.mbmOrder, tw.twin, u.po, ...(Array.isArray(u.poList) ? u.poList : [])])) continue;
+            if (!matchesOrder(mOrder, code, u, tw.twin, f.linked)) continue;
             if (!findAny(mProd,  [`${u.style || ''} :: ${u.color || ''}`, `${tw.twinStyle || ''} :: ${u.color || ''}`, u.color, u.productType])) continue;
             if (!findAny(mBuyer, [u.buyer, tw.twinBuyer])) continue;
             const ship = u.ship ? new Date(u.ship) : null;
@@ -19864,7 +19871,7 @@ function runFind() {
             if (f.unit && String(unit).toUpperCase() !== String(f.unit).toUpperCase()) continue;
             const p = poolOffBoard({ orderQty : u.orderQty, remaining : u.baseQty, sewn : u.sewn, planQty : planQtyOf });
             const tpl = {
-                code : String(code || '').trim(), order : tw.twin ? `${tw.twin} / ${code}` : code, po : u.po || '',
+                parent : tw.twin, code : String(code || '').trim(), order : tw.twin ? `${tw.twin} / ${code}` : code, po : u.po || '',
                 style : tw.twinStyle && tw.twinStyle !== String(u.style || '') ? `${tw.twinStyle} / ${u.style || '—'}` : (u.style || '—'), color : u.color || '',
                 buyer : tw.twinBuyer && tw.twinBuyer.toUpperCase() !== String(u.buyer || '').toUpperCase() ? `${u.buyer || '—'} / ${tw.twinBuyer}` : (u.buyer || '—'),
                 unit, ship, orderQty : Number(u.orderQty) || 0, fullOrderQty : Number(u.orderQty) || 0
@@ -20069,12 +20076,10 @@ const findPlanSummary = computed(() => {
     // what is LEFT). The Holding Row's strips keep their own rest; the ERP's
     // output recorded off the board (an "ERP sewn" row) counts against the
     // line strips, so the rows add up to the total.
-    const remain = Math.max(0, findTotalQty.value - findTotalDone.value);
-    const holdRemain = Math.min(remain, hold.reduce((a, r) => a + Math.max(0, (Number(r.qty) || 0) - (Number(r.done) || 0)), 0));
-    const onLineRemain = Math.max(0, remain - holdRemain);
+    const { remain, holdRemain, onLineRemain, offRemain } = planBalance(rows);
     return {
         strips : onLine.length + hold.length, qty : findTotalQty.value, done : findTotalDone.value, remain,
-        onLine : onLine.length, onLineQty : onLine.reduce((a, r) => a + r.qty, 0), onLineRemain,
+        onLine : onLine.length, offRemain, onLineQty : onLine.reduce((a, r) => a + r.qty, 0), onLineRemain,
         hold : hold.length, holdQty : hold.reduce((a, r) => a + r.qty, 0), holdRemain,
         // not on the board: the complete part (sewn) and the rest (unplanned / lost / part sewn)
         offDone : offDone.length, offDoneQty : sum(offDone), offOpen : offOpen.length, offOpenQty : sum(offOpen),
@@ -20092,13 +20097,12 @@ const findOrderSummary = computed(() => {
     // belongs to the whole order, not to these strips)
     // Order qty = the ORDER's quantity (the ERP order: every PO / colour),
     // counted once per order — not the matched strips' share of it
-    const orders = new Map(), pos = new Set(), pieces = new Map(), buyers = new Map();
+    const pos = new Set(), pieces = new Map(), buyers = new Map();
     // an order's projection strip (no PO) beside its confirm rows is the SAME
     // quantity, not a second one (planner, 2026-12-09, 26WOJCP012: the summary
     // read 17,960 for an 8,980-pc order)
     const withPo = new Set(rows.filter(r => r.po).map(r => r.order));
     for (const r of rows) {
-        orders.set(r.order, Math.max(orders.get(r.order) || 0, Number(r.fullOrderQty) || 0));
         if (r.po) pos.add(r.po);
         if (!r.po && withPo.has(r.order)) continue;
         const key = `${r.order}|${r.po}|${r.color}`;
@@ -20106,11 +20110,11 @@ const findOrderSummary = computed(() => {
         buyers.set(r.buyer, (buyers.get(r.buyer) || 0) + r.qty);
     }
     const ships = rows.map(r => r.ship ? +r.ship : 0).filter(Boolean);
-    const byOrder = [...orders.values()].reduce((a, q) => a + q, 0);
+    const demand = demandSummary(rows);
     const byPiece = [...pieces.values()].reduce((a, q) => a + q, 0);
     return {
-        orders : orders.size, pos : pos.size,
-        orderQty : Math.max(byOrder, byPiece),
+        orders : demand.count, pos : pos.size,
+        excess : Math.max(0, findTotalQty.value - planQtyOf(demand.qty)), orderQty : demand.qty, linked : demand.linked, output : demand.output,
         stripOrderQty : byPiece,
         doneQty : rows.reduce((a, r) => a + (Number(r.done) || 0), 0),
         buyers : [...buyers.entries()].sort((a, b) => b[1] - a[1]).map(([b]) => b),
@@ -20123,7 +20127,7 @@ const findOrderSummary = computed(() => {
 function findCriteriaText() {
     const f = findForm.value;
     const parts = [];
-    if (f.order)   parts.push(`Order = ${f.order}`);
+    if (f.order)   parts.push(`Order = ${f.order}${f.linked ? ' (including linked orders)' : ''}`);
     if (f.style)   parts.push(`Style = ${f.style}`);
     if (f.product) parts.push(`Product = ${f.product}`);
     if (f.buyer)   parts.push(`Buyer = ${f.buyer}`);
@@ -20136,19 +20140,20 @@ function findReportHtml() {
     const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const rows = findResults.value.map((r, i) => `<tr>
 <td style="text-align:right">${i + 1}</td><td>${esc(r.order)}</td><td>${esc(r.po)}</td><td>${esc(r.style)}${r.color ? ' : ' + esc(r.color) : ''}</td>
-<td>${esc(r.buyer)}</td><td style="text-align:right">${r.offStatus === 'sewn' ? '—' : fmtQty(r.qty)}</td><td style="text-align:right">${r.done ? fmtQty(r.done) : '—'}</td><td>${r.off ? '—' : esc(r.line)}</td><td>${esc(r.floor)}</td><td>${esc(r.unit)}</td>
+<td>${esc(r.buyer)}</td><td style="text-align:right">${r.offStatus === 'sewn' ? '—' : fmtQty(r.qty)}</td><td style="text-align:right">${r.done ? fmtQty(r.done) : '—'}</td><td style="text-align:right">${fmtQty(Math.max(0, r.qty - r.done))}</td><td>${r.off ? '—' : esc(r.line)}</td><td>${esc(r.floor)}</td><td>${esc(r.unit)}</td>
 <td>${r.off ? '—' : esc(fmtDate(r.start))}</td><td>${r.off ? '—' : esc(fmtDate(r.rec?.endDate))}</td><td>${r.ship ? esc(fmtDate(r.ship)) : '—'}</td><td>${esc(findStatusText(r))}</td></tr>`).join('');
     return `<h2 style="margin:0 0 4px">Find strips — ${esc(currentBoard.value?.name || currentBoard.value?.unitName || 'board')}</h2>
 <div style="margin:0 0 8px;font-size:9pt">${esc(findCriteriaText())} · <b>${findLiveCount.value}</b> strip(s)${findOffCount.value ? ` + <b>${findOffCount.value}</b> row(s) not on the board` : ''} · Plan qty <b>${fmtQty(findTotalQty.value)}</b> · ${esc(new Date().toLocaleString())}</div>
 ${(() => { const p = findPlanSummary.value, o = findOrderSummary.value; if (!p || !o) return ''; return `<table style="margin:0 0 8px;width:auto"><tr><th colspan="2">Order summary</th><th colspan="2">Plan summary</th></tr>
+${o.output == null ? '' : `<tr><td>ERP sewn (all units through yesterday)</td><td>${fmtQty(o.output)}</td><td>Matched plan above 3% allowance</td><td>${fmtQty(o.excess)}</td></tr>`}
 <tr><td>Orders</td><td style="text-align:right">${o.orders}</td><td>Strips</td><td style="text-align:right">${p.strips}</td></tr>
 <tr><td>POs</td><td style="text-align:right">${o.pos}</td><td>Remain qty (plan ${fmtQty(p.qty)} − complete ${fmtQty(p.done)})</td><td style="text-align:right">${fmtQty(p.remain)}</td></tr>
 <tr><td>Order qty</td><td style="text-align:right">${fmtQty(o.orderQty)}</td><td>On lines / Holding Row (remaining)</td><td style="text-align:right">${p.onLine} (${fmtQty(p.onLineRemain)}) / ${p.hold} (${fmtQty(p.holdRemain)})</td></tr>
 <tr><td>Completed</td><td style="text-align:right">${o.doneQty ? fmtQty(o.doneQty) : '—'}</td><td>Not on board: complete / other</td><td style="text-align:right">${p.offDone} (${fmtQty(p.offDoneQty)}) / ${p.offOpen} (${fmtQty(p.offOpenQty)})</td></tr>
 <tr><td>Buyers</td><td>${esc(o.buyers.join(', '))}</td><td>Lines used</td><td style="text-align:right">${p.lines}</td></tr>
 <tr><td>Shipment</td><td>${esc(o.shipFirst)} → ${esc(o.shipLast)}</td><td>Plan span</td><td>${esc(p.first)} → ${esc(p.last)}</td></tr></table>`; })()}
-<table><thead><tr><th>#</th><th>Order</th><th>PO</th><th>Style : Colour</th><th>Buyer</th><th>Plan Qty</th><th>Complete</th><th>Line</th><th>Floor</th><th>Unit</th><th>Start</th><th>End</th><th>Ship</th><th>Status</th></tr></thead>
-<tbody>${rows}</tbody><tfoot><tr><td colspan="5" style="text-align:right"><b>Total plan qty</b></td><td style="text-align:right"><b>${fmtQty(findTotalQty.value)}</b></td><td style="text-align:right"><b>${findTotalDone.value ? fmtQty(findTotalDone.value) : '—'}</b></td><td colspan="7"></td></tr></tfoot></table>`;
+<table><thead><tr><th>#</th><th>Order</th><th>PO</th><th>Style : Colour</th><th>Buyer</th><th>Plan Qty</th><th>Complete</th><th>Remaining</th><th>Line</th><th>Floor</th><th>Unit</th><th>Start</th><th>End</th><th>Ship</th><th>Status</th></tr></thead>
+<tbody>${rows}</tbody><tfoot><tr><td colspan="5" style="text-align:right"><b>Total plan qty</b></td><td style="text-align:right"><b>${fmtQty(findTotalQty.value)}</b></td><td style="text-align:right"><b>${findTotalDone.value ? fmtQty(findTotalDone.value) : '—'}</b></td><td><b>${fmtQty(findPlanSummary.value.remain)}</b></td><td colspan="7"></td></tr></tfoot></table>`;
 }
 function findPrint() {
     if (!findResults.value.length) { toast('Run a Find first — nothing to report', 'warn'); return; }
@@ -20349,6 +20354,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <div class="fr-dd-item" title="Named copies of the plan with a backup date and an expiry — yours, and everyone's for a Planning Manager" @click="openWhatIf">
                         <i class="fa-solid fa-database fr-dd-fa" aria-hidden="true"></i> What-if? Databases
                     </div>
+                    <div class="fr-dd-item" @click="requestReplan">Apply ERP changes and plan new orders…</div>
                     <div v-if="canReconcileOrders" class="fr-dd-item" title="Planned rows no live bar stands for (quantity planned nowhere): back to Unplanned, their remaining quantity parked on the Holding Row — preview first, nothing moves without your OK" @click="runOrderReconcile">
                         <i class="fa-solid fa-rotate fr-dd-fa" aria-hidden="true"></i> Reconcile order status — ghost planned rows
                     </div>
@@ -20499,7 +20505,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <span class="cal-x" title="Close (Esc)" @click="closeFindPanel">✕</span>
                 </div>
                 <div v-show="!findMin" class="fnd-body">
-                <div class="fnd-hint">Fields in <b>bold</b> accept a wild card find (<code>*</code> = any, <code>?</code> = one character); plain text = contains. All filled fields apply together.</div>
+                <div class="fnd-hint">Fields in <b>bold</b> accept a wild card find (<code>*</code> = any, <code>?</code> = one character); plain text = contains. <label><input type="checkbox" v-model="findForm.linked" @change="clearFind(true)"> Include linked GSL orders</label></div>
                 <div class="fnd-grid">
                     <!-- Order first, then Style (planner, 2026-12-05); Order takes the focus on open -->
                     <label class="fnd-b">Order</label>     <input v-model.trim="findForm.order"   class="cal-in" placeholder="26H1LEV474 or PO number">
@@ -20534,7 +20540,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                 </div>
                 <div v-if="findIds" class="fnd-list">
                     <table v-if="findResults.length">
-                        <thead><tr><th>#</th><th>Order</th><th>Style : Colour</th><th>Buyer</th><th>Qty</th><th title="Completed quantity — production entered on the board or the ERP's sewing output">Complete</th><th>Line</th><th>Floor</th><th>Start</th><th>Ship</th></tr></thead>
+                        <thead><tr><th>#</th><th>Order</th><th>Style : Colour</th><th>Buyer</th><th>Plan qty</th><th title="Completed quantity — production entered on the board or the ERP's sewing output">Complete</th><th>Remaining</th><th>Line</th><th>Floor</th><th>Start</th><th>Ship</th></tr></thead>
                         <tbody>
                             <tr v-for="(r, i) in findResults" :key="r.id" :class="{ 'fnd-cur' : !r.off && i === findIdx, 'fnd-done' : r.completed, 'fnd-off' : r.off }" :title="r.off ? r.note : null" @click="r.off ? findGoToOff(r) : findGoTo(i)">
                                 <td>{{ i + 1 }}</td>
@@ -20544,6 +20550,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                 <td>{{ r.buyer }}</td>
                                 <td class="fnd-num" :title="r.off && r.offStatus === 'complete' ? `${fmtQty(r.done)} pcs sewn (ERP) = the whole part; ${fmtQty(r.qty)} is its plan qty — the pieces + the 3 % plan allowance` : ''">{{ r.offStatus === 'sewn' ? '—' : fmtQty(r.qty) }}</td>
                                 <td class="fnd-num" :class="{ 'fnd-cq' : r.done > 0 }">{{ r.done ? fmtQty(r.done) : '—' }}</td>
+                                <td class="fnd-num">{{ fmtQty(Math.max(0, r.qty - r.done)) }}</td>
                                 <td v-if="r.off" colspan="3"><span class="fnd-st" :class="`fnd-st-${r.offStatus}`">{{ FIND_OFF_LABEL[r.offStatus] }}</span><span v-if="r.offStatus === 'complete'" class="fnd-st-note">not on board</span></td>
                                 <template v-else>
                                     <td>{{ r.line }}</td>
@@ -20554,7 +20561,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             </tr>
                         </tbody>
                         <tfoot>
-                            <tr class="fnd-total"><td colspan="4">Total plan qty · {{ findLiveCount }} strip(s)<template v-if="findOffCount"> + {{ findOffCount }} not on board</template></td><td class="fnd-num">{{ fmtQty(findTotalQty) }}</td><td class="fnd-num" title="Completed in total">{{ findTotalDone ? fmtQty(findTotalDone) : '—' }}</td><td colspan="4"></td></tr>
+                            <tr class="fnd-total"><td colspan="4">Total plan qty · {{ findLiveCount }} strip(s)<template v-if="findOffCount"> + {{ findOffCount }} not on board</template></td><td class="fnd-num">{{ fmtQty(findTotalQty) }}</td><td class="fnd-num" title="Completed in total">{{ findTotalDone ? fmtQty(findTotalDone) : '—' }}</td><td class="fnd-num">{{ fmtQty(findPlanSummary.remain) }}</td><td colspan="4"></td></tr>
                         </tfoot>
                     </table>
                     <div v-else class="fnd-none">Nothing matches — no strip on this board, no order row off it. Change the criteria or press Clear.</div>
@@ -20562,21 +20569,24 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                 <div v-if="findPlanSummary && findOrderSummary" class="fnd-sums">
                     <div class="fnd-sum-box">
                         <div class="fnd-sum-h">Order summary</div>
+                        <div v-if="findOrderSummary.excess > 0" title="Matched plan above ERP demand plus 3%. Review overlaps and PO rounding before changing any strip." style="color:#9a3412">Above plan allowance +{{ fmtQty(findOrderSummary.excess) }}</div>
+                        <div v-if="findOrderSummary.linked">Linked GSL demand counted in MBM</div>
+                        <div v-if="findOrderSummary.output != null" title="Entire ERP order, all units through yesterday. Board completion covers the matched strips only."><span>ERP sewn · all units</span><b>{{ fmtQty(findOrderSummary.output) }}</b></div>
                         <div><span>Orders</span><b>{{ findOrderSummary.orders }}</b></div>
                         <div><span>POs</span><b>{{ findOrderSummary.pos }}</b></div>
                         <div><span>Order qty</span><b :title="findOrderSummary.stripOrderQty !== findOrderSummary.orderQty ? `the matched strips carry ${fmtQty(findOrderSummary.stripOrderQty)} of it` : 'ERP order quantity of the matched orders'">{{ fmtQty(findOrderSummary.orderQty) }}</b></div>
-                        <div><span>Completed</span><b>{{ findOrderSummary.doneQty ? fmtQty(findOrderSummary.doneQty) : '—' }}</b></div>
+                        <div><span>Matched complete</span><b>{{ findOrderSummary.doneQty ? fmtQty(findOrderSummary.doneQty) : '—' }}</b></div>
                         <div><span>Buyers</span><b :title="findOrderSummary.buyers.join(', ')">{{ findOrderSummary.buyers.slice(0, 3).join(', ') }}{{ findOrderSummary.buyers.length > 3 ? ` +${findOrderSummary.buyers.length - 3}` : '' }}</b></div>
                         <div><span>Shipment</span><b>{{ findOrderSummary.shipFirst }} → {{ findOrderSummary.shipLast }}</b></div>
                     </div>
                     <div class="fnd-sum-box">
                         <div class="fnd-sum-h">Plan summary</div>
                         <div><span>Strips</span><b>{{ findPlanSummary.strips }}</b></div>
-                        <div :title="`Plan qty ${fmtQty(findPlanSummary.qty)} − complete ${fmtQty(findPlanSummary.done)}`"><span>Remain qty</span><b>{{ fmtQty(findPlanSummary.remain) }}</b></div>
-                        <div :title="`${findPlanSummary.onLine} strip(s) on lines, plan qty ${fmtQty(findPlanSummary.onLineQty)} — remaining to sew`"><span>On lines</span><b>{{ findPlanSummary.onLine }} · {{ fmtQty(findPlanSummary.onLineRemain) }}</b></div>
-                        <div :title="`${findPlanSummary.hold} strip(s) on the Holding Row, plan qty ${fmtQty(findPlanSummary.holdQty)} — remaining to sew`"><span>Holding Row</span><b>{{ findPlanSummary.hold }} · {{ fmtQty(findPlanSummary.holdRemain) }}</b></div>
+                        <div :title="`Plan qty ${fmtQty(findPlanSummary.qty)} − complete ${fmtQty(findPlanSummary.done)}`"><span>Remaining</span><b>{{ fmtQty(findPlanSummary.remain) }}</b></div>
+                        <div :title="`${findPlanSummary.onLine} strip(s) on lines, plan qty ${fmtQty(findPlanSummary.onLineQty)} — remaining to sew`"><span>Left on lines</span><b>{{ findPlanSummary.onLine }} · {{ fmtQty(findPlanSummary.onLineRemain) }}</b></div>
+                        <div :title="`${findPlanSummary.hold} strip(s) on the Holding Row, plan qty ${fmtQty(findPlanSummary.holdQty)} — remaining to sew`"><span>Left on hold</span><b>{{ findPlanSummary.hold }} · {{ fmtQty(findPlanSummary.holdRemain) }}</b></div>
                         <div v-if="findPlanSummary.offDone" title="Not on the board any more — sewn (the ERP's sewing output covers it)"><span>Complete, not on board</span><b>{{ findPlanSummary.offDone }} · {{ fmtQty(findPlanSummary.offDoneQty) }}</b></div>
-                        <div v-if="findPlanSummary.offOpen" title="Not on the board and not sewn in full: unplanned, part sewn, or a piece that is missing"><span>Not on board</span><b>{{ findPlanSummary.offOpen }} · {{ fmtQty(findPlanSummary.offOpenQty) }}</b></div>
+                        <div v-if="findPlanSummary.offOpen" title="Not on the board and not sewn in full: unplanned, part sewn, or a piece that is missing"><span>Left off board</span><b>{{ findPlanSummary.offOpen }} · {{ fmtQty(findPlanSummary.offRemain) }}</b></div>
                         <div><span>Lines used</span><b>{{ findPlanSummary.lines }}</b></div>
                         <div><span>Plan span</span><b>{{ findPlanSummary.first }} → {{ findPlanSummary.last }}</b></div>
                         <div v-if="findPlanSummary.completed"><span>Completed</span><b>{{ findPlanSummary.completed }}</b></div>
@@ -24777,7 +24787,7 @@ body {
        FastReact screen beside ours: "make the icon like the red circle, and
        let it point exactly at the GAP between the strip and the arrow"):
        a black stop-bar on the left, 20 px tall (a strip's height: rowHeight
-       48 × BAR_H_RATIO 0.42), a 2 px gap (planner, 2026-11-23 again: "a
+       48 × BAR_H_RATIO 0.48), a 2 px gap (planner, 2026-11-23 again: "a
        little less gap, and point between the arrow's end and the bar"), then
        a HOLLOW arrow (white fill, black outline) pointing left into the gap.
        Hotspot = the middle of the gap (bar ends at x 5, the tip's outline
@@ -26237,7 +26247,7 @@ select.pl-groupby { width : 100%; max-width : 100%; font-size : 12px; text-align
 /* ------------------------------------------------------------------ */
 /* Order bars (document 10)                                           */
 /* ------------------------------------------------------------------ */
-/* FastReact-style bars: barHeight = rowHeight × 0.42 (BAR_H_RATIO in
+/* FastReact-style bars: barHeight = rowHeight × 0.48 (BAR_H_RATIO in
    AppConfig.js — keep the two equal), hugging the row's top line. --mb-row-h
    follows the current rowHeight (vertical zoom), so the ratio holds at every
    zoom, and the height is identical in normal / selected / hovered /
@@ -26248,7 +26258,7 @@ select.pl-groupby { width : 100%; max-width : 100%; font-size : 12px; text-align
     transition : none !important;
     --b-sch-event-transition : none;
     /* Keep Bryntum's per-row `top` so bars stay on their assigned line */
-    height     : calc(var(--mb-row-h, 48px) * 0.42) !important;
+    height     : calc(var(--mb-row-h, 48px) * 0.48) !important;
     margin-top : 0;   /* bar sticks to the row's top line (common rule) */
     /* a tiny piece at a narrow zoom still has a measurable box — the
        resize feature's handle maths needs a positive width */
@@ -26790,6 +26800,7 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
 /* Order bars: one line of buyer/order info, starting at the bar's LEFT edge
    (vertically centred) — the text begins where the bar begins, not mid-bar */
 .mb-bar-center {
+    font-size : 10px;
     height          : 100%;
     display         : flex;
     align-items     : center;
@@ -26800,7 +26811,7 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
 /* Best-fit label of a small bar (barLabelFit.mjs): the text starts at the
    bar's very edge, is cut at its end without "…", sits above the learning-
    curve hatch, and takes a second line (order / style) when the bar is tall
-   enough — the font size comes from the renderer (10 → 8 px) */
+   enough — all strip labels use 10 px */
 .mb-bar-center.mb-bar-tiny {
     flex-direction  : column;
     align-items     : flex-start;

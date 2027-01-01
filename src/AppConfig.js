@@ -17,7 +17,7 @@ import { fitBarLabel, tinyLabelLines, TINY_MAX_WIDTH } from './barLabelFit.mjs';
 // Bar height as a share of the row (CSS --mb-row-h × this; the drop ghost and
 // the best-fit label use the same figure). Was ½ the row; the planner wanted
 // the bars "pressed a little" (2026-11-21) — they hug the row's top line.
-export const BAR_H_RATIO = 0.42;
+export const BAR_H_RATIO = 0.48;
 
 // ---------------------------------------------------------------------------
 // EXPANDED ROWS (FastReact's ▲ / ▼ on every line and Holding Row — planner,
@@ -998,7 +998,9 @@ export function computeInsertStart(scheduler, lineId, desired, dur, excludeId) {
         // Before the day's first hour -> that day's first hour
         start = startOfWorkDay(start);
     }
-    for (let guard = 0; guard < 20; guard++) {
+    // Snap back across a tiny gap only once. Re-selecting the bar
+    // that ends exactly at start used to mask locked bars ahead.
+    for (let guard = 0; guard <= bars.length; guard++) {
         const end  = endOfWork(start, dur);
         const obst = bars.find(ev =>
             // a bar that started earlier and still runs across the drop point
@@ -1007,7 +1009,8 @@ export function computeInsertStart(scheduler, lineId, desired, dur, excludeId) {
             // a bar is how planners put a bar "next to" another one — the
             // earlier bar must never be pushed back for that (planner rule);
             // only the bars that start at / after the drop point move later
-            (ev.startDate < start && ev.endDate.getTime() + NEAR_MS > start.getTime())
+            (ev.startDate < start && (ev.endDate > start ||
+                (guard === 0 && ev.endDate < start && ev.endDate.getTime() + NEAR_MS > start.getTime())))
             // locked/completed bars block anywhere inside the span
             || (isFixed(ev) && ev.startDate < end && ev.endDate > start));
         if (!obst) return { start, end, snapped, blockedBy };
@@ -3361,7 +3364,7 @@ export const schedulerProConfig = {
                 order   : barOrderNo(rr) || '',
                 date    : rr.ship ? fmtDateDdMonRr(orderDeliveryOf(rr.ship)) : ''
             });
-            tiny = fitBarLabel({ ...ident, width : w, height : (this.rowHeight || 48) * BAR_H_RATIO, measure : t => labelEm(this, t) });
+            tiny = fitBarLabel({ ...ident, base : 10, min : 10, width : w, height : (this.rowHeight || 48) * BAR_H_RATIO, measure : t => labelEm(this, t) });
         }
         // Learning-curve ramp: hatched overlay on the bar's head — a shade on
         // top of (never replacing) the status/risk colour — plus a small
