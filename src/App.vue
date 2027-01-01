@@ -1,4 +1,5 @@
 <script setup>
+import { allocationPreview, orderKey } from './unitAllocation.mjs';
 import { demandSummary, matchesOrder, carryBox, planBalance } from './findQuantities.mjs';
 import { ref, shallowRef, computed, watch, onMounted, toRaw } from 'vue';
 import { BryntumSchedulerPro } from '@bryntum/schedulerpro-vue-3';
@@ -10548,6 +10549,9 @@ function dedupeConfirmBars(s) {
         if (typ !== 'confirm' && typ !== 'projection') continue;
         const code = String(raw.mbmOrder || '').trim().toLowerCase();
         if (!code || code === 'mbm-0') continue;
+        // Never shrink production lines to make room for their own GSL
+        // duplicate on hold. These require the joint preview in Find.
+        if (raw.unitAllocation) continue;
         const lid = lineIdOf(s, ev, idx);
         if (!lid) continue;
         let g = groups.get(code);
@@ -10640,7 +10644,11 @@ function dedupeConfirmBars(s) {
         if (left > 0) out.left.push({ order : g.code, excess : left });
         if (changes.length) todo.push({ g, plan : { changes }, total, projPieces : proj.length });
     }
+    return applyStripReductions(s, todo, out);
+}
+function applyStripReductions(s, todo, out) {
     if (!todo.length) return out;
+    const factor = planQtyOf(1000) / 1000;
     pushUndo(s, 'duplicate bars of an order');
     const gone = [];
     const touched = new Set();
@@ -20088,6 +20096,52 @@ const findPlanSummary = computed(() => {
         last  : ends.length ? fmtDate(new Date(Math.max(...ends))) : '—'
     };
 });
+// Always include the whole unit, even when Find is filtered to a
+// single PO, floor, line or parent. Re-read the store before applying.
+function unitReview(s, allocation) {
+    if (!s || !allocation || allocation.unit !== Number(currentUnitId.value)) return null;
+    const codes = new Set(allocation.codes);
+    const bars = [], idx = buildLineIndex(s), lock = qtyLockWindow();
+    for (const ev of s.eventStore.records) {
+        const raw = ev.data?.raw;
+        if (!raw || raw.stage || !codes.has(orderKey(raw.mbmOrder))) continue;
+        const lid = lineIdOf(s, ev, idx);
+        if (!lid || raw.offBoard) return null;
+        const hold = isHoldId(lid);
+        bars.push({ ev, raw, lid, hold, key : String(ev.id), start : +ev.startDate,
+            fixed : lockedBar(ev) || raw.apLocked || (!hold && lock && overlapsLock(ev.startDate, ev.endDate, lock)),
+            made : [raw.made, raw.erpMade, raw.erpSeen, raw.erpAhead, raw.erpSeenAhead, raw.madeBase, raw.progress].some(v => Number(v) > 0),
+            qty : Number(raw.qty), proj : orderTypeOf(raw.po, raw.orderType) === 'projection', ...barRowsOf(raw) });
+    }
+    if (!bars.length || bars.some(b => !Number.isSafeInteger(b.qty) || b.qty < 0)) return null;
+    return { allocation, bars, ...allocationPreview(bars, allocation.qty) };
+}
+const findAllocation = computed(() => {
+    const rows = findResults.value.filter(r => !r.off);
+    const a = rows[0]?.rec?.data?.raw?.unitAllocation;
+    if (!a || rows.some(r => !a.codes.includes(orderKey(r.code)))) return null;
+    return unitReview(getInstance(), a);
+});
+function reviewAllocation() {
+    const s = getInstance();
+    if (boardFrozenNow() || whatIfActive.value || carried.value) return toast('Open an editable live board first', 'warn');
+    const p = unitReview(s, findAllocation.value?.allocation);
+    if (!p || !p.excess) return toast('Run Find again to refresh the allocation', 'warn');
+    if (p.left) return toast('Locked or started strips prevent a full correction. No changes made.', 'warn');
+    const byId = new Map(p.bars.map(b => [b.key, b]));
+    const lines = p.changes.map(c => {
+        const b = byId.get(c.key);
+        return `${b.raw.mbmOrder} · ${b.hold ? 'Holding Row' : lineLabel(s,b.lid)} · ${b.key}: ${fmtQty(b.qty)} → ${fmtQty(c.qty)}`;
+    });
+    if (!window.confirm([`${p.allocation.parent} · unit allocation ${fmtQty(p.allocated)} + 3% = ${fmtQty(p.limit)}`,
+        ...lines, 'Zero removes the strip. Apply to this board? Review before Save.'].join('\n'))) return;
+    const changes = p.changes.map(c => ({ ...c, rows : byId.get(c.key).ids }));
+    applyStripReductions(s, [{ g : { code : p.allocation.parent, bars : p.bars }, plan : { changes },
+        total : p.allocated, projPieces : p.bars.filter(b => b.proj).length }], { orders : [], removed : 0, cut : 0 });
+    syncOrdersListFromBoard();
+    runFind();
+    toast('Allocation adjusted locally. Review before Save or use Undo.', 'ok');
+}
 const findOrderSummary = computed(() => {
     const rows = findResults.value;
     if (!rows.length) return null;
@@ -20145,7 +20199,8 @@ function findReportHtml() {
     return `<h2 style="margin:0 0 4px">Find strips — ${esc(currentBoard.value?.name || currentBoard.value?.unitName || 'board')}</h2>
 <div style="margin:0 0 8px;font-size:9pt">${esc(findCriteriaText())} · <b>${findLiveCount.value}</b> strip(s)${findOffCount.value ? ` + <b>${findOffCount.value}</b> row(s) not on the board` : ''} · Plan qty <b>${fmtQty(findTotalQty.value)}</b> · ${esc(new Date().toLocaleString())}</div>
 ${(() => { const p = findPlanSummary.value, o = findOrderSummary.value; if (!p || !o) return ''; return `<table style="margin:0 0 8px;width:auto"><tr><th colspan="2">Order summary</th><th colspan="2">Plan summary</th></tr>
-${o.output == null ? '' : `<tr><td>ERP sewn (all units through yesterday)</td><td>${fmtQty(o.output)}</td><td>Matched plan above 3% allowance</td><td>${fmtQty(o.excess)}</td></tr>`}
+${findAllocation.value ? `<tr><td>Unit allocation</td><td>${fmtQty(findAllocation.value.allocated)}</td><td>All linked strips / limit incl. 3%</td><td>${fmtQty(findAllocation.value.onLines + findAllocation.value.holding)} / ${fmtQty(findAllocation.value.limit)}</td></tr>` : ''}
+${o.output == null ? '' : `<tr><td>ERP sewn (all units through yesterday)</td><td>${fmtQty(o.output)}</td><td>${findAllocation.value ? 'Unit excess incl. GSL' : 'Matched plan above 3% allowance'}</td><td>${fmtQty(findAllocation.value?.excess ?? o.excess)}</td></tr>`}
 <tr><td>Orders</td><td style="text-align:right">${o.orders}</td><td>Strips</td><td style="text-align:right">${p.strips}</td></tr>
 <tr><td>POs</td><td style="text-align:right">${o.pos}</td><td>Remain qty (plan ${fmtQty(p.qty)} − complete ${fmtQty(p.done)})</td><td style="text-align:right">${fmtQty(p.remain)}</td></tr>
 <tr><td>Order qty</td><td style="text-align:right">${fmtQty(o.orderQty)}</td><td>On lines / Holding Row (remaining)</td><td style="text-align:right">${p.onLine} (${fmtQty(p.onLineRemain)}) / ${p.hold} (${fmtQty(p.holdRemain)})</td></tr>
@@ -20566,10 +20621,19 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     </table>
                     <div v-else class="fnd-none">Nothing matches — no strip on this board, no order row off it. Change the criteria or press Clear.</div>
                 </div>
+                <div v-if="findAllocation" class="fnd-hint" style="white-space:normal">
+                    <b>{{ findAllocation.allocation.parent }} · whole unit including GSL</b>
+                    · Allocated {{ fmtQty(findAllocation.allocated) }} + 3% = <b>{{ fmtQty(findAllocation.limit) }}</b>
+                    · Lines {{ fmtQty(findAllocation.onLines) }} · Hold {{ fmtQty(findAllocation.holding) }} · Total {{ fmtQty(findAllocation.onLines + findAllocation.holding) }}
+                    <template v-if="findAllocation.excess">
+                        <strong style="color:#a33"> · Over by {{ fmtQty(findAllocation.excess) }}</strong>
+                        <button type="button" class="cal-btn st-btn" @click="reviewAllocation">Review correction</button>
+                    </template>
+                </div>
                 <div v-if="findPlanSummary && findOrderSummary" class="fnd-sums">
                     <div class="fnd-sum-box">
                         <div class="fnd-sum-h">Order summary</div>
-                        <div v-if="findOrderSummary.excess > 0" title="Matched plan above ERP demand plus 3%. Review overlaps and PO rounding before changing any strip." style="color:#9a3412">Above plan allowance +{{ fmtQty(findOrderSummary.excess) }}</div>
+                        <div v-if="!findAllocation && findOrderSummary.excess > 0" title="Matched plan above ERP demand plus 3%. Review overlaps and PO rounding before changing any strip." style="color:#9a3412">Above plan allowance +{{ fmtQty(findOrderSummary.excess) }}</div>
                         <div v-if="findOrderSummary.linked">Linked GSL demand counted in MBM</div>
                         <div v-if="findOrderSummary.output != null" title="Entire ERP order, all units through yesterday. Board completion covers the matched strips only."><span>ERP sewn · all units</span><b>{{ fmtQty(findOrderSummary.output) }}</b></div>
                         <div><span>Orders</span><b>{{ findOrderSummary.orders }}</b></div>

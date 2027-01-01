@@ -20,7 +20,7 @@
 // --------------------------------------------------------------------------
 
 /** the rules version of THIS code (yyyymmdd of the last rule change) */
-export const CLIENT_RULES = 20261229;      // 20261229: production taken back re-fits the strip, notes.planBase
+export const CLIENT_RULES = 20270102;      // Shared unit allocation for parent and GSL strips
 
 /** may a Save sent with rules version `sent` be written by an API that requires `min`? */
 export function saveAllowed(sent, min = CLIENT_RULES) {

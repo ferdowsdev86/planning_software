@@ -470,6 +470,7 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
         // strip stands only on rows whose PO left the ERP (it gives first);
         // orderElse: plan pieces of the order on living strips of other boards
         erpOutput : e.erp_output == null ? undefined : Number(e.erp_output),
+        unitAllocation : e.unit_allocation || undefined,
         orderQtyNow : Number(e.order_qty_now) > 0 ? Number(e.order_qty_now) : undefined,
         rowsDead    : !!e.rows_dead,
         orderElse   : Number(e.order_else) > 0 ? Number(e.order_else) : undefined,

@@ -29,6 +29,8 @@ import { scopeToList } from './osListScope.mjs';
 import { orderCeilings, topUpGap } from './orderCeiling.mjs';
 import { STRIP_DONE_KEY, STRIP_DONE_REASON, STRIP_DONE_SQL, stripDoneNotes, finishedStripRows, groupRowsDone } from './stripDone.mjs';
 import { idListOf, groupHeldRows, ordersCarriedInFull } from './parkedGroupCover.mjs';
+import { allocationIndex, orderKey } from '../src/unitAllocation.mjs';
+import { projectPlan, checkUnitBudget } from './unitBudget.mjs';
 import { CLIENT_RULES, saveAllowed, OLD_CLIENT_ERROR } from '../src/clientRules.mjs';
 import { positionChanged, overlapObstacle, overlapMessage } from './overlapRule.mjs';
 
@@ -475,10 +477,12 @@ async function attachListCeiling(events, boardUnit = null) {
     const idsOf = e => { const n = noteOf(e); return [...new Set([e.planning_order_id, ...(Array.isArray(n.idList) ? n.idList : [])].map(Number).filter(i => i > 0))]; };
     const allIds = [...new Set(events.flatMap(idsOf))];
     const [osAll] = await pool.query(`SELECT os_order_code, mr_order_code, order_qty, os_unit_id FROM \`${OS_DB}\`.os_orders
-                                        WHERE status = 1 AND (os_order_code IN (?) OR mr_order_code IN (?))`, [codes, codes]);
+                                        WHERE status = 1 AND (os_order_code IN (?) OR mr_order_code IN (?) OR mr_order_code IN
+                                          (SELECT mr_order_code FROM \`${OS_DB}\`.os_orders WHERE status=1 AND os_order_code IN (?)))`, [codes, codes, codes]);
     // an empty OS table (a re-load in progress) must not read as "all deleted"
     const [[any]] = await pool.query(`SELECT COUNT(*) AS n FROM \`${OS_DB}\`.os_orders WHERE status = 1`);
     if (!Number(any.n)) return;
+    const allocations = allocationIndex(osAll, OS_UNIT_MAP);
     const unitOfOs = o => OS_UNIT_MAP[Number(o.os_unit_id)] ?? null;
     const osList = boardUnit ? osAll.filter(o => unitOfOs(o) === Number(boardUnit)) : osAll;
     // MBM orders whose active GSL orders are ALL of another unit: this board's list holds none of them
@@ -525,6 +529,11 @@ async function attachListCeiling(events, boardUnit = null) {
         if (!code) continue;
         if (!memo.has(code)) memo.set(code, listCeilingOf(code, { osOrders, mrStatus, carried, returned, elsewhere }));
         const cap = memo.get(code);
+        const key = orderKey(code);
+        const allocation = allocations.parents.get(Number(boardUnit) + '/' + key) || allocations.children.get(key)?.group;
+        if (allocation && allocation.unit === Number(boardUnit)) {
+            e.unit_allocation = allocation;
+        }
         if (cap) { e.list_qty = Math.round(cap.qty); e.list_gsl = Math.round(cap.gsl); }
         if (idsOf(e).some(i => deadRows.has(i))) e.os_dead = true;
     }
@@ -1540,6 +1549,21 @@ async function overlapConflict(conn, projectId, ev, batchIds, visibleIds, stored
     };
 }
 
+async function lockProjectPlan(conn, projectId) {
+    const [projects] = await conn.query('SELECT id FROM planning_projects WHERE id=? FOR UPDATE', [projectId]);
+    if (!projects.length) throw new Error('Unknown planning project');
+    return projectPlan(conn, projectId, savedOrderCodeOf);
+}
+async function validateProjectPlan(conn, projectId, before) {
+    const after = await projectPlan(conn, projectId, savedOrderCodeOf);
+    const conflicts = await checkUnitBudget(conn, before, after, OS_DB, OS_UNIT_MAP);
+    if (!conflicts.length) return;
+    const x = conflicts[0];
+    const error = new Error(`${x.code} · unit ${x.unit}: plan ${x.plan} exceeds allocation ${x.allocated} + 3% (${x.limit}) by ${x.excess}. Check linked orders and Holding Row. Nothing saved.`);
+    error.allocation = conflicts;
+    throw error;
+}
+
 app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
     // a browser tab still running a frontend from before the last rule change
     // never saves a board (clientRules.mjs)
@@ -1592,6 +1616,9 @@ app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
     try {
         mapped = [];
         await conn.beginTransaction();
+
+        // Serialize the before/after check across simultaneous board saves.
+        const previousPlan = await lockProjectPlan(conn, projectId);
 
         // Ids in this batch: their DB rows are stale (about to be rewritten),
         // so they never count as overlap obstacles for each other
@@ -1750,6 +1777,7 @@ app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
         // opened before the ERP moved it) is saved on the Holding Row instead
         unitParked = await parkMovedStrips(conn, { ids : mapped.map(m => m.eventId), erpSewn : erpSewnStrips, release : releaseOrderRows, tag : 'save' });
 
+        await validateProjectPlan(conn, projectId, previousPlan);
         await conn.commit();
         conn.release();
         return res.json({ success : true, requestId, revision : bumpRev(projectId), mapped, adjusted, lockedSkipped, lockedSkippedIds, unitParked });
@@ -1765,7 +1793,7 @@ app.post(`${BASE}/projects/:id/scheduler-sync`, async (req, res) => {
             continue;
         }
         conn.release();
-        return res.status(500).json({ success : false, error : e.message });
+        return res.status(e.allocation ? 409 : 500).json({ success : false, error : e.message, allocation : e.allocation });
     }
     }
 });
@@ -3595,7 +3623,19 @@ app.post(`${BASE}/order-status/reconcile`, async (req, res) => {
     try {
         const by = String(req.body?.by || '').trim();
         if (!(await isPlanningManager(by))) return res.status(403).json({ success : false, error : 'Planning Manager only' });
-        res.json({ success : true, ...(await reconcileOrderStatus(pool, `on demand by ${by}`, { park : true })) });
+        const conn = await pool.getConnection();
+        try {
+            await conn.beginTransaction();
+            const previous = await lockProjectPlan(conn, 1);
+            const result = await reconcileOrderStatus(conn, `on demand by ${by}`, { park : true });
+            await validateProjectPlan(conn, 1, previous);
+            await conn.commit();
+            res.json({ success : true, ...result });
+        } catch (err) {
+            await conn.rollback();
+            if (err.allocation) return res.status(409).json({ success : false, error : err.message, allocation : err.allocation });
+            throw err;
+        } finally { conn.release(); }
     }
     catch (e) { res.status(500).json({ success : false, error : e.message }); }
 });
