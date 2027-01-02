@@ -2593,6 +2593,58 @@ function lateSiblingOf(scheduler, e, r) {
 
 // Bar tooltip tabs (Info / Purchase Orders / Learning Curve / SOP / Raw
 // Material): one delegated click handler for every tooltip instance
+// Fetch only on Material tab activation, independently of cached PO details.
+const materialPending = new Map();
+function materialTable(rows, loading = false) {
+    const escape = v => StringHelper.encodeHtml(String(v ?? ''));
+    const qty = (n,u) => n == null ? 'N/A' : escape(Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 }) + (u ? ' '+u : ''));
+    const cells = rows.map(r => {
+        const day = r.date || r.eta;
+        const date = day ? escape(day.slice(2).split('-').reverse().join('/')) : 'N/A';
+        return `<tr><th>${escape(r.item)}</th><td>${escape(r.booking || 'N/A')}</td>
+          <td class="${r.date ? 'mat-in' : r.eta ? 'mat-due' : ''}">${r.eta ? 'ETA ' : ''}${date}</td>
+          <td>${qty(r.received,r.unit)}</td><td>${qty(r.available,r.unit)}</td></tr>`;
+    }).join('');
+    return `<table class="tip-material"><thead><tr><th>Item</th><th>Booked</th><th>Rcv Dt / ETA</th><th>Rcv Qty</th><th>Available</th></tr></thead>
+      <tbody>${cells || '<tr><td colspan="5">'+(loading ? 'Loading…' : 'N/A')+'</td></tr>'}</tbody></table>
+      <div class="mat-caption">Latest receipt date · Total received · Current inventory</div>`;
+}
+function loadMaterial(root) {
+    const host = root.querySelector('[data-material-order]');
+    const order = host?.dataset.materialOrder;
+    if (!host || !order) return;
+    let request = materialPending.get(order);
+    if (!request) {
+        request = fetch(tipApiBase()+'/store-material?order='+encodeURIComponent(order), { cache: 'no-store' })
+            .then(async response => {
+                if (!response.ok) throw Error('Store lookup failed');
+                const data = await response.json();
+                if (!data.success) throw Error('Store lookup failed');
+                return materialTable(data.rows);
+            })
+            .catch(() => '<div class="mat-due">Store unavailable. Click Material to retry.</div>')
+            .finally(() => materialPending.delete(order));
+        materialPending.set(order, request);
+    }
+    request.then(html => {
+        if (host.isConnected && host.dataset.materialOrder === order) {
+            host.innerHTML = html;
+            if (host.closest('.tip4-panel-on')) fitTip4();
+        }
+    });
+}
+function fitTip4() {
+    try {
+        const tip = uiHooks.instance?.features?.eventTooltip?.tooltip;
+        const el  = tip?.isVisible ? tip.element : null;
+        if (el) {
+            const r = el.getBoundingClientRect(), pad = 8;
+            const x = Math.max(pad, Math.min(r.left, window.innerWidth - pad - r.width));
+            const y = Math.max(pad, Math.min(r.top, window.innerHeight - pad - r.height));
+            if (Math.abs(x - r.left) > 0.5 || Math.abs(y - r.top) > 0.5) tip.setXY(Math.round(x), Math.round(y));
+        }
+    } catch { /* placement only */ }
+}
 let tip4TabsInstalled = false;
 function installTip4Tabs() {
     if (tip4TabsInstalled) return;
@@ -2610,16 +2662,8 @@ function installTip4Tabs() {
         // remain under the pointer — placing it anew could take it away from
         // the pointer and close it) and only slides back inside the window
         // when the new panel runs out of the lower / right edge
-        try {
-            const tip = uiHooks.instance?.features?.eventTooltip?.tooltip;
-            const el  = tip?.isVisible ? tip.element : null;
-            if (el) {
-                const r = el.getBoundingClientRect(), pad = 8;
-                const x = Math.max(pad, Math.min(r.left, window.innerWidth - pad - r.width));
-                const y = Math.max(pad, Math.min(r.top, window.innerHeight - pad - r.height));
-                if (Math.abs(x - r.left) > 0.5 || Math.abs(y - r.top) > 0.5) tip.setXY(Math.round(x), Math.round(y));
-            }
-        } catch { /* placement only */ }
+        if (key === 'rm') loadMaterial(root);
+        fitTip4();
     }, true);
 }
 
@@ -3785,6 +3829,7 @@ function refreshTip4(e, r, data) {
         const root2 = tip.element?.querySelector?.('.mb-tip4');
         root2?.querySelectorAll('.tip4-tab').forEach(b => b.classList.toggle('tip4-tab-on', b.dataset.tab === tab));
         root2?.querySelectorAll('.tip4-panel').forEach(pn => pn.classList.toggle('tip4-panel-on', pn.dataset.panel === tab));
+        if (root2 && tab === 'rm') loadMaterial(root2);
     }
 }
 
@@ -3833,7 +3878,7 @@ function renderTip4(e, r, { detail, poSummary, pending = false }) {
 
             // ERP detail / PO summary: fetched (and session-cached) by fetchTipData
             const s  = detail?.style  || {};
-            const bk = detail?.bookings?.[0] || {};
+            const materialOrder = r.os?.mbm || (r.mbmOrder && barOrderNo(r)) || r.mbmOrder || '';
 
             // Wash status label
             const erpWait = '<span class="tip-dim tip4-wait">⏳ ERP…</span>';
@@ -3849,11 +3894,6 @@ function renderTip4(e, r, { detail, poSummary, pending = false }) {
             const tpHtml = pending ? erpWait : s.techpack
                 ? `<a class="tip-link" href="${ERP_HOST}${enc(s.techpack)}" target="_blank">📎 View techpack</a>`
                 : '<span class="tip-dim">—</span>';
-
-            // Booking status
-            const bkStatus = pending ? erpWait : bk.booking_no
-                ? (bk.is_store_sent ? '<span class="tip-badge tip-ok">✓ Store received</span>' : '<span class="tip-badge tip-pend">Not received</span>')
-                : '<span class="tip-dim">No booking</span>';
 
             const isConfirm  = orderTypeOf(r.po, r.orderType) === 'confirm' || isSwappedConfirmRaw(r);
             const allPos     = tipAllPos(r);
@@ -4198,17 +4238,8 @@ function renderTip4(e, r, { detail, poSummary, pending = false }) {
   <!-- RAW MATERIAL TAB -->
   <div class="tip4-panel" data-panel="rm">
   <div class="tip4-card">
-    <div class="tip4-card-hd">🧵 Raw Material</div>
-    <div class="tip4-card-body">
-      <div class="tip4-rows">
-        <div class="tip4-2col">
-          ${R('Fabric booking', bk.booking_no ? enc(String(bk.booking_no)) : '<span class="t4dim">—</span>')}
-          ${R('Booking ETA', enc(ddMon(bk.booking_eta)))}
-          ${R('Store status', bkStatus)}
-          ${R('Store date', enc(bk.store_receive_date ? ddMon(bk.store_receive_date) : '—'))}
-        </div>
-      </div>
-    </div>
+    <div class="tip4-card-hd">🧵 Gate-in to Inventory</div>
+    <div class="tip4-card-body" data-material-order="${enc(String(materialOrder))}">${materialTable([], !!materialOrder)}</div>
   </div>
   </div>
 

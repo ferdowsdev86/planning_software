@@ -2,6 +2,7 @@
 // MBM ERP Production Planning API (document section 6, minimal subset)
 // Serves scheduler-data / scheduler-sync / unplanned-orders from MySQL
 // ---------------------------------------------------------------------------
+import { storeMaterial } from './storeMaterial.mjs';
 import 'dotenv/config';
 import { mountHighLevel } from './highLevel.mjs';
 import crypto from 'node:crypto';
@@ -2592,6 +2593,20 @@ const pickStyleRowMapped = (rows, orderCode, osMap) => {
     }
     return rows[0] || null;
 };
+app.get(`${BASE}/store-material`, async (req, res) => {
+    const code = String(req.query.order || '').trim().toUpperCase();
+    if (!code || code.length > 128) return res.status(400).json({ success: false });
+    if (dbOffline()) return dbOfflineReply(res);
+    try {
+        const parent = code.startsWith('GSL-') ? (await osOrderMrMap([code])).get(code)?.code : null;
+        const rows = await storeMaterial(pool, parent || code);
+        res.set('Cache-Control', 'no-store').json({ success: true, rows });
+    } catch (err) {
+        console.warn('[store-material]', err.code || err.message);
+        res.status(503).json({ success: false, error: 'Store unavailable' });
+    }
+});
+
 app.get(`${BASE}/order-details`, async (req, res) => {
     const po = req.query.po;
     if (!po) return res.status(400).json({ success : false, error : 'Missing po' });
