@@ -27846,10 +27846,11 @@ body.mb-color-latesplit .b-sch-event.mb-late { box-shadow : none !important; }  
 .tip-material th, .tip-material td { padding: 5px 3px; text-align: right; border-bottom: 1px solid #dce5f1; }
 .tip-material th:first-child { text-align: left; }
 .tip-material thead { background: #edf3fb; }
-.tip-material td:nth-child(2), .tip-material th:nth-child(2) { text-align: center; }
+.tip-material td:nth-child(2), .tip-material th:nth-child(2) { text-align: left; padding-left: 10px; }
+.mb-tip4 .tip-material td:last-child { white-space: nowrap; }
 .tip-material .mat-in { color: #126543; font-weight: 600; }
 .mb-tip4 .mat-due { color: #934700; font-weight: 600; }
-.mat-caption { color: #536787; font-size: 10px; margin-top: 5px; }
+.tip-material .mat-caption { color: #425675; font-size: 10.5px; margin-top: 1px; }
 .tip4-panel { display : none; }
 .tip4-panel.tip4-panel-on { display : block; }
 .t4-empty { color : #8898b0; font-style : italic; padding : 4px 0; }

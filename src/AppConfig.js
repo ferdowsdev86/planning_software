@@ -2598,16 +2598,21 @@ const materialPending = new Map();
 function materialTable(rows, loading = false) {
     const escape = v => StringHelper.encodeHtml(String(v ?? ''));
     const qty = (n,u) => n == null ? 'N/A' : escape(Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 }) + (u ? ' '+u : ''));
+    const date = day => day ? escape(day.slice(2).split('-').reverse().join('/')) : 'N/A';
     const cells = rows.map(r => {
-        const day = r.date || r.eta;
-        const date = day ? escape(day.slice(2).split('-').reverse().join('/')) : 'N/A';
-        return `<tr><th>${escape(r.item)}</th><td>${escape(r.booking || 'N/A')}</td>
-          <td class="${r.date ? 'mat-in' : r.eta ? 'mat-due' : ''}">${r.eta ? 'ETA ' : ''}${date}</td>
-          <td>${qty(r.received,r.unit)}</td><td>${qty(r.available,r.unit)}</td></tr>`;
+        const received = r.received > 0;
+        let status = 'N/A';
+        if (received) {
+            status = `<span class="mat-in">Received · ${date(r.date)}</span>
+              <div class="mat-caption">Total ${qty(r.received,r.unit)} · Available ${qty(r.available,r.unit)}</div>`;
+        } else if (r.booking || r.eta) {
+            status = `<span class="mat-due">Not received</span> · Booked ${escape(r.booking || 'N/A')}`;
+        }
+        return `<tr><th scope="row">${escape(r.item)}</th><td>${status}</td>
+          <td class="${!received && r.eta ? 'mat-due' : ''}">${received ? '—' : date(r.eta)}</td></tr>`;
     }).join('');
-    return `<table class="tip-material"><thead><tr><th>Item</th><th>Booked</th><th>Rcv Dt / ETA</th><th>Rcv Qty</th><th>Available</th></tr></thead>
-      <tbody>${cells || '<tr><td colspan="5">'+(loading ? 'Loading…' : 'N/A')+'</td></tr>'}</tbody></table>
-      <div class="mat-caption">Latest receipt date · Total received · Current inventory</div>`;
+    return `<table class="tip-material"><thead><tr><th>Item</th><th>Receive Status</th><th>ETA</th></tr></thead>
+      <tbody>${cells || '<tr><td colspan="3">'+(loading ? 'Loading…' : 'N/A')+'</td></tr>'}</tbody></table>`;
 }
 function loadMaterial(root) {
     const host = root.querySelector('[data-material-order]');
