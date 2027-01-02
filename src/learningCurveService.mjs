@@ -63,7 +63,9 @@ export function buildLineLearning(bars, curve) {
             const isChangeover = runType !== null && key !== runType;
             runType     = key;
             runStartIdx = Number(b.workDayIndex) || 0;
-            runApplied  = isChangeover && period > 0;
+            // A saved changeover can become the first visible bar after
+            // its predecessor completes. Keep that run's original ramp.
+            runApplied  = (isChangeover || b.savedRamp === true) && period > 0;
             const reason = isChangeover ? 'product-change' : 'first-on-line';
             firstRun = firstRun && !isChangeover;
             out.set(b.id, {

@@ -1001,6 +1001,34 @@ app.get(`${BASE}/projects/:id/scheduler-data`, async (req, res) => {
             catch (e) { console.warn(`[scheduler-data] order ceiling skipped: ${e.message}`); }
         }
 
+        // One lookup for the board, including the original orders behind GSL strips.
+        if (!whatIf?.frozen) {
+            const keys = e => {
+                let parent;
+                try { parent = JSON.parse(e.notes || '{}')?.os?.mbm; } catch { /* old notes */ }
+                return [evOrderCode(e), savedOrderCodeOf(e), parent].filter(Boolean);
+            };
+            const codes = [...new Set(events.flatMap(keys))];
+            if (codes.length) {
+                try {
+                    const [logs] = await pool.query(
+                        `SELECT DISTINCT order_code, field FROM planning_order_field_logs
+                         WHERE order_code IN (?) AND field IN ('pcd','shipment_date','order_quantity','smv')`, [codes]);
+                    const changes = new Map();
+                    const labels = { pcd : 'PCD', shipment_date : 'Delivery', order_quantity : 'Qty', smv : 'SMV' };
+                    for (const log of logs) {
+                        if (!changes.has(log.order_code)) changes.set(log.order_code, []);
+                        changes.get(log.order_code).push(labels[log.field]);
+                    }
+                    for (const e of events) {
+                        const fields = [...new Set(keys(e).flatMap(k => changes.get(k) || []))];
+                        if (fields.length) e.erp_fields = fields;
+                    }
+                }
+                catch (err) { console.warn('[scheduler-data] change badges unavailable', err.message); }
+            }
+        }
+
         // ERP labels for the bars on this board (Item / Buyer colour modes)
         const [erpByOrder, buyerShort] = whatIf?.frozen
             ? [whatIf.frozen.erpByOrder || {}, whatIf.frozen.buyerShort || {}]

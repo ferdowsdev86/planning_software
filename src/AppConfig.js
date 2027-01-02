@@ -19,7 +19,7 @@ import { fitBarLabel, tinyLabelLines, TINY_MAX_WIDTH } from './barLabelFit.mjs';
 // Bar height as a share of the row (CSS --mb-row-h × this; the drop ghost and
 // the best-fit label use the same figure). Was ½ the row; the planner wanted
 // the bars "pressed a little" (2026-11-21) — they hug the row's top line.
-export const BAR_H_RATIO = 0.48;
+export const BAR_H_RATIO = 0.60;
 
 // ---------------------------------------------------------------------------
 // EXPANDED ROWS (FastReact's ▲ / ▼ on every line and Holding Row — planner,
@@ -1092,7 +1092,8 @@ export const firstHoldId = scheduler =>
 // fewer bars there (no churn between loads); `freeOnly` answers null when
 // no row is free. A board with one Holding Row keeps it.
 export function pickHoldId(scheduler, start, end, { prefer = null, exclude = null, current = null, freeOnly = false } = {}) {
-    const rows = scheduler?.resourceStore?.records.filter(r => r.data?.holdingRow) || [];
+    const rows = scheduler?.resourceStore?.records.filter(r => r.data?.holdingRow && (r.id !== 'hold-bottom' || prefer === r.id || current === r.id)) || [];
+    if (current === 'hold-bottom' && !prefer) return current;
     if (!rows.length) return 'hold';
     if (prefer && rows.some(r => r.id === prefer)) return prefer;
     if (rows.length === 1) return rows[0].id;
@@ -1383,6 +1384,10 @@ function lcTypeKey(po, lineId, preferred) {
  * actively placed/dropped, via deriveLcForPlacement + applyLineFormulaDuration.
  * Deterministic from the bar sequence — a reload reproduces the same state.
  */
+function savedRamp(raw) {
+    return raw.savedRamp ?? (raw.sop?.lcInside === true && Number(raw.sop?.lcDays) > 0);
+}
+
 export function applyLearningCurves(scheduler, { lineIds = null } = {}) {
     if (!scheduler) return 0;
     lcProfCache = null; // fresh profile master per pass
@@ -1408,6 +1413,7 @@ export function applyLearningCurves(scheduler, { lineIds = null } = {}) {
         const seq = bars.map(ev => ({
             id           : ev.id,
             typeKey      : lcRunKey(ev.data.raw, res.id),
+            savedRamp    : savedRamp(ev.data.raw),
             workDayIndex : workDayIndexOf(ev.startDate)
         }));
         const typeKeyById = new Map(seq.map(x => [x.id, x.typeKey]));
@@ -1611,7 +1617,11 @@ export function deriveLcForPlacement(scheduler, raw, lineId, startDate) {
             && ev.data.raw !== raw._cloneOf   // a preview clone must not see its own bar as the previous one
             && ev.startDate < startDate)
         .sort((a, b) => b.startDate - a.startDate);
-    if (!prevBars.length) { finish({ applied : false, reason : 'first-on-line', dayOffset : 0 }); return; }
+    if (!prevBars.length) {
+        const ramp = savedRamp(raw);
+        finish({ applied : ramp, reason : ramp ? 'product-change' : 'first-on-line', dayOffset : 0 });
+        return;
+    }
     const prevKey = lcRunKey(prevBars[0].data.raw, lineId);
     if (prevKey !== myKey) { finish({ applied : true, reason : 'product-change', dayOffset : 0 }); return; }
     // Same type: walk back to the start of the run and continue its ramp
@@ -1623,7 +1633,7 @@ export function deriveLcForPlacement(scheduler, raw, lineId, startDate) {
         runStart = prevBars[i];
     }
     const offset  = Math.max(0, workDayIndexOf(startDate) - workDayIndexOf(runStart.startDate));
-    const applied = hasChangeoverBefore && offset < curve.period;
+    const applied = (hasChangeoverBefore || savedRamp(runStart.data.raw)) && offset < curve.period;
     finish({ applied, reason : applied ? 'continuation' : 'same-product', dayOffset : Math.min(offset, curve.period) });
 }
 
@@ -3015,7 +3025,7 @@ export const schedulerProConfig = {
                 }
             },
             multiStrip : {
-                text   : 'Multiple strip handling',
+                text   : 'Multiple strip efficiency / Link / Unlink',
                 icon   : 'b-fa b-fa-layer-group',
                 weight : 240,
                 onItem({ eventRecord }) {
@@ -3308,6 +3318,7 @@ export const schedulerProConfig = {
         if (r.erpFlag) renderData.cls.add('mb-erp-flag');
         // parked by hand: the Holding Row's lower lane (CSS shifts the wrap
         // down half a row; automatic parks keep the upper lane)
+        if (r.parked) renderData.wrapperCls?.add('mb-hold-lane');
         if (r.holdManual && r.parked) renderData.wrapperCls?.add('mb-hold-manual');
         // border-color black: the bar's start / end edge is the joint between
         // two orders (CSS .b-sch-event, 2 px) — the inline colour must not
@@ -3381,6 +3392,8 @@ export const schedulerProConfig = {
             : '';
         // Multiple strip handling: live-linked bars carry a small link badge
         const lk = r.lcLink;
+        const changeHtml = r.erpFields?.length
+            ? `<span class="mb-erp-change" title="ERP changes · ${StringHelper.encodeHtml(r.erpFields.join(', '))} · Notes → Order changes">Δ</span>` : '';
         const linkHtml = lk
             ? `<span class="mb-linked-badge${tiny ? ' mb-linked-badge-sm' : ''}" title="${StringHelper.encodeHtml(
                 `Linked Build-Up Curve\nReference: ${lk.refOrder || lk.refId}\nCurve: ${lk.curve || '—'} (v${lk.version || 1}, ${lk.mode || 'copy'})\nLast Updated: ${String(lk.lastSync || lk.linkedAt || '').slice(0, 10)}`)}">🔗</span>`
@@ -3429,12 +3442,12 @@ export const schedulerProConfig = {
             : '';
         if (tiny) {
             return `
-            ${lateHtml}${lcHtml}${linkHtml}${consolHtml}${sibHtml}<div class="mb-bar mb-bar-center mb-bar-tiny" style="font-size:${tiny.font}px">${
+            ${lateHtml}${lcHtml}${changeHtml}${linkHtml}${consolHtml}${sibHtml}<div class="mb-bar mb-bar-center mb-bar-tiny" style="font-size:${tiny.font}px">${
                 tiny.lines.map((t, i) => `<div class="mb-bar-l1${i ? ' mb-bar-t2' : ''}">${StringHelper.encodeHtml(t)}</div>`).join('')
             }</div>`;
         }
         return `
-            ${lateHtml}${lcHtml}${linkHtml}${consolHtml}${sibHtml}<div class="mb-bar mb-bar-center${colorState.mode === 'product' ? ' mb-bar-product' : ''}">
+            ${lateHtml}${lcHtml}${changeHtml}${linkHtml}${consolHtml}${sibHtml}<div class="mb-bar mb-bar-center${colorState.mode === 'product' ? ' mb-bar-product' : ''}">
                 <div class="mb-bar-l1">${inner}</div>
             </div>`;
     },

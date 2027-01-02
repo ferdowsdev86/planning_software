@@ -165,6 +165,7 @@ function buildBoardResources(sewing, stages, effUnitId, effUnitName, holding = n
         : [holdRow('hold', 'Holding Row', floor, null), ...sewing];
     return [
         ...body,
+        ...(sewing.length ? [holdRow('hold-bottom', 'Holding Row · Manual', sewing.at(-1).floor, null)] : []),
         {
             id : 'subtot', name : 'Subtotal Row',
             unit, floor : firstLine?.floor || floor,
@@ -269,6 +270,8 @@ function eventNotesPayload(raw, onHold, unitId = null) {
     // the plan the strip stood on before production touched it (planBase.mjs)
     if (raw.planBase && typeof raw.planBase === 'object' && raw.planBase.days && Object.keys(raw.planBase.days).length) notes.planBase = raw.planBase;
     // SOP-PLN-01 production run (whole days) + milestone snapshot
+    if (raw.lc?.base && !raw.lcManual) notes.savedRamp = raw.lc.base.reason === 'product-change';
+    else if (typeof raw.savedRamp === 'boolean') notes.savedRamp = raw.savedRamp;
     if (Number(raw.sopDur) > 0) notes.sop = { ...(raw.sop || {}), dur : Number(raw.sopDur) };
     // SMV the planner entered because ERP has none for the style
     if (Number(raw.smvManual) > 0) notes.smvManual = Number(raw.smvManual);
@@ -384,6 +387,8 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
             os : { code : osSnap.code, unit : osSnap.unit, style : osSnap.style, buyer : osSnap.buyer, qty : osSnap.qty, odd : osSnap.odd, pcd : osSnap.pcd, ptype : osSnap.ptype } } } });
     }
     const rawOut = {
+        erpFields : e.erp_fields || [],
+        savedRamp : typeof noteGroup.savedRamp === 'boolean' ? noteGroup.savedRamp : undefined,
         os       : osSnap || undefined,
         // floor whose Holding Row the bar was parked on
         holdFloor : noteGroup.holdFloor || null,
@@ -1417,7 +1422,7 @@ export async function loadFromApi(unitId = null) {
         if (!isStage && (parked || unassigned)) {
             const holdRows = resources.filter(r => r.holdingRow);
             const hf = parseEventNotes(e.notes).holdFloor;
-            const holdId = (hf && holdRows.find(r => r.holdFloor === hf)?.id) || holdRows[0]?.id || 'hold';
+            const holdId = (hf && holdRows.find(r => (hf === '@bottom' ? r.id === 'hold-bottom' : r.holdFloor === hf))?.id) || holdRows[0]?.id || 'hold';
             events.push({
                 id         : `db-${e.id}`,
                 dbId       : e.id,
@@ -1772,7 +1777,7 @@ export async function syncToApi(scheduler, { eventIds = null, unitId = null, pla
         const onHold = isHoldId(rid);
         if (!onHold) raw.parked = false;
         // which floor's Holding Row the bar sits on — a reload puts it back there
-        raw.holdFloor = onHold ? (scheduler.resourceStore.getById(rid)?.data?.holdFloor || null) : null;
+        raw.holdFloor = rid === 'hold-bottom' ? '@bottom' : onHold ? (scheduler.resourceStore.getById(rid)?.data?.holdFloor || null) : null;
         if (!onHold) raw.holdManual = false;
         const resourceDbId = resolveResourceDbId(scheduler, rid);
         const eventCode = eventCodeOf(ev, raw);

@@ -1,6 +1,7 @@
 <script setup>
 import { stripEfficiency } from './stripEfficiency.mjs';
 import { allocationPreview, orderKey } from './unitAllocation.mjs';
+import { reportSlice, workingDate, insertEdge } from './planReview.mjs';
 import { demandSummary, matchesOrder, carryBox, planBalance } from './findQuantities.mjs';
 import { ref, shallowRef, computed, watch, onMounted, toRaw } from 'vue';
 import { BryntumSchedulerPro } from '@bryntum/schedulerpro-vue-3';
@@ -2310,7 +2311,13 @@ function resyncBarLengths() {
     const s = getInstance();
     if (!s) { toast('Open a planning board first', 'warn'); return; }
     if (boardReadOnly.value) { toast('🔒 Read only — bar lengths cannot be changed', 'warn'); return; }
-    const { shrunk, grown, pushed, pulled, skipped } = resizeBars(s);
+    if (planLockedByOther.value) { toast(planLockFrozenMsg(), 'warn'); return; }
+    const ids = new Set(lineSel);
+    pushUndo(s, 're-sync line targets');
+    applyLearningCurves(s, { lineIds : ids.size ? [...ids] : null });
+    const { shrunk, grown, pushed, pulled, skipped } = resizeBars(s, ev =>
+        (!ids.size || ids.has(String(lineIdOf(s, ev)))) && Number(ev.data.raw.qty) > (Number(ev.data.raw.made) || 0));
+    clearLineSel(true);
     toast(shrunk || grown
         ? `Bar lengths re-synced: ${shrunk} shortened, ${grown} extended${pushed ? `, ${pushed} follower(s) shifted later` : ''}${pulled ? `, ${pulled} pulled flush` : ''}${skipped ? ` · ${skipped} skipped (no SMV)` : ''} — Save to keep`
         : `All bars already match the production schedule${skipped ? ` · ${skipped} skipped (no SMV)` : ''}`, 'ok');
@@ -2437,6 +2444,8 @@ function loadBoardInline(s, data) {
 }
 
 function applyApiBoardData(s, data) {
+    lineSel.clear();
+    lineSelCount.value = 0;
     boardLoadedUnitId = data.unitId || null;
     // this board's lines become THE line table (another unit's board may
     // have been open before — cached data, same browser session)
@@ -2477,6 +2486,7 @@ function applyApiBoardData(s, data) {
         applyCalendarToBoard({ pack : false, reflow : false });
     }
     removeOrdersWithoutBuyer(s);
+    applyLearningCurves(s);
     expandTimeAxisForEvents(s);
     // RULE (planner, 2026-11-16, made absolute 2026-11-17): a reload shows
     // the plan EXACTLY as it was saved — under no circumstance does a bar
@@ -3233,6 +3243,7 @@ function chApply() {
     // is said out loud — it never looks as if Apply did nothing (planner,
     // 2026-11-22: "I change February's working days to 10 but it cannot
     // update, the colour does not come")
+    clearLineSel(true);
     chOpen.value = false;
     let rs = null;
     const s = getInstance();
@@ -3315,6 +3326,7 @@ async function chApplyToOtherUnit(from, to, timeH) {
         localStorage.setItem(calOverridesKey(cal.id), JSON.stringify(ov));
         if (lineCleared) toast(`${lineCleared} line-specific hour(s) on those dates removed on ${cal.name}`, 'ok');
         toast(chOutcomeText(chAction.value, changedDates, sameDates, timeH, `calendar "${cal.name}" (${cal.unitName}) — that board takes the new hours when it opens`), changedDates.length ? 'ok' : 'warn');
+        clearLineSel(true);
         chOpen.value = false;
     }
     catch (e) { toast(`DB save failed: ${e.message}`, 'error'); }
@@ -3535,6 +3547,7 @@ async function chApplyToLines(from, to, timeH) {
     else {
         toast(chOutcomeText(chAction.value, changedDates, sameDates, timeH, `${names} only, calendar "${calName}" (${other.unitName}) — that board takes the new hours when it opens`), changedDates.length ? 'ok' : 'warn');
     }
+    clearLineSel(true);
     chOpen.value = false;
 }
 
@@ -12341,7 +12354,9 @@ function dpStripDaily(ev, line, planEff = 0) {
         const v = stripDaySah({ manpower : sim.manpower, effPct : eff, effHrs : x.effHrs, dayEffHrs : x.dayHours * x.factor, q : x.q, cap : x.cap });
         if (v > 0) sahMap[k] = v;
     }
-    return { map, effMap, sahMap, effPct : eff };
+    const idleDays = sim.finish && !isHoldId(lid) && ev.data.raw.status !== 'completed'
+        ? sim.days.filter(x => x.date > sim.finish && !x.off && x.cap > 0 && !x.q).map(x => dpDayKey(x.date)) : [];
+    return { map, effMap, sahMap, effPct : eff, idleDays };
 }
 
 const DP_META = [
@@ -12383,6 +12398,22 @@ const dpMode        = ref('day');   // 'day' (≤ 3 months) or 'month' (longer r
 const dpScope       = ref('range'); // 'range' = Day Plan (date-filtered) · 'board' = whole board incl. Holding Row
 const dpReportTitle = computed(() => dpScope.value === 'board' ? 'Board Plan Report' : 'Day Plan Report');
 const dpGroups      = ref([]);
+const dpIdleRows = computed(() => dpGroups.value.flatMap(g =>
+    g.rows.filter(r => r.idleDays?.length).map(r => ({ ...r, lineId : g.lineId }))));
+function reviewIdleLine(row) {
+    const s = getInstance();
+    if (!s || dpAllUnits.value || boardReadOnly.value || planLockedByOther.value) return;
+    const ev = s.eventStore.getById(row.eventId);
+    if (!ev || row.unitId !== boardLoadedUnitId || lineIdOf(s, ev) !== row.lineId || +ev.startDate !== row._start || +ev.endDate !== row._end) {
+        toast('The board has changed. Generate the report again before re-syncing.', 'warn');
+        return;
+    }
+    if (!window.confirm(`Recalculate all open strips on ${row.line} with current hours and learning curves? Adjacent strips may move. Review before saving.`)) return;
+    lineSel.clear();
+    lineSel.add(String(row.lineId));
+    resyncBarLengths();
+    generateDayPlan();
+}
 const dpGeneratedAt = ref('');
 
 const dpAllUnits = ref(false);           // report generated across every unit board
@@ -12686,11 +12717,12 @@ const dpSummary = computed(() => {
     // Working Day = the working days on which a line of the floor has a plan
     // (Total: any line of the report); Plan Layout = the styles that come onto
     // the floor's lines in the range (changeoversOf — the Cost-Benefit count)
+    const reportLines = s?.resourceStore && !dpAllUnits.value ? dpReportLines(s) : [];
     const fHrs = new Map(), planDaysAll = new Set();
     const fHrsOf = k => fHrs.get(k) || fHrs.set(k, { sum : 0, n : 0, days : new Set() }).get(k);
     if (!Number.isNaN(+from) && !Number.isNaN(+to) && from <= to && (+to - +from) < 1830 * 86400000) {
         for (const d = new Date(from); d <= to; d.setDate(d.getDate() + 1)) {
-            if (isOffDay(d)) continue;
+            if (!workingDate(d, reportLines, isLineOffDay, isOffDay)) continue;
             workDays++;
             for (const g of lineGroups) {
                 if (isLineOffDay(d, g.lineId) || !g.totals.planDays?.[dpDayKey(d)]) continue;
@@ -12786,7 +12818,7 @@ const dpLoadCap = computed(() => {
     if (!lines.length || Number.isNaN(+from) || Number.isNaN(+to) || from > to) return null;
     let workDays = 0, lineHours = 0, lineDays = 0, capSah = 0;
     for (const d = new Date(from); d <= to; d.setDate(d.getDate() + 1)) {
-        if (!isOffDay(d)) workDays++;
+        if (workingDate(d, lines, isLineOffDay, isOffDay)) workDays++;
         for (const r of lines) {
             if (isLineOffDay(d, r.id)) continue;
             const h = hmToHours(lineHoursLabel({ id : r.id, hours : r.data.hours }, d));
@@ -13105,8 +13137,10 @@ const dpSahMatrix = computed(() => {
         if (dpMode.value !== 'month') { span.push(d); continue; }
         for (const x = new Date(d.getFullYear(), d.getMonth(), 1); x.getMonth() === d.getMonth(); x.setDate(x.getDate() + 1)) span.push(new Date(x));
     }
-    const work = span.filter(d => !isOffDay(d));
-    const off = new Set(dpMode.value === 'month' ? [] : cols.filter(d => isOffDay(d)).map(d => dpColKey(d)));
+    const reportLines = s?.resourceStore && !dpAllUnits.value ? dpReportLines(s) : [];
+    const works = d => workingDate(d, reportLines, isLineOffDay, isOffDay);
+    const work = span.filter(d => dpDayKey(d) >= dpFrom.value && dpDayKey(d) <= dpTo.value && works(d));
+    const off = new Set(dpMode.value === 'month' ? [] : cols.filter(d => !works(d)).map(d => dpColKey(d)));
     let lines;
     if (dpAllUnits.value || !s?.resourceStore) {
         lines = dpGroups.value.filter(g => !isHoldId(g.lineId)).map(g => ({
@@ -13252,16 +13286,14 @@ function generateDayPlan({ quiet = false } = {}) {
             : orderType === 'confirm' ? 'Confirmed' : 'Provisional';
         // Only the quantity actually planned INSIDE the range counts as
         // Plan Qty for the range report; Allocated Qty stays the full bar
-        const { map : dailyMap, effMap : dailyEff, sahMap : dailySah, effPct : boardEff } = dpStripDaily(ev, line);
+        const { map : dailyMap, effMap : dailyEff, sahMap : dailySah, effPct : boardEff, idleDays } = dpStripDaily(ev, line);
         // Share the board's profile × strip calculation.
         const planEff = Math.round(boardEff);
-        let inRangeQty = 0;
-        if (dpScope.value !== 'board') {
-            const fromKey = dpDayKey(from), toKey = dpDayKey(to);
-            for (const [k, v] of Object.entries(dailyMap)) {
-                if (k >= fromKey && k <= toKey) inRangeQty += v;
-            }
-        }
+        const slice = reportSlice(dailyMap, dpDayKey(from), dpDayKey(to), cmPc,
+            dpScope.value === 'board' ? qty : null);
+        const visibleDays = slice.visible;
+        for (const key of Object.keys(dailySah)) if (!(key in visibleDays)) delete dailySah[key];
+        for (const key of Object.keys(dailyEff)) if (!(key in visibleDays)) delete dailyEff[key];
 
         const inputAt = dpInputDate(raw.matReady, start, lid);
         const row = {
@@ -13287,22 +13319,26 @@ function generateDayPlan({ quiet = false } = {}) {
             status,
             exFty       : fmtDdMon(raw.ship),
             poQty,
-            planQty     : dpScope.value === 'board' ? qty : inRangeQty,
+            planQty     : slice.qty,
             allocQty    : qty,
             cmPc,
             // the order's CM per piece as the ERP holds it (null = none there) —
             // the Cost-Benefit tab earns on this
             cmErp,
-            totalCm     : Math.round(qty * cmPc * 100) / 100,
+            totalCm     : slice.totalCm,
             inputDate   : fmtDdMon(inputAt),
             sewStart    : fmtDdMon(start),
             sewEnd      : fmtDdMon(end),
             manpower    : Number(res?.data?.manpower ?? line.manpower) || 0,
             planEff,
             metric      : 'Plan Qty',
-            days        : dpMode.value === 'month' ? dpCollapseMonths(dailyMap) : dailyMap,
+            days        : dpMode.value === 'month' ? dpCollapseMonths(visibleDays) : visibleDays,
             dayEff      : dailyEff,
-            _dayQty     : dailyMap,     // ymd → pieces (always day keys)
+            eventId     : ev.id,
+            unitId      : boardLoadedUnitId,
+            _end        : +end,
+            idleDays    : idleDays.filter(k => k >= dpDayKey(from) && k <= dpDayKey(to)),
+            _dayQty     : visibleDays,     // ymd → pieces (always day keys)
             _boardEff   : boardEff,     // the strip's plan efficiency, unrounded
             sahR        : 0, mhR : 0    // its SAH and its share of the line's man hours in the range
         };
@@ -13335,7 +13371,7 @@ function generateDayPlan({ quiet = false } = {}) {
             g.totals.days[k] = (g.totals.days[k] || 0) + v;
         }
         // the days this line has a plan on (always day keys, also in month mode)
-        for (const [k, v] of Object.entries(dailyMap)) if (v > 0) g.totals.planDays[k] = true;
+        for (const [k, v] of Object.entries(visibleDays)) if (v > 0) g.totals.planDays[k] = true;
         // Day-wise applied efficiency, plan-qty weighted (Eff % summary row)
         for (const [k, e] of Object.entries(dailyEff)) {
             const q = dailyMap[k] || 0;
@@ -16646,7 +16682,12 @@ function computeCarryPreview(s, rec, clientX, clientY) {
     if (!pointerAt) return floatingCarrySnap(clientX, clientY);
 
     const lineId = res.id;
-    const { start } = previewSpanAtPointer(pointerAt, raw.dur || 1, lineId);
+    let { start } = previewSpanAtPointer(pointerAt, raw.dur || 1, lineId);
+    if (!isHoldingRes(res)) {
+        const edge = insertEdge(barsOnLine(s, lineId, rec.id), pointerAt, clientX - carryGrabPx,
+            d => dateToClientX(s, d), lockedBar);
+        if (edge !== pointerAt) start = edge;
+    }
     // size the ghost by THIS line at THIS point — never larger than the
     // space the bar will really take when it is planned there
     const dur = carryDurOnLine(s, raw, lineId, start);
@@ -17749,19 +17790,26 @@ function pickUp(rec, domEvent, { grab = false, group = null } = {}) {
     const s = getInstance();
     if (!s) return;
     // grabbed on the board: pointer offset inside the bar, left-anchored
-    const barEl = grab && domEvent ? s.getElementFromEventRecord?.(rec) : null;
+    const barEl = domEvent?.target?.closest?.('.b-sch-event-wrap') || s.getElementFromEventRecord?.(rec);
     const barRect = barEl?.getBoundingClientRect?.();
     const barH = Math.max(16, Math.round((s.rowHeight || 48) * BAR_H_RATIO));
     carryHome = null;
     sourceBox = barRect?.width > 0 ? barRect : null;
-    if (barRect && barRect.width > 0) {
+    if (!sourceBox && rec.startDate && rec.endDate) {
+        const left = dateToClientX(s, rec.startDate), right = dateToClientX(s, rec.endDate);
+        if (left != null && right > left) sourceBox = { width : Math.max(3, right - left), height : barH };
+    }
+    if (grab && domEvent && barRect && barRect.width > 0) {
         // the pointer keeps the spot it grabbed (inside the bar), so the bar
         // stays where it is and follows from there — no slide to the pointer
         carryGrabPx = Math.min(barRect.width, Math.max(0, domEvent.clientX - barRect.left));
         carryGrabPy = Math.min(barRect.height - 2, Math.max(2, domEvent.clientY - barRect.top));
         carryHome = { x : domEvent.clientX, y : domEvent.clientY, left : barRect.left, top : barRect.top, width : barRect.width, height : barRect.height };
     }
-    else { carryGrabPx = GRAB_MAX_PX; carryGrabPy = Math.round(barH / 2); }
+    else {
+        carryGrabPx = Math.min(GRAB_MAX_PX, (sourceBox?.width || 32) / 2);
+        carryGrabPy = Math.round((sourceBox?.height || barH) / 2);
+    }
     // qty 0 / no SMV → the bar cannot be moved onto a line
     if (!(Number(raw.qty) > 0)) { toast(`${raw.mbmOrder || raw.po} — quantity is 0, cannot be planned`, 'warn'); return; }
     if (!(Number(raw.smv) > 0) || (raw.smvMissing && !(Number(raw.smvManual) > 0))) { toast(`${raw.mbmOrder || raw.po} — SMV is 0 / missing, cannot be planned (right-click → Recalculate duration to enter it)`, 'warn'); return; }
@@ -18137,8 +18185,9 @@ async function placeCarried(date, resourceRecord) {
         end   = inserted.end;
         // the insert point may differ from the pointed spot (off day, a bar
         // running across it) — hours / ramp differ by date, so re-fit there
-        if (Math.abs(start - raw.start) > 60000) {
+        if (+start !== +raw.start) {
             raw.start = start;
+            deriveLcForPlacement(s, raw, targetId, start);
             applyLineFormulaDuration(s, raw, targetId);
             end = endOfWork(start, raw.dur || 1);
         }
@@ -20418,7 +20467,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <div class="fr-dd-item" @click="openSopPlan">📐 Plan by SOP timeline — backward from ex-factory</div>
                         <div class="fr-dd-item" @click="openPlanGenerator">🧮 Plan generator (S2)</div>
                         <div class="fr-dd-item" @click="compactBoardNoGaps">🧹 Compact lines — remove gaps</div>
-                        <div class="fr-dd-item" @click="resyncBarLengths" title="Re-size every open bar to today's capacity (manpower, hours, efficiency, plan qty, learning curve) — starts stay">📏 Re-sync bar lengths to capacity</div>
+                        <div class="fr-dd-item" @click="resyncBarLengths" title="Re-size every open bar to today's capacity (manpower, hours, efficiency, plan qty, learning curve) — starts stay">📏 Re-sync bar lengths to capacity {{ lineSelCount ? '(' + lineSelCount + ' selected lines)' : '' }}</div>
                         <div class="fr-dd-sep"></div>
                     </template>
                     <div
@@ -21273,6 +21322,13 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             <div class="dp-card"><b>{{ dpGrand.totalCm.toFixed(2) }}</b><span>Total CM</span></div>
                             <div class="dp-card dp-card-eff"><b>{{ dpGrand.avgEff }}%</b><span>Avg Eff</span></div>
                         </div>
+                        <details v-if="dpIdleRows.length" style="padding:6px;background:#fff4d8;color:#794700">
+                            <summary style="cursor:pointer">{{ dpIdleRows.length }} strip(s) have working days booked after the target is met</summary>
+                            <div v-for="(row, i) in dpIdleRows" :key="i">
+                                {{ row.line }} · {{ row.mbm }} · {{ row.idleDays.join(', ') }}
+                                <button v-if="!dpAllUnits && !boardReadOnly && !planLockedByOther" class="cal-btn" @click="reviewIdleLine(row)">Re-sync this line</button>
+                            </div>
+                        </details>
                         <!-- Summary view: factory-style plan summary + buyer-wise + per-floor -->
                         <template v-if="dpView === 'summary'">
                             <div class="dps-wrap">
@@ -24884,7 +24940,7 @@ body {
        FastReact screen beside ours: "make the icon like the red circle, and
        let it point exactly at the GAP between the strip and the arrow"):
        a black stop-bar on the left, 20 px tall (a strip's height: rowHeight
-       48 × BAR_H_RATIO 0.48), a 2 px gap (planner, 2026-11-23 again: "a
+       48 × BAR_H_RATIO 0.60), a 2 px gap (planner, 2026-11-23 again: "a
        little less gap, and point between the arrow's end and the bar"), then
        a HOLLOW arrow (white fill, black outline) pointing left into the gap.
        Hotspot = the middle of the gap (bar ends at x 5, the tip's outline
@@ -26303,6 +26359,7 @@ select.pl-groupby { width : 100%; max-width : 100%; font-size : 12px; text-align
     background : linear-gradient(to bottom, #ffff00 0, #ffff00 50%, #fff8b0 50%, #fff8b0 100%) !important;
 }
 /* a bar parked by hand: wrap shifted down into the lower lane */
+.b-sch-event-wrap.mb-hold-lane { --strip-ratio : 0.48; }
 .b-sch-event-wrap.mb-hold-manual {
     margin-top : calc(var(--mb-row-h, 48px) / 2);
 }
@@ -26345,7 +26402,7 @@ select.pl-groupby { width : 100%; max-width : 100%; font-size : 12px; text-align
 /* ------------------------------------------------------------------ */
 /* Order bars (document 10)                                           */
 /* ------------------------------------------------------------------ */
-/* FastReact-style bars: barHeight = rowHeight × 0.48 (BAR_H_RATIO in
+/* FastReact-style bars: barHeight = rowHeight × 0.60 (BAR_H_RATIO in
    AppConfig.js — keep the two equal), hugging the row's top line. --mb-row-h
    follows the current rowHeight (vertical zoom), so the ratio holds at every
    zoom, and the height is identical in normal / selected / hovered /
@@ -26356,7 +26413,7 @@ select.pl-groupby { width : 100%; max-width : 100%; font-size : 12px; text-align
     transition : none !important;
     --b-sch-event-transition : none;
     /* Keep Bryntum's per-row `top` so bars stay on their assigned line */
-    height     : calc(var(--mb-row-h, 48px) * 0.48) !important;
+    height     : calc(var(--mb-row-h, 48px) * var(--strip-ratio, 0.60)) !important;
     margin-top : 0;   /* bar sticks to the row's top line (common rule) */
     /* a tiny piece at a narrow zoom still has a measurable box — the
        resize feature's handle maths needs a positive width */
@@ -26826,6 +26883,10 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
 .msh-link { color : #1a5dab; }
 
 /* Live-linked bar badge on the board */
+.mb-erp-change {
+    position:absolute; left:0; top:0; z-index:5; background:#ffdf64; color:#352700;
+    font: bold 11px/14px Arial; padding:0 2px; border-radius:0 0 3px 0;
+}
 .mb-linked-badge {
     position : absolute; top : 0; right : 2px; font-size : 9px; line-height : 1;
     z-index : 6; pointer-events : auto; cursor : help;
