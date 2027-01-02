@@ -1,4 +1,5 @@
 <script setup>
+import { monthlyOrders, lateTotals, monthlySummary, latePieces } from './monthlyLatePlan.mjs';
 import { stripEfficiency } from './stripEfficiency.mjs';
 import { allocationPreview, orderKey } from './unitAllocation.mjs';
 import { reportSlice, workingDate, insertEdge } from './planReview.mjs';
@@ -20,7 +21,7 @@ import {
     addCalDays, randSmv, orderColor, mbmOrderNo, orderTypeOf, orderFamilyKey, VIEW_START, VIEW_END,
     nextStartAfter, WORK_MIN_PER_DAY, clampIntoWorkWindow, resolveProfileType, resolveProfileEfficiency,
     computeLineUtil, formulaWorkingDays, isLateVsDelivery, planQtyOf,
-    isLateVsTarget, earliestSewStart, sewTargetDay, SEW_START_AFTER_PCD_DAYS, SEW_END_BEFORE_DELIVERY_DAYS, workingMinutesBetween
+    isLateVsTarget, earliestSewStart, sewTargetDay, orderWashOf, sewCloseDay, PLAN_EXTRA, SEW_START_AFTER_PCD_DAYS, SEW_END_BEFORE_DELIVERY_DAYS, workingMinutesBetween
 } from './planningData.js';
 import { deliveryMonthColor, lineOverrideOf, isLineOffDay, clampIntoLineWorkWindow, clampDropIntoDay, productTypeFor, erpOrderInfo, orderTwinOf, barBuyerOf, barOrderNo, barStyleOf, WORK_SNAP_MIN, planLeftOf } from './planningData.js';
 import { AP_LOCK_DAYS, AP_LOCK_CHOICES, AP_HOLD_SPACE, AP_GROUP_DELIVERY_WINDOW_DAYS, joinsDeliveryGroup, lockWindow, lockHoldReason, overlapsLock, holdReason, remainingToPlan, attributeErpOutput, erpOutputAhead } from './autoPlanRules.mjs';
@@ -782,6 +783,7 @@ const openWindows = computed(() => [
     { id : 'dayplan',  icon : '📄', title : 'Day Plan Report',     open : dpOpen.value,       min : dpMin.value },
     { id : 'avail',    icon : '📦', title : 'Available Order',     open : availOpen.value,    min : availMin.value },
     { id : 'produpd',  icon : '🏭', title : 'Production update',   open : puOpen.value,       min : puMin.value },
+    { id : 'monthlylate', icon : '📊', title : 'Monthly Late Plan', open : monthlyOpen.value, min : monthlyMin.value },
     { id : 'lateplan', icon : '⚠️', title : 'Late plan',           open : lpOpen.value,       min : lpMin.value },
     { id : 'pbpcd',    icon : '⏱', title : 'Plan before PCD',     open : ppOpen.value,       min : ppMin.value },
     { id : 'stripprod', icon : '🏭', title : `Production update — ${spHead.value?.order || 'strip'}`, open : spOpen.value, min : spMin.value },
@@ -802,6 +804,7 @@ function restoreWin(id) {
     if (id === 'dayplan')  dpMin.value = false;
     if (id === 'avail')    availMin.value = false;
     if (id === 'produpd')  puMin.value = false;
+    if (id === 'monthlylate') monthlyMin.value = false;
     if (id === 'lateplan') lpMin.value = false;
     if (id === 'pbpcd')    ppMin.value = false;
     if (id === 'stripprod') spMin.value = false;
@@ -821,6 +824,7 @@ function closeWin(id) {
     if (id === 'orders')   ordersOpen.value = false;
     if (id === 'dayplan')  dpOpen.value = false;
     if (id === 'produpd')  puOpen.value = false;
+    if (id === 'monthlylate') monthlyOpen.value = false;
     if (id === 'lateplan') lpOpen.value = false;
     if (id === 'pbpcd')    ppOpen.value = false;
     if (id === 'stripprod') spOpen.value = false;
@@ -13774,6 +13778,93 @@ ${table}
 }
 
 // ---------------------------------------------------------------------------
+const monthlyOpen = ref(false), monthlyMin = ref(false);
+const monthlyData = ref({ unit : '', rows : [], missing : 0 });
+const monthlyFrom = ref(''), monthlyTo = ref(''), monthlySearch = ref(''), monthlyFocus = ref('');
+const monthlyVisible = computed(() => {
+    const q = monthlySearch.value.trim().toLowerCase();
+    return monthlyData.value.rows.filter(r => (!monthlyFrom.value || r.month >= monthlyFrom.value)
+        && (!monthlyTo.value || r.month <= monthlyTo.value)
+        && (!q || (r.buyer + ' ' + r.code).toLowerCase().includes(q)));
+});
+const monthlyGroups = computed(() => monthlySummary(monthlyVisible.value));
+const monthlySelected = computed(() => monthlyGroups.value.find(g => g.month === monthlyFocus.value));
+const monthlyTotal = computed(() => lateTotals(monthlyVisible.value));
+const monthlyPct = n => n == null ? '—' : n.toFixed(2) + '%';
+const monthlyLabel = k => k ? DP_MONTHS[Number(k.slice(5))-1] + ' ' + k.slice(0,4) : 'Total';
+const monthlyRule = 'Late Qty % = Late Plan Qty ÷ Total Order Qty × 100. Delivery month. Plan includes allowance, so Late Qty % can exceed 100%. Open order qty excludes allowance and includes holding and unplanned demand.';
+const monthlyLead = 'Late pieces are remaining targets after sewing close. Wash or unknown uses 7 working days before delivery, non-wash uses 4.';
+function monthlyRun(reset = false) {
+    openMenu.value = null;
+    const s = getInstance();
+    if (!s || !currentBoard.value) { toast('Open a planning board first', 'warn'); return; }
+    const unit = Number(boardLoadedUnitId || currentBoard.value.unitId);
+    const idx = buildLineIndex(s), pieces = [], parents = new Map();
+    let missing = 0;
+    const codeOf = r => orderKey(r.mbmOrder || r.po || r.id);
+    const events = s.eventStore.records;
+    for (const ev of events) {
+        const a = ev.data?.raw?.unitAllocation;
+        if (a && Number(a.unit) === unit) for (const c of a.codes || []) parents.set(orderKey(c), a);
+    }
+    function add(raw, ev = null) {
+        if (!raw || raw.stage || raw.replaced || raw.offBoard || raw.osDead || ['completed','cancelled','replaced'].includes(raw.status)) return;
+        const own = codeOf(raw);
+        const ship = raw.ship && new Date(raw.ship);
+        if (!own || !ship || !Number.isFinite(+ship)) { missing++; return; }
+        const allocation = parents.get(own);
+        const code = orderKey(allocation?.parent || raw.os?.mbm || orderTwinOf(own)?.twin || own);
+        const lid = ev && lineIdOf(s, ev, idx);
+        const resource = lid && s.resourceStore.getById(lid);
+        const line = resource && !isHoldingRes(resource) && !raw.parked && resource;
+        const base = ev ? Number(raw.baseQty) || (raw.pq3 ? Math.round(raw.qty / (1 + PLAN_EXTRA)) : Number(raw.qty))
+            : Number(raw.orderQty ?? raw.baseQty ?? raw.qty);
+        const p = { code, buyer : dpBuyerOf(raw), ship : ymdOf(ship), base,
+            allocation : allocation?.qty, header : code === own ? (raw.orderQtyNow || raw.orderTotalQty || raw.fullOrderQty) : 0 };
+        if (line) {
+            const target = sewCloseDay(ship, orderWashOf(raw));
+            if (!target) { missing++; return; }
+            target.setHours(23, 59, 59, 999);
+            p.target = ymdOf(target);
+            p.line = line.name || String(lid);
+            p.plan = Math.max(0, (Number(raw.qty) || 0) - (Number(raw.made) || 0));
+            p.late = 0;
+            if (p.plan && ev.endDate > target) {
+                const sim = simulateStrip(s, raw, lid, new Date(ev.startDate), new Date(ev.endDate));
+                p.late = Math.min(p.plan, latePieces(sim.days, target) || (ev.startDate > target ? p.plan : 0));
+            }
+        }
+        pieces.push(p);
+    }
+    for (const ev of events) add(ev.data?.raw, ev);
+    for (const u of unplanned.value) {
+        if (u.unitId && Number(u.unitId) !== unit) continue;
+        if (u.poDetails?.length && u.poDetails.every(po => po?.qty != null || po?.remaining != null)) {
+            for (const po of u.poDetails) add({ ...u, ship : po.ship || u.ship, orderQty : po.qty ?? po.remaining });
+        } else add(u);
+    }
+    monthlyData.value = { unit : currentBoard.value.name || unitLabel(unit), rows : monthlyOrders(pieces), missing };
+    if (reset) monthlyFrom.value = monthlyTo.value = monthlySearch.value = '';
+    monthlyFocus.value = '';
+    monthlyOpen.value = true;
+    monthlyMin.value = false;
+}
+const monthlyCols = ['Delivery month','Orders','Late Orders','Late Orders %','Total Order Qty','Remaining Line Plan','Late Plan Qty','Late Qty %'];
+const monthlyCells = r => [monthlyLabel(r.month), fmtQty(r.orders), fmtQty(r.delayed), monthlyPct(r.orderPct), fmtQty(r.qty), fmtQty(r.plan), fmtQty(r.late), monthlyPct(r.pct)];
+const monthlyDetailCols = ['Order','Buyer','Delivery','Sewing close target','Line','Order Qty','Remaining Line Plan','Late Plan Qty','Late Qty %'];
+const monthlyDetailCells = r => [r.code,r.buyer,r.ship,r.target || '—',r.lines || 'Off line',fmtQty(r.qty),fmtQty(r.plan),fmtQty(r.late),monthlyPct(r.qty ? r.late*100/r.qty : null)];
+function monthlyExport() {
+    const tr = (cells, tag = 'td') => '<tr>' + cells.map(x => '<'+tag+'>'+dpEsc(/^[=+@-]/.test(String(x)) ? "'" + x : x)+'</'+tag+'>').join('') + '</tr>';
+    const html = '<html><head><meta charset="utf-8"></head><body><h2>Monthly Late Plan · '+dpEsc(monthlyData.value.unit)+'</h2><p>'+monthlyRule+' '+monthlyLead+'</p>'
+        + '<table border="1">'+tr(monthlyCols,'th')+[...monthlyGroups.value,monthlyTotal.value].map(r=>tr(monthlyCells(r))).join('')+'</table><br>'
+        + '<table border="1">'+tr(monthlyDetailCols,'th')+monthlyVisible.value.map(r=>tr(monthlyDetailCells(r))).join('')+'</table></body></html>';
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(['\uFEFF'+html], {type:'application/vnd.ms-excel'}));
+    a.download = 'MonthlyLatePlan_'+ymdOf(new Date())+'.xls';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
 // Late plan report (Reports menu; planner, 2026-11-22, spreadsheet format:
 // ERP number · Buyer · Style · Item/Garments type · SMV · Order Qty · PCD ·
 // Delivery · Sewing Close Plan · Delay in Days). One row per ERP order and
@@ -20425,6 +20516,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <div class="fr-dd-item" @click="openProdUpdate">
                         <i class="fa-solid fa-industry fr-dd-fa" aria-hidden="true"></i> Daily production update
                     </div>
+                    <div class="fr-dd-item" @click="monthlyRun(true)"><i class="fa-solid fa-chart-column fr-dd-fa" aria-hidden="true"></i> Monthly Late Plan</div>
                     <div class="fr-dd-item" title="Orders of the loaded board whose planned sewing close is after delivery − 7" @click="openLatePlanReport">
                         <i class="fa-solid fa-triangle-exclamation fr-dd-fa" aria-hidden="true"></i> Late plan
                     </div>
@@ -21875,6 +21967,54 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                 </div>
             </div>
         </div>
+
+        <div v-if="monthlyOpen && !monthlyMin" class="cal-overlay" @click.self="monthlyOpen = false">
+            <div class="cal-dialog od-dialog lp-dialog">
+                <div class="cal-title">
+                    Monthly Late Plan — {{ monthlyData.unit }}
+                    <span class="cal-title-btns">
+                        <span class="cal-x cal-minbtn" @click="monthlyMin = true">—</span>
+                        <span class="cal-x" @click="monthlyOpen = false">✕</span>
+                    </span>
+                </div>
+                <div class="lp-filterbar" style="flex-wrap:wrap">
+                    <label>From <input v-model="monthlyFrom" type="month"></label>
+                    <label>To <input v-model="monthlyTo" type="month"></label>
+                    <input v-model="monthlySearch" type="search" placeholder="Buyer or order">
+                    <button class="dp-act dp-act-gen" @click="monthlyRun()">Refresh</button>
+                    <button class="dp-act" @click="monthlyRun(true)">Reset</button>
+                    <button class="dp-act dp-act-xls" :disabled="!monthlyVisible.length" @click="monthlyExport">Excel</button>
+                </div>
+                <div class="monthly-note">
+                    <strong>{{ monthlyRule }}</strong><br>{{ monthlyLead }}
+                    <div v-if="monthlyData.missing" class="monthly-risk">Excluded {{ monthlyData.missing }} entries with missing order or date information.</div>
+                </div>
+                <div class="st-body od-body dp-body">
+                    <p v-if="monthlyFrom && monthlyTo && monthlyFrom > monthlyTo">Choose an end month on or after the start month.</p>
+                    <p v-else-if="!monthlyGroups.length">No open orders match these filters.</p>
+                    <template v-else>
+                        <table class="st-table lp-table monthly-table">
+                            <thead><tr><th v-for="c in monthlyCols" :key="c">{{ c }}</th></tr></thead>
+                            <tbody>
+                                <tr v-for="g in monthlyGroups" :key="g.month" :class="{ 'monthly-active': monthlySelected === g }">
+                                    <td><button class="monthly-link" :aria-expanded="monthlySelected === g" @click="monthlyFocus = monthlySelected === g ? '' : g.month">{{ monthlySelected === g ? '▾' : '▸' }} {{ monthlyLabel(g.month) }}</button></td>
+                                    <td v-for="(v,i) in monthlyCells(g).slice(1)" :key="i" class="od-num" :class="{ 'monthly-risk': i >= 5 && g.late > 0 }">{{ v }}</td>
+                                </tr>
+                                <tr class="dp-grand"><td v-for="(v,i) in monthlyCells(monthlyTotal)" :key="i" :class="{ 'od-num': i }">{{ v }}</td></tr>
+                            </tbody>
+                        </table>
+                        <div class="monthly-note">{{ monthlySelected ? monthlyLabel(monthlySelected.month) + ' · Order details by delivery date' : 'Select a month to see order details.' }}</div>
+                        <table v-if="monthlySelected" class="st-table lp-table monthly-table">
+                            <thead><tr><th v-for="c in monthlyDetailCols" :key="c">{{ c }}</th></tr></thead>
+                            <tbody><tr v-for="r in monthlySelected.details" :key="r.code+'|'+r.ship">
+                                <td v-for="(v,i) in monthlyDetailCells(r)" :key="i" :class="{ 'od-num': i >= 5, 'monthly-risk': i >= 7 && r.late > 0 }">{{ v }}</td>
+                            </tr></tbody>
+                        </table>
+                    </template>
+                </div>
+            </div>
+        </div>
+
 
         <!-- Late plan report: orders of the loaded board that close after delivery − 7 -->
         <div v-if="lpOpen && !lpMin" class="cal-overlay" @click.self="lpOpen = false">
@@ -25111,6 +25251,13 @@ body {
 .cal-dialog.sp-dialog { width : 640px; }
 .sp-dialog .sp-strip { max-width : 150px; }
 .sp-dialog .sp-in { width : 64px; }
+
+.monthly-note { padding: 9px 12px; background: #f1f5fb; color: #253f60; font-size: 12px; line-height: 1.6; }
+.monthly-table { width: 100%; }
+.monthly-table .monthly-active td { background: #def0ff; }
+.monthly-link { border: 0; background: transparent; color: #104990; font-weight: 700; cursor: pointer; text-decoration: underline; }
+.monthly-risk, .monthly-table td.monthly-risk { color: #ab2717; font-weight: 700; }
+.monthly-table .dp-grand td { background: #e4ebf6; font-weight: 700; }
 
 /* Late plan report */
 .lp-dialog { width : min(1180px, 96vw); }
