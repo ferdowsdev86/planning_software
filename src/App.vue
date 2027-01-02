@@ -12645,7 +12645,7 @@ const dpGrand = computed(() => {
     const g = {
         orders : 0, lines : dpGroups.value.length,
         poQty : 0, planQty : 0, allocQty : 0, totalCm : 0,
-        manpower : 0, avgEff : 0, rangeQty : 0, days : {}
+        manpower : 0, avgEff : 0, days : {}
     };
     let effSum = 0, effW = 0;
     for (const grp of dpGroups.value) {
@@ -12663,7 +12663,6 @@ const dpGrand = computed(() => {
         }
     }
     g.avgEff = dpEffPct(effSum, effW);
-    g.rangeQty = Object.values(g.days).reduce((a, v) => a + v, 0);
     return g;
 });
 
@@ -13551,7 +13550,7 @@ function dpBuildTableHtml({ excel = false } = {}) {
     const range = dpRangeLabel.value + (dpFiltersLabel.value ? ` · ${dpFiltersLabel.value}` : '');
     const summary = `<div style="margin:4px 0 8px;font-size:9pt">
         Orders: <b>${grand.orders}</b> · Lines: <b>${grand.lines}</b> ·
-        Plan Qty: <b>${fmtQty(grand.planQty)}</b> · Qty in range: <b>${fmtQty(grand.rangeQty)}</b> ·
+        Plan Qty: <b>${fmtQty(grand.planQty)}</b> ·
         Total CM: <b>${grand.totalCm.toFixed(2)}</b> · Avg Eff: <b>${grand.avgEff}%</b></div>`;
     return {
         unit  : dpUnitName.value,
@@ -21321,7 +21320,6 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                             <div class="dp-card"><b>{{ dpGrand.orders }}</b><span>Orders</span></div>
                             <div class="dp-card"><b>{{ dpGrand.lines }}</b><span>Lines</span></div>
                             <div class="dp-card"><b>{{ fmtQty(dpGrand.planQty) }}</b><span>Plan Qty</span></div>
-                            <div class="dp-card"><b>{{ fmtQty(dpGrand.rangeQty) }}</b><span>Qty in range</span></div>
                             <div class="dp-card"><b>{{ dpGrand.totalCm.toFixed(2) }}</b><span>Total CM</span></div>
                             <div class="dp-card dp-card-eff"><b>{{ dpGrand.avgEff }}%</b><span>Avg Eff</span></div>
                         </div>
