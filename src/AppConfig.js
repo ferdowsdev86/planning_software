@@ -1,3 +1,4 @@
+import { orderNumbers } from './findQuantities.mjs';
 import { stripEfficiency } from './stripEfficiency.mjs';
 import { DateHelper, StringHelper } from '@bryntum/schedulerpro';
 import {
@@ -3284,11 +3285,12 @@ export const schedulerProConfig = {
             if (!hit) renderData.wrapperCls?.add('mb-search-dim');
         }
         else if (q) {
+            const code = mbmOrderNo(r.po, r.mbmOrder);
             const hay = [
                 r.buyer, barBuyerOf(r), r.po, r.style, r.status, r.productType, buyerShortOf(r.buyer), buyerShortOf(barBuyerOf(r)), itemLabelOf(r),
                 orderTypeOf(r.po, r.orderType), barDisplayLine(r), barStyleLine(r), e.name,
                 // an OS order is found by either number / either style
-                mbmOrderNo(r.po, r.mbmOrder), barOrderNo(r), barStyleOf(r)
+                ...orderNumbers(code, r, erpOrderInfo[code], uiHooks.unitId), barOrderNo(r), barStyleOf(r)
             ].join(' ').toLowerCase();
             const hit = hay.includes(q);
             renderData.cls.add(hit ? 'mb-search-hit' : 'mb-search-dim');

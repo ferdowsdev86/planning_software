@@ -19691,6 +19691,7 @@ const pickColorMode = m => {
 
 const boardSearch = ref('');
 watch(boardSearch, q => {
+    if (q.trim() && searchState.ids) clearFind(true);
     searchState.query = q;
     const s = getInstance();
     s?.refreshWithTransition?.() ?? s?.refreshRows?.();
@@ -19704,7 +19705,7 @@ watch(boardSearch, q => {
 // plain text = contains). Matches are highlighted, the rest dimmed, the
 // result list jumps to a bar, Next / Prev walk the matches in board order.
 // ---------------------------------------------------------------------------
-const FIND_BLANK = () => ({ linked : false, style : '', order : '', product : '', buyer : '', shipFrom : '', shipTo : '', floor : '', unit : '' });
+const FIND_BLANK = () => ({ style : '', order : '', product : '', buyer : '', shipFrom : '', shipTo : '', floor : '', unit : '' });
 const findOpen    = ref(false);
 const findForm    = ref(FIND_BLANK());
 const findResults = ref([]);           // [{ id, order, po, style, color, buyer, qty, line, floor, start, ship }]
@@ -19729,17 +19730,19 @@ function findRowInfo(s, ev) {
     // an OS order (GSL-…) shows its MBM order and that order's buyer too
     const code = mbmOrderNo(raw.po, raw.mbmOrder);
     const tw = orderTwinOf(code);
+    const linked = tw.twin || raw.unitAllocation?.parent || raw.os?.mbm;
+    const parent = linked !== code ? linked : null;
     // a merged strip carries the PO rows of several colours: every colour is
     // named, not only the anchor row's (27H1LEV034: 4,903 pcs of four colours
     // read "00ADN-0015", whose order qty is 1,808)
     const cols = stripColours(raw);
     return {
-        parent : tw.twin || raw.os?.mbm, header : raw.orderQtyNow || erpOrderInfo[code]?.os?.qty,
+        parent, header : raw.orderQtyNow || erpOrderInfo[code]?.os?.qty,
         erpOutput : raw.erpOutput,
         id : String(ev.id), rec : ev, code : String(code || '').trim(),
         colors : cols.length > 1 ? cols : null,
         // MBM order first, the GSL number beside it — the same face as the bar
-        order : tw.twin ? `${tw.twin} / ${code}` : code, po : raw.po || '',
+        order : parent ? `${parent} / ${code}` : code, po : raw.po || '',
         style : tw.twinStyle && tw.twinStyle !== String(raw.style || '') ? `${tw.twinStyle} / ${raw.style || '—'}` : (raw.style || '—'), color : cols.length > 1 ? cols.map(c => c.color).join(', ') : (raw.color || ''),
         buyer : tw.twinBuyer && tw.twinBuyer.toUpperCase() !== String(raw.buyer || '').toUpperCase() ? `${raw.buyer || '—'} / ${tw.twinBuyer}` : (raw.buyer || '—'),
         qty : Number(raw.qty) || 0,
@@ -19863,7 +19866,7 @@ function runFind() {
         // raw.style alone found nothing for the ERP style the row displays
         const os = raw.os && raw.os.code ? raw.os : null;
         if (!findAny(mStyle, [raw.style, tw.twinStyle, os?.style, os?.erpStyle])) continue;
-        if (!matchesOrder(mOrder, info.code, raw, tw.twin || os?.mbm, f.linked)) continue;
+        if (!matchesOrder(mOrder, info.code, raw, erpOrderInfo[info.code], currentUnitId.value)) continue;
         if (!findAny(mProd,  [`${raw.style || ''} :: ${raw.color || ''}`, `${tw.twinStyle || ''} :: ${raw.color || ''}`, raw.color, raw.productType, raw.product,
             ...stripColours(raw).flatMap(c => [c.color, `${raw.style || ''} :: ${c.color}`])])) continue;
         if (!findAny(mBuyer, [raw.buyer, tw.twinBuyer])) continue;
@@ -19894,7 +19897,7 @@ function runFind() {
             const code = mbmOrderNo(u.po, u.mbmOrder);
             const tw = orderTwinOf(code);
             if (!findAny(mStyle, [u.style, tw.twinStyle])) continue;
-            if (!matchesOrder(mOrder, code, u, tw.twin, f.linked)) continue;
+            if (!matchesOrder(mOrder, code, u, erpOrderInfo[code], currentUnitId.value)) continue;
             if (!findAny(mProd,  [`${u.style || ''} :: ${u.color || ''}`, `${tw.twinStyle || ''} :: ${u.color || ''}`, u.color, u.productType])) continue;
             if (!findAny(mBuyer, [u.buyer, tw.twinBuyer])) continue;
             const ship = u.ship ? new Date(u.ship) : null;
@@ -20209,7 +20212,7 @@ const findOrderSummary = computed(() => {
 function findCriteriaText() {
     const f = findForm.value;
     const parts = [];
-    if (f.order)   parts.push(`Order = ${f.order}${f.linked ? ' (including linked orders)' : ''}`);
+    if (f.order)   parts.push(`Order = ${f.order} (includes linked orders)`);
     if (f.style)   parts.push(`Style = ${f.style}`);
     if (f.product) parts.push(`Product = ${f.product}`);
     if (f.buyer)   parts.push(`Buyer = ${f.buyer}`);
@@ -20572,7 +20575,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                 <input
                     v-model="boardSearch"
                     type="search"
-                    placeholder="Search buyer, PO, style…"
+                    placeholder="Search order, GSL, buyer, PO, style…"
                 >
             </label>
         </div>
@@ -20588,10 +20591,10 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <span class="cal-x" title="Close (Esc)" @click="closeFindPanel">✕</span>
                 </div>
                 <div v-show="!findMin" class="fnd-body">
-                <div class="fnd-hint">Fields in <b>bold</b> accept a wild card find (<code>*</code> = any, <code>?</code> = one character); plain text = contains. <label><input type="checkbox" v-model="findForm.linked" @change="clearFind(true)"> Include linked GSL orders</label></div>
+                <div class="fnd-hint">Fields in <b>bold</b> accept a wild card find (<code>*</code> = any, <code>?</code> = one character); plain text = contains. Search by original order, GSL number or PO.</div>
                 <div class="fnd-grid">
                     <!-- Order first, then Style (planner, 2026-12-05); Order takes the focus on open -->
-                    <label class="fnd-b">Order</label>     <input v-model.trim="findForm.order"   class="cal-in" placeholder="26H1LEV474 or PO number">
+                    <label class="fnd-b">Order</label>     <input v-model.trim="findForm.order"   class="cal-in" placeholder="Original / GSL / PO">
                     <label class="fnd-b">Style</label>     <input v-model.trim="findForm.style"   class="cal-in" placeholder="00AFB or 00A*">
                     <label class="fnd-b">Product</label>   <input v-model.trim="findForm.product" class="cal-in" placeholder="style :: colour / product type">
                     <label class="fnd-b">Buyer</label>     <input v-model.trim="findForm.buyer"   class="cal-in" placeholder="LEVI*">

@@ -1,5 +1,5 @@
 // A subcontract is a share of its parent's demand. The two sets of
-// physical strips must remain visible when linked orders are requested.
+// physical strips stay visible when either order number is searched.
 export function demandSummary(rows) {
     const orders = new Map();
     for (const r of rows) {
@@ -20,10 +20,29 @@ export function demandSummary(rows) {
     return { count : orders.size, qty, linked, output : orders.size === 1 ? orders.values().next().value.output : undefined };
 }
 
-export function matchesOrder(match, code, row, twin, includeLinked) {
-    if (!match) return true;
-    return [code, row.mbmOrder, row.po, row.os?.code, ...(Array.isArray(row.poList) ? row.poList : [])]
-        .some(v => v && match(v)) || !!(includeLinked && twin && match(twin));
+// A GSL strip belongs to its parent, not to other GSL siblings. Only the
+// parent row needs reverse lookup, scoped to the active production board.
+export function orderNumbers(code, row, info = {}, unitId) {
+    const allocation = row.unitAllocation;
+    const twin = typeof info === 'string' ? info : info?.twin;
+    const parent = twin || allocation?.parent || row.os?.mbm;
+    const unit = unitId || allocation?.unit || row.unitId;
+    const onBoard = link => !unit || !link?.unit || Number(link.unit) === Number(unit);
+    const numbers = new Set([code, row.mbmOrder, row.po, onBoard(row.os) && row.os?.code, parent,
+        ...(Array.isArray(row.poList) ? row.poList : [])]);
+    if (!parent || parent === code) {
+        if (allocation?.parent === code && onBoard(allocation) && Array.isArray(allocation.codes)) {
+            for (const id of allocation.codes) numbers.add(id);
+        }
+        for (const os of info?.osOrders || []) {
+            if (onBoard(os)) numbers.add(os.code);
+        }
+    }
+    return [...numbers].filter(Boolean);
+}
+
+export function matchesOrder(match, code, row, info, unitId) {
+    return !match || orderNumbers(code, row, info, unitId).some(v => match(v));
 }
 
 export function carryBox(box, source, x, y, grabX, grabY) {
