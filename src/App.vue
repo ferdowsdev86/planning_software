@@ -17974,7 +17974,7 @@ function resourceFromY(s, clientY, clientX) {
 
 function isSchedPlaceTarget(el) {
     if (!el?.closest) return false;
-    if (el.closest('.fr-toolbar, .fr-banner, .fr-orderbar, .fr-colormenu, .fr-board-loader, .fr-toasts, .fnd-panel, .b-popup, .b-menu, .b-float-root')) {
+    if (el.closest('.fr-toolbar, .fr-banner, .fr-colormenu, .fr-board-loader, .fr-toasts, .fnd-panel, .b-popup, .b-menu, .b-float-root')) {
         return false;
     }
     return !!el.closest('.mb-sched-wrap');
@@ -20761,30 +20761,6 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <div v-if="boardLoadPct > 0" class="fr-board-loader-pct">{{ boardLoadPct }}%</div>
                 </div>
                     </div>
-            </div>
-        </div>
-
-        <!-- Order detail panel : values when a bar is selected, labels otherwise -->
-        <!-- always in the layout: a bar that appears / disappears on selection changed the scheduler's
-             height, and every height change re-fitted the rows (board "jumps" on each click) -->
-        <div class="fr-orderbar" :class="{ 'fr-orderbar-empty' : !order }">
-            <div class="fr-order-row">
-                <span class="fr-order-label"><span class="fr-order-ico">🧵</span><u>Order</u></span>
-                <span class="fr-cell fr-plain"><b>{{ order ? order.po : '—' }}</b></span>
-                <span class="fr-cell fr-link">{{ order ? `${order.buyer} · ${order.style}` : 'select a bar for its order' }}</span>
-                <span class="fr-cell fr-plain">{{ order ? fmtQty(order.qty) + ' pcs' : '—' }}</span>
-                <span class="fr-cell fr-plain">SMV {{ order ? order.smv : '—' }}</span>
-                <span class="fr-cell fr-link">{{ order ? fmtQty(order.reqMin) + ' min' : '—' }}</span>
-                <span class="fr-cell fr-plain">{{ order ? order.dur + ' day(s)' : '—' }}</span>
-                <span class="fr-cell fr-link fr-magenta">Ship {{ order ? fmtDate(order.ship) : '—' }}</span>
-            </div>
-            <div class="fr-order-row">
-                <span class="fr-order-label">-</span>
-                <span class="fr-cell fr-plain">Progress {{ order ? order.progress + '%' : '—' }}</span>
-                <span class="fr-cell fr-plain">Status: {{ order ? order.status : '—' }}</span>
-                <span class="fr-cell fr-plain">Material {{ order ? fmtDate(order.matReady) : '—' }}</span>
-                <span class="fr-cell fr-plain">Risk {{ order?.risk ? `${order.risk.score} (${order.risk.level})` : '—' }}</span>
-                <span class="fr-cell fr-link fr-wide">{{ order?.risk?.reasons?.join(' · ') || '' }}</span>
             </div>
         </div>
 
@@ -27921,54 +27897,6 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
 .mb-prio-3 { background : #9e9e9e; }
 
 .mb-unp-empty { color : #2e7d32; font-weight : bold; text-align : center; padding : 12px 0; }
-
-/* ------------------------------------------------------------------ */
-/* Order detail panel                                                 */
-/* ------------------------------------------------------------------ */
-.fr-orderbar-empty .fr-cell { color : #777; }
-.fr-orderbar {
-    flex           : none;
-    background     : #d4d0c8;
-    border-top     : 1px solid #808080;
-    padding        : 1px 4px;
-    display        : flex;
-    flex-direction : column;
-    gap            : 0;
-    font-family    : Tahoma, Arial, sans-serif;
-    font-size      : 11px;
-}
-
-.fr-order-row {
-    display     : flex;
-    align-items : center;
-    gap         : 14px;
-    height      : 18px;
-    white-space : nowrap;
-    overflow    : hidden;
-}
-
-.fr-order-label {
-    flex        : 0 0 82px;
-    display     : flex;
-    align-items : center;
-    gap         : 4px;
-    font-weight : bold;
-}
-
-.fr-order-ico { font-size : 12px; }
-
-.fr-cell { flex : 0 0 auto; }
-.fr-wide { flex : 0 1 560px; overflow : hidden; text-overflow : ellipsis; }
-
-.fr-plain { color : #000; }
-
-.fr-link {
-    color           : #17356b;
-    text-decoration : underline;
-    cursor          : pointer;
-}
-
-.fr-magenta { color : #b0189c; }
 
 /* ------------------------------------------------------------------ */
 /* Off-day columns: FastReact teal crosshatch                          */
