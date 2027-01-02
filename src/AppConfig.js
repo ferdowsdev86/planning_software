@@ -213,7 +213,7 @@ export function lsJson(key, fallback) {
     return val;
 }
 export function tooltipEfficiency(lineId, productType, fallbackEff) {
-    const fb = Number(fallbackEff) || LINE_BY_ID[lineId]?.eff || 50;
+    const fb = Number(fallbackEff) || LINE_BY_ID[lineId]?.eff || 100;
     try {
         const map = lsJson('mbm-line-prof', {}) || {};
         const list = lsJson('mbm-eff-list', []) || [];
@@ -254,7 +254,7 @@ export function lineCalcParams(scheduler, raw, lineId) {
         }
     }
     const manpower = Number(res?.data?.manpower ?? LINE_BY_ID[lineId]?.manpower) || 50;
-    const lineEff  = Number(res?.data?.eff ?? LINE_BY_ID[lineId]?.eff) || 50;
+    const lineEff  = Number(res?.data?.eff ?? LINE_BY_ID[lineId]?.eff) || 100;
     const baseEff = tooltipEfficiency(lineId, raw.productType, lineEff);
     const mins  = Number(res?.data?.hours) > 0 ? Number(res.data.hours) * 60 : WORK_MIN_PER_DAY;
     return { manpower, effPct : stripEfficiency(baseEff, raw.stripEff), mins };
@@ -2383,7 +2383,7 @@ export function planOrderDrop(scheduler, order, resourceRecord, date) {
     }
     const hint = line || LINE_BY_ID[order.suitable?.[0]] || LINES[0];
     const manpower = Number(resourceRecord.data?.manpower ?? hint?.manpower) || 50;
-    const lineEff  = Number(resourceRecord.data?.eff ?? hint?.eff) || 50;
+    const lineEff  = Number(resourceRecord.data?.eff ?? hint?.eff) || 100;
     const profileEff = lineCalcParams(scheduler, order, resourceRecord.id).effPct;
     const dropWorkMin = Number(resourceRecord.data?.hours) > 0
         ? Number(resourceRecord.data.hours) * 60 : WORK_MIN_PER_DAY;

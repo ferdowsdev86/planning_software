@@ -21,5 +21,5 @@ export function resolveProfileEfficiency(profileValues, productType, fallback) {
     // profile has no figure for the type do _Default / line efficiency apply
     if (tv > 0) return tv;
     if (dv > 0) return dv;
-    return lineEff || 0;
+    return lineEff || 100;
 }

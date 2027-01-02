@@ -128,7 +128,7 @@ export function simulateUnit(unit, today) {
     const lines = (unit.lines || []).map((l, i) => ({
         id : l.id, name : l.name, idx : i,
         manpower : Number(l.manpower) > 0 ? Number(l.manpower) : 50,
-        eff      : Number(l.eff) > 0 ? Number(l.eff) : 50,
+        eff      : Number(l.eff) > 0 ? Number(l.eff) : 100,
         hours    : Number(l.hours) > 0 ? Number(l.hours) : 0,
         busy : [], runs : [], days : new Map(), effs : new Map()
     }));

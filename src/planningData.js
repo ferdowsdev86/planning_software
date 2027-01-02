@@ -568,14 +568,14 @@ export const fmtDateDdMonRrLegacy = d => {
 // machines, efficiency). Available minutes = manpower x working minutes x eff
 // ---------------------------------------------------------------------------
 export const LINES = [
-    { id : 'l1', name : 'Line 01', unit : 'AQL', floor : 'F1', manpower : 60, machines : 62, eff : 55 },
-    { id : 'l2', name : 'Line 02', unit : 'AQL', floor : 'F1', manpower : 55, machines : 58, eff : 50 },
-    { id : 'l3', name : 'Line 03', unit : 'AQL', floor : 'F1', manpower : 60, machines : 64, eff : 60 },
-    { id : 'l4', name : 'Line 04', unit : 'AQL', floor : 'F1', manpower : 48, machines : 50, eff : 45 },
-    { id : 'l5', name : 'Line 05', unit : 'AQL', floor : 'F2', manpower : 70, machines : 72, eff : 58 },
-    { id : 'l6', name : 'Line 06', unit : 'AQL', floor : 'F2', manpower : 52, machines : 55, eff : 52 },
-    { id : 'l7', name : 'Line 07', unit : 'AQL', floor : 'F2', manpower : 65, machines : 68, eff : 55 },
-    { id : 'l8', name : 'Line 08', unit : 'AQL', floor : 'F2', manpower : 45, machines : 47, eff : 48 }
+    { id : 'l1', name : 'Line 01', unit : 'AQL', floor : 'F1', manpower : 60, machines : 62, eff : 100 },
+    { id : 'l2', name : 'Line 02', unit : 'AQL', floor : 'F1', manpower : 55, machines : 58, eff : 100 },
+    { id : 'l3', name : 'Line 03', unit : 'AQL', floor : 'F1', manpower : 60, machines : 64, eff : 100 },
+    { id : 'l4', name : 'Line 04', unit : 'AQL', floor : 'F1', manpower : 48, machines : 50, eff : 100 },
+    { id : 'l5', name : 'Line 05', unit : 'AQL', floor : 'F2', manpower : 70, machines : 72, eff : 100 },
+    { id : 'l6', name : 'Line 06', unit : 'AQL', floor : 'F2', manpower : 52, machines : 55, eff : 100 },
+    { id : 'l7', name : 'Line 07', unit : 'AQL', floor : 'F2', manpower : 65, machines : 68, eff : 100 },
+    { id : 'l8', name : 'Line 08', unit : 'AQL', floor : 'F2', manpower : 45, machines : 47, eff : 100 }
 ];
 
 for (const l of LINES) {

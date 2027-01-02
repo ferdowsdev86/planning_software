@@ -943,7 +943,7 @@ function pgCommit(opt) {
         const qty = Number(qtyS.replace(/,/g, ''));
         const smv = Number(f.smv);
         const manpower = Number(lineRes.data?.manpower ?? LINE_BY_ID[lineRes.id]?.manpower) || 50;
-        const lineEff  = Number(lineRes.data?.eff ?? LINE_BY_ID[lineRes.id]?.eff) || 50;
+        const lineEff  = Number(lineRes.data?.eff ?? LINE_BY_ID[lineRes.id]?.eff) || 100;
         const reqMin = Math.round(qty * smv);
         const dur = formulaWorkingDays(qty, smv, manpower, lineEff);
         const start = new Date(cursor);
@@ -978,7 +978,7 @@ function pgCommit(opt) {
 
 function lineEfficiencyOf(lineId, productType) {
     const profile = profileOfLine(lineId);
-    return resolveProfileEfficiency(profile?.values, productType, LINE_BY_ID[lineId]?.eff) || 50;
+    return resolveProfileEfficiency(profile?.values, productType, LINE_BY_ID[lineId]?.eff) || 100;
 }
 
 function snapToWorkStart(d) {
@@ -1082,7 +1082,7 @@ async function runLiveOrderPlan(s, {
                 id       : r.id,
                 name     : r.name,
                 manpower : Number(r.data.manpower) || base.manpower || 50,
-                eff      : Number(r.data.eff) || base.eff || 50,
+                eff      : Number(r.data.eff) || base.eff || 100,
                 hours    : Number(r.data.hours) || base.hours || 0,
                 freeFrom : new Date(today)
             };
@@ -1602,7 +1602,7 @@ async function runLiveOrderPlan(s, {
         }
         // pieces a line makes per working day for this order (profile / line efficiency)
         const outPerDay = (l, o) => {
-            const eff = stripEfficiency(lineEfficiencyOf(l.id, profOf(o)) || Number(l.eff) || 50, o.stripEff);
+            const eff = stripEfficiency(lineEfficiencyOf(l.id, profOf(o)) || Number(l.eff) || 100, o.stripEff);
             const mins = (Number(l.manpower) || 50) * (Number(l.hours) > 0 ? Number(l.hours) * 60 : WORK_MIN_PER_DAY) * eff / 100;
             return Math.max(1, mins / (Number(o.smv) > 0 ? Number(o.smv) : 18));
         };
@@ -2901,7 +2901,7 @@ function readProfileEff(raw, lid) {
     if (isHoldId(lid)) lid = firstLineIdOf(getInstance());
     const profile = profileOfLine(lid);
     const pType = stripProfileType(raw, lid);
-    return resolveProfileEfficiency(profile?.values, pType, LINE_BY_ID[lid]?.eff) || 50;
+    return resolveProfileEfficiency(profile?.values, pType, LINE_BY_ID[lid]?.eff) || 100;
 }
 
 const propsRouteName = computed(() => {
@@ -4567,7 +4567,7 @@ async function runAutoPlanV2(s, { from = null, to = null, horizonEnd = null, sta
     // hours between the bars, then the open stretch after the last bar
     const lineStates = s.resourceStore.records.filter(r => r.data.lineRow).map(r => {
         const base = LINE_BY_ID[r.id] || {};
-        return { id : r.id, name : r.name, manpower : Number(r.data.manpower) || base.manpower || 50, eff : Number(r.data.eff) || base.eff || 50, hours : Number(r.data.hours) || base.hours || 0, windows : [] };
+        return { id : r.id, name : r.name, manpower : Number(r.data.manpower) || base.manpower || 50, eff : Number(r.data.eff) || base.eff || 100, hours : Number(r.data.hours) || base.hours || 0, windows : [] };
     });
     if (!lineStates.length) { toast('No sewing lines on this board', 'error'); return { planned : 0, late : 0, skipped : true, unplaced : [], held : [], ambiguous : [] }; }
     const idx = buildLineIndex(s);
@@ -8030,15 +8030,8 @@ function lineCanDo(line) {
     return Object.keys(values).filter(k => k !== '_Default' && Number(values[k]) > 0);
 }
 
-// FastReact-style defaults: pocket family runs hotter, several types unset (0)
-function defaultEffFor(name, base) {
-    if (name === '_Default') return base;
-    if (['5 Pocket', '5 Pocket Long', '5 Pocket Short'].includes(name)) return Math.min(200, base + 8);
-    if (['Adaptive Long Sleeve', 'Basic Shirt', 'Blouse', 'Bottom'].includes(name)) return base;
-    if (name === 'BLOUSON') return Math.max(0, base - 15);
-    return 0;
-}
-
+// Zero is a capability marker. Unlisted products use the line default
+// for calculation without becoming eligible for automatic placement.
 const effOpen     = ref(false);
 const effTab      = ref('define');   // 'define' | 'types'
 const effSearch   = ref('');
@@ -8052,7 +8045,7 @@ function seedEffProfiles() {
     return LINES.map(l => ({
         id     : `p-${l.id}`,
         name   : `AQL ${l.name}`,
-        values : Object.fromEntries(PRODUCT_TYPES.map(p => [p.name, defaultEffFor(p.name, l.eff)]))
+        values : Object.fromEntries(PRODUCT_TYPES.map(p => [p.name, p.name === '_Default' || lineCanDo(l).includes(p.name) ? 100 : 0]))
     }));
 }
 
@@ -8091,20 +8084,9 @@ const selProfile = computed(() =>
 
 function ensureProfileValues(p) {
     if (!p.values) p.values = {};
-    // A unit line's profile (MBM / CEIL — from the unit's efficiency sheet)
-    // runs ONLY the products it holds a figure for: no demo defaults
-    const unitProfile = /^(MBM|CEIL) /i.test(String(p.name || ''));
+    if (!(Number(p.values._Default) > 0)) p.values._Default = 100;
     for (const t of PRODUCT_TYPES) {
-        if (p.values[t.name] === undefined) p.values[t.name] = unitProfile ? (t.name === '_Default' ? 60 : 0) : defaultEffFor(t.name, 50);
-    }
-    // Products the chart says this profile's line(s) can run get the line
-    // efficiency when the profile has no figure for them yet
-    for (const [lid, pid] of Object.entries(lineProfileMap.value || {})) {
-        if (pid !== p.id) continue;
-        const base = Number(p.values._Default) || Number(LINE_BY_ID[lid]?.eff) || 50;
-        for (const name of lineCanDo(LINE_BY_ID[lid])) {
-            if (!(Number(p.values[name]) > 0)) p.values[name] = base;
-        }
+        if (p.values[t.name] == null) p.values[t.name] = 0;
     }
     return p;
 }
@@ -8137,9 +8119,14 @@ const effRows = computed(() => {
     if (!p) return [];
     ensureProfileValues(p);
     const q = effSearch.value.trim().toLowerCase();
-    return PRODUCT_TYPES
+    // Include ERP-only names in the editor without adding them to the capability chart.
+    const names = new Set(PRODUCT_TYPES.map(t => t.name));
+    const extra = [...new Set(effList.value.flatMap(x => Object.keys(x.values || {})))]
+        .filter(name => !names.has(name)).sort()
+        .map(name => ({ name, color : '#888' }));
+    return [...PRODUCT_TYPES, ...extra]
         .filter(t => !q || q === '*' || t.name.toLowerCase().includes(q))
-        .map((t, i) => ({ ...t, idx : i, eff : p.values[t.name] ?? 0 }));
+        .map((t, i) => ({ ...t, idx : i, eff : resolveProfileEfficiency(p.values, t.name, 100) }));
 });
 
 // Line-wise summary: the products each line can run (line capability chart)
@@ -8154,7 +8141,7 @@ const lineEffSummary = computed(() => {
         if (profile) ensureProfileValues(profile);
         const products = lineCanDo(l).map(name => ({
             name,
-            eff   : Math.round(resolveProfileEfficiency(profile?.values, name, Number(l.eff) || LINE_BY_ID[l.id]?.eff) || 50),
+            eff   : Math.round(resolveProfileEfficiency(profile?.values, name, Number(l.eff) || LINE_BY_ID[l.id]?.eff) || 100),
             color : PRODUCT_TYPES.find(t => t.name === name)?.color || '#888'
         }));
         return { line : l, products, active : l.active !== false };
@@ -8451,7 +8438,7 @@ function effCopyDown() {
     const from = rows[effSelected.value] ?? rows[0];
     if (!from) return;
     let hit = false;
-    for (const t of PRODUCT_TYPES) {
+    for (const t of rows) {
         if (t.name === from.name) {
             hit = true;
             continue;
@@ -9014,7 +9001,7 @@ function sopLineAverages() {
     const avg = (f, d) => src.length ? src.reduce((a, x) => a + (Number(f(x)) || d), 0) / src.length : d;
     return {
         manpower : avg(x => x.manpower, 50),
-        effPct   : avg(x => x.eff, 50),
+        effPct   : avg(x => x.eff, 100),
         mins     : avg(x => (Number(x.hours) > 0 ? x.hours * 60 : WORK_MIN_PER_DAY), WORK_MIN_PER_DAY)
     };
 }
@@ -22291,7 +22278,8 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                 <th class="ef-mark"></th>
                                 <th class="ef-chip-h"></th>
                                 <th>Product type</th>
-                                <th class="od-num">Efficiency</th>
+                                <th class="od-num">Profile %</th>
+                                <th class="od-num">Effective %</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -22315,6 +22303,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                                         :title="r.name === '_Default' ? 'Line efficiency (planning_resources) — change in Setup → Line eff & hours' : ''"
                                     >
                                 </td>
+                                <td class="od-num"><b>{{ r.eff }}%</b></td>
                             </tr>
                         </tbody>
                     </table>
@@ -22323,7 +22312,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <button class="cal-btn cal-btn-primary st-btn" :disabled="!selProfile" @click="effUpdate">💾 Update</button>
                         <button class="cal-btn st-btn" :disabled="!selProfile" @click="effCopyDown">📋 Copy down</button>
                     </div>
-                    <div class="st-hint">_Default = line efficiency (planning_resources.default_efficiency, read-only) — line capacity সবসময় এটাই ব্যবহার করে · line efficiency বদলাতে Setup → Line eff &amp; hours · এখানে শুধু product type efficiency দিন</div>
+                    <div class="st-hint">_Default = line efficiency (planning_resources.default_efficiency, read-only) — line capacity সবসময় এটাই ব্যবহার করে · line efficiency বদলাতে Setup → Line eff &amp; hours · ০ থাকলে হিসাব Effective % অনুযায়ী হবে। শুধু হিসাবের জন্য ০ বদলালে অটো-প্ল্যানের তালিকা বদলাতে পারে।</div>
                 </div>
 
                 <!-- Lines tab: per-line product capability (line chart) with efficiency % -->
