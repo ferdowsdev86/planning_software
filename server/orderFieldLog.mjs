@@ -65,3 +65,26 @@ export function stripChanges(logs, orders, parent, projection) {
         return header || direct || c.field !== 'smv';
     });
 }
+
+// Input is the PCD-only audit query, newest first. A sync can update the
+// header and many POs together. Preserve separate revisions on later syncs.
+export function pcdStripNotes(changes) {
+    const notes = new Map();
+    for (const c of changes) {
+        const code = String(c.order_code || '').trim();
+        const before = ymd(c.old_value), after = ymd(c.new_value);
+        if (!code || !before || !after || before === after) continue;
+        const key = JSON.stringify([code, before, after, c.changed_at]);
+        const header = String(c.erp_po_id || '').startsWith('proj-');
+        if (notes.has(key)) {
+            if (header) notes.get(key).pcdHeader = true;
+            continue;
+        }
+        notes.set(key, {
+            id : 'pcd-' + c.id, po : 'ORD:' + code, orderCode : code,
+            by : 'ERP', at : c.changed_at, system : true, pcdHeader : header,
+            note : code + ' · ' + orderChangeText({ ...c, field : 'pcd' })
+        });
+    }
+    return [...notes.values()];
+}

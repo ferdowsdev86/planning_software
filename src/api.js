@@ -387,7 +387,6 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
             os : { code : osSnap.code, unit : osSnap.unit, style : osSnap.style, buyer : osSnap.buyer, qty : osSnap.qty, odd : osSnap.odd, pcd : osSnap.pcd, ptype : osSnap.ptype } } } });
     }
     const rawOut = {
-        erpFields : e.erp_fields || [],
         savedRamp : typeof noteGroup.savedRamp === 'boolean' ? noteGroup.savedRamp : undefined,
         os       : osSnap || undefined,
         // floor whose Holding Row the bar was parked on

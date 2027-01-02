@@ -661,13 +661,17 @@ export const stripNotesFor = po => (po ? stripNotes.byPo.get(String(po)) || [] :
 // notes under its MBM order code ("ORD:<code>") — once the confirm PO
 // replaces the projection, the bar still shows the order's notes
 export const noteKeyOf = raw => (raw?.po ? String(raw.po) : (raw?.mbmOrder ? `ORD:${String(raw.mbmOrder).trim()}` : ''));
-export function stripNotesOf(raw) {
+export function stripNotesOf(raw, fresh = null) {
     if (!raw) return [];
-    const own = stripNotesFor(raw.po);
-    const ord = raw.mbmOrder ? stripNotesFor(`ORD:${String(raw.mbmOrder).trim()}`) : [];
-    if (!ord.length) return own;
-    const seen = new Set(own.map(n => n.id));
-    return [...own, ...ord.filter(n => !seen.has(n.id))].sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+    const key = noteKeyOf(raw);
+    const orderKey = raw.mbmOrder ? `ORD:${String(raw.mbmOrder).trim()}` : '';
+    const own = fresh ?? stripNotesFor(key);
+    const ord = key === orderKey ? [] : stripNotesFor(orderKey);
+    // A subcontract strip inherits only the parent's order-level changes.
+    const parent = raw.os?.mbm ? stripNotesFor(`ORD:${String(raw.os.mbm).trim()}`).filter(n => n.pcdHeader) : [];
+    if (!ord.length && !parent.length) return own;
+    return [...new Map([...own, ...ord, ...parent].map(n => [n.id, n])).values()]
+        .sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
 }
 export function setStripNotes(rows) {
     stripNotes.byPo = new Map();
@@ -3392,8 +3396,6 @@ export const schedulerProConfig = {
             : '';
         // Multiple strip handling: live-linked bars carry a small link badge
         const lk = r.lcLink;
-        const changeHtml = r.erpFields?.length
-            ? `<span class="mb-erp-change" title="ERP changes · ${StringHelper.encodeHtml(r.erpFields.join(', '))} · Notes → Order changes">Δ</span>` : '';
         const linkHtml = lk
             ? `<span class="mb-linked-badge${tiny ? ' mb-linked-badge-sm' : ''}" title="${StringHelper.encodeHtml(
                 `Linked Build-Up Curve\nReference: ${lk.refOrder || lk.refId}\nCurve: ${lk.curve || '—'} (v${lk.version || 1}, ${lk.mode || 'copy'})\nLast Updated: ${String(lk.lastSync || lk.linkedAt || '').slice(0, 10)}`)}">🔗</span>`
@@ -3442,12 +3444,12 @@ export const schedulerProConfig = {
             : '';
         if (tiny) {
             return `
-            ${lateHtml}${lcHtml}${changeHtml}${linkHtml}${consolHtml}${sibHtml}<div class="mb-bar mb-bar-center mb-bar-tiny" style="font-size:${tiny.font}px">${
+            ${lateHtml}${lcHtml}${linkHtml}${consolHtml}${sibHtml}<div class="mb-bar mb-bar-center mb-bar-tiny" style="font-size:${tiny.font}px">${
                 tiny.lines.map((t, i) => `<div class="mb-bar-l1${i ? ' mb-bar-t2' : ''}">${StringHelper.encodeHtml(t)}</div>`).join('')
             }</div>`;
         }
         return `
-            ${lateHtml}${lcHtml}${changeHtml}${linkHtml}${consolHtml}${sibHtml}<div class="mb-bar mb-bar-center${colorState.mode === 'product' ? ' mb-bar-product' : ''}">
+            ${lateHtml}${lcHtml}${linkHtml}${consolHtml}${sibHtml}<div class="mb-bar mb-bar-center${colorState.mode === 'product' ? ' mb-bar-product' : ''}">
                 <div class="mb-bar-l1">${inner}</div>
             </div>`;
     },

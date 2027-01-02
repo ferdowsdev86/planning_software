@@ -13,7 +13,7 @@ import { groupAndSplit, deliveryStatus, firstGroupDelivery } from './groupingSer
 import { reconcileSewingOutput, sewKeyOfRow, sewingOutputSql, boardToday } from './sewingOutput.mjs';
 import { sewingActualsSql, normalizeActualRows } from './sewingActuals.mjs';
 import { buildBarHistory } from './barHistory.mjs';
-import { orderFieldChanges, stripChanges } from './orderFieldLog.mjs';
+import { orderFieldChanges, stripChanges, pcdStripNotes } from './orderFieldLog.mjs';
 import { resolveEffectivePcd, projectedEligibility } from './pcdService.mjs';
 import { simulateAllocation, pickCurve } from './planAllocation.mjs';
 import { buildCalendar, simulateBar, prevRunKey } from './prodDayBars.mjs';
@@ -999,34 +999,6 @@ app.get(`${BASE}/projects/:id/scheduler-data`, async (req, res) => {
             catch (e) { console.warn(`[scheduler-data] list ceiling skipped: ${e.message}`); }
             try { await attachOrderCeiling(staying, events); }
             catch (e) { console.warn(`[scheduler-data] order ceiling skipped: ${e.message}`); }
-        }
-
-        // One lookup for the board, including the original orders behind GSL strips.
-        if (!whatIf?.frozen) {
-            const keys = e => {
-                let parent;
-                try { parent = JSON.parse(e.notes || '{}')?.os?.mbm; } catch { /* old notes */ }
-                return [evOrderCode(e), savedOrderCodeOf(e), parent].filter(Boolean);
-            };
-            const codes = [...new Set(events.flatMap(keys))];
-            if (codes.length) {
-                try {
-                    const [logs] = await pool.query(
-                        `SELECT DISTINCT order_code, field FROM planning_order_field_logs
-                         WHERE order_code IN (?) AND field IN ('pcd','shipment_date','order_quantity','smv')`, [codes]);
-                    const changes = new Map();
-                    const labels = { pcd : 'PCD', shipment_date : 'Delivery', order_quantity : 'Qty', smv : 'SMV' };
-                    for (const log of logs) {
-                        if (!changes.has(log.order_code)) changes.set(log.order_code, []);
-                        changes.get(log.order_code).push(labels[log.field]);
-                    }
-                    for (const e of events) {
-                        const fields = [...new Set(keys(e).flatMap(k => changes.get(k) || []))];
-                        if (fields.length) e.erp_fields = fields;
-                    }
-                }
-                catch (err) { console.warn('[scheduler-data] change badges unavailable', err.message); }
-            }
         }
 
         // ERP labels for the bars on this board (Item / Buyer colour modes)
@@ -5827,7 +5799,22 @@ app.get(`${BASE}/strip-notes`, async (req, res) => {
               WHERE deleted_at IS NULL ${po ? 'AND po = ?' : ''}
               ORDER BY created_at DESC, id DESC
               LIMIT 5000`, po ? [po] : []);
-        res.json({ success : true, notes : rows.map(noteDto) });
+        // PCD history is already durable in the ERP audit log. Expose it
+        // as read-only order notes without copying it into editable notes.
+        const notes = rows.map(noteDto);
+        if (!po || po.startsWith('ORD:')) {
+            try {
+                const [changes] = await pool.query(
+                    `SELECT id, order_code, erp_po_id, old_value, new_value, changed_at
+                       FROM planning_order_field_logs
+                      WHERE field = 'pcd' AND order_code IS NOT NULL ${po ? 'AND order_code = ?' : ''}
+                      ORDER BY changed_at DESC, id DESC`, po ? [po.slice(4)] : []);
+                notes.push(...pcdStripNotes(changes));
+                notes.sort((a, b) => String(b.at).localeCompare(String(a.at)));
+            }
+            catch (e) { console.warn('[strip-notes] PCD history unavailable', e.message); }
+        }
+        res.json({ success : true, notes });
     }
     catch (e) { dbFail(res, e); }
 });

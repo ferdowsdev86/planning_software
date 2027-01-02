@@ -15559,6 +15559,7 @@ function spSelectLine(key) {
 const snOpen = ref(false);
 const snRec  = shallowRef(null);
 const snRows = ref([]);
+const snPcd = computed(() => snRows.value.find(n => n.system && n.by === 'ERP'));
 const snText = ref('');
 const snBusy = ref(false);
 const snRaw  = computed(() => eventRawOf(snRec.value));
@@ -15569,6 +15570,7 @@ const snTitle = computed(() => {
 });
 const snUser = () => authUser.value?.username || currentUser.value?.username || authUser.value?.name || '—';
 const snCanDelete = n => {
+    if (n.system) return false;
     const role = authUser.value?.role || currentUser.value?.role || '';
     return n.by === snUser() || /manager|admin/i.test(role);
 };
@@ -15667,7 +15669,8 @@ async function openStripNotes(rec) {
     snBusy.value = true;
     snLoadHistory(rec);
     try {
-        snRows.value = await loadStripNotesDb(key);
+        const [fresh] = await Promise.all([loadStripNotesDb(key), refreshStripNotes()]);
+        if (snRec.value === rec) snRows.value = stripNotesOf(raw, fresh);
     }
     catch (e) { toast(`Notes could not be loaded: ${e.message}`, 'error'); }
     finally { snBusy.value = false; }
@@ -15694,7 +15697,7 @@ async function snAdd() {
         const evId = String(snRec.value?.id || '').replace(/^db-/, '');
         await addStripNoteDb({ po : key, orderCode : raw.mbmOrder || null, eventId : /^\d+$/.test(evId) ? Number(evId) : null, note, user : snUser() });
         snText.value = '';
-        snRows.value = await loadStripNotesDb(key);
+        snRows.value = stripNotesOf(raw, await loadStripNotesDb(key));
         snRefreshHistory();
         await refreshStripNotes();
         toast('Note saved', 'ok');
@@ -15709,7 +15712,7 @@ async function snDelete(n) {
     snBusy.value = true;
     try {
         await deleteStripNoteDb(n.id, snUser());
-        snRows.value = await loadStripNotesDb(noteKeyOf(snRaw.value));
+        snRows.value = stripNotesOf(snRaw.value, await loadStripNotesDb(noteKeyOf(snRaw.value)));
         snRefreshHistory();
         await refreshStripNotes();
     }
@@ -21748,6 +21751,10 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <span><b>Qty</b> {{ fmtQty(snRaw.qty) }}</span>
                         <span><b>Ship</b> {{ snRaw.ship ? fmtDate(snRaw.ship) : '—' }}</span>
                     </div>
+                    <div v-if="snPcd" class="sp-head">
+                        <span><b>ERP</b> {{ snPcd.note }}</span>
+                        <span>{{ snWhen(snPcd.at) }}</span>
+                    </div>
                     <div class="sn-new-row">
                         <textarea v-model="snText" class="cal-in sn-text" rows="3" placeholder="Write a note for this strip… (Ctrl+Enter = save)" :disabled="snBusy" @keydown.ctrl.enter.prevent="snAdd" @keydown.meta.enter.prevent="snAdd"></textarea>
                         <div class="sn-new-side">
@@ -26883,10 +26890,6 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
 .msh-link { color : #1a5dab; }
 
 /* Live-linked bar badge on the board */
-.mb-erp-change {
-    position:absolute; left:0; top:0; z-index:5; background:#ffdf64; color:#352700;
-    font: bold 11px/14px Arial; padding:0 2px; border-radius:0 0 3px 0;
-}
 .mb-linked-badge {
     position : absolute; top : 0; right : 2px; font-size : 9px; line-height : 1;
     z-index : 6; pointer-events : auto; cursor : help;
