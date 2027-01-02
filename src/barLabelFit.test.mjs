@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fitBarLabel, tinyLabelLines, TINY_MAX_WIDTH } from './barLabelFit.mjs';
+import { stripCaption, stripInk, fitBarLabel, tinyLabelLines, TINY_MAX_WIDTH } from './barLabelFit.mjs';
 
 // Tahoma bold is about 0.64 em a digit
 const measure = t => String(t).length * 0.64;
@@ -56,4 +56,23 @@ test('lines by colour mode: the mode\'s text first, the strip\'s identity beside
     // nothing known
     assert.deepEqual(tinyLabelLines('buyer', {}), { primary : 'N/A', secondary : '' });
     assert.ok(TINY_MAX_WIDTH >= 60);
+});
+
+test('Single line prioritizes the order over a long buyer and never collides with quantities', () => {
+    const opts = { full : 'LEVI STRAUSS & CO · 00AZF · 27H1LEV006', compact : 'LEVI · 27H1LEV006',
+        primary : '27H1LEV006', late : 'Late 12,334', lateWidth : 120, measure : t => t.length * 6 };
+    assert.equal(stripCaption({...opts, width:10}).text, '');
+    assert.equal(stripCaption({...opts, width:30}).text, '…V006');
+    assert.deepEqual(stripCaption({...opts, width:80}), {text:opts.primary, balance:'', delay:''});
+    assert.equal(stripCaption({...opts, width:250, lateWidth:42}).delay, '');
+    assert.equal(stripCaption({...opts, width:250}).delay, opts.late);
+    for (let width = 1; width <= 500; width++) {
+        const {text, balance, delay} = stripCaption({...opts, width, remaining:'8,690', count:6});
+        assert.ok(opts.measure(text + balance + delay) + (balance ? 10 : 0) + (delay ? 12 : 0) <= width);
+    }
+});
+
+test('Status colours retain white labels, light buyer colours get dark ink', () => {
+    for (const bg of ['#075db5','#526175','#b92c3a']) assert.equal(stripInk(bg), '#fff');
+    for (const bg of ['#9e9e9e','#f9a825','#ffffff']) assert.equal(stripInk(bg), '#000');
 });

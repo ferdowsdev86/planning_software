@@ -65,3 +65,45 @@ export function tinyLabelLines(mode, { buyer = '', product = '', style = '', ord
         default         : return { primary : ident || buyer || 'N/A', secondary : style && order && order !== style ? order : (ident ? buyer : '') };
     }
 }
+
+// Use the higher-contrast ink for sRGB colour swatches, including custom buyers.
+export function stripInk(hex) {
+    const rgb = /^#?([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i.exec(hex);
+    if (!rgb) return '#fff';
+    const [r,g,b] = rgb.slice(1).map(channel => {
+        const x = parseInt(channel, 16) / 255;
+        return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+    });
+    const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    return (y + 0.05) ** 2 >= 0.0525 ? '#000' : '#fff';
+}
+
+// Reserve separate space for each quantity before choosing a single line.
+// Never truncate a quantity or split an identifier into two stacked lines.
+export function stripCaption({ width, full, compact, primary, suffix = true, late, lateWidth, remaining, count, measure }) {
+    let room = width;
+    const fits = t => !!t && measure(t) <= room;
+    let balance = '', delay = '';
+    if (remaining) {
+        const detailed = count + '× · ' + remaining;
+        if (measure(detailed) + 55 <= room) balance = detailed;
+        else if (measure(remaining) + 10 <= room) balance = remaining;
+        if (balance) room -= measure(balance) + 10;
+    }
+    if (late) {
+        const size = measure(late) + 12;
+        if (size <= lateWidth - (balance ? measure(balance) + 10 : 0) && size + Math.max(42, measure(primary)) <= room) {
+            delay = late;
+            room -= size;
+        }
+    }
+    let text = [full, compact, primary].find(fits) || '';
+    if (!text && primary && room > 0) {
+        // The final digits distinguish otherwise identical order prefixes.
+        for (let n = Math.min(8, primary.length - 1); n >= 3; n--) {
+            const short = suffix ? '…' + primary.slice(-n) : primary.slice(0, n) + '…';
+            if (fits(short)) { text = short; break; }
+        }
+    }
+    return { text, balance, delay };
+}

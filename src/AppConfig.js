@@ -15,7 +15,7 @@ import {
     workDayUnits, planQtyOf, workingMinutesBetween,
     deliveryMonthColor
 } from './planningData.js';
-import { fitBarLabel, tinyLabelLines, TINY_MAX_WIDTH } from './barLabelFit.mjs';
+import { stripInk, stripCaption } from './barLabelFit.mjs';
 // Bar height as a share of the row (CSS --mb-row-h × this; the drop ghost and
 // the best-fit label use the same figure). Was ½ the row; the planner wanted
 // the bars "pressed a little" (2026-11-21) — they hug the row's top line.
@@ -81,19 +81,15 @@ const lateQtyCache = new Map();   // Late strip qty mode: per bar position → q
 // measured on a canvas once per text; the best-fit label of a small bar
 // (barLabelFit.mjs) sizes itself with it
 const labelEmCache = new Map();
-let labelCtx = null, labelFont = null;
-function labelEm(scheduler, text) {
+let labelCtx = null;
+function labelEm(text) {
     const t = String(text ?? '');
     const hit = labelEmCache.get(t);
     if (hit !== undefined) return hit;
     let em = t.length * 0.62;
     try {
         if (!labelCtx) labelCtx = document.createElement('canvas').getContext('2d');
-        if (!labelFont) {
-            const fam = scheduler?.element ? getComputedStyle(scheduler.element).fontFamily : '';
-            labelFont = `bold 20px ${fam || 'Tahoma, "Segoe UI", Verdana, sans-serif'}`;
-        }
-        labelCtx.font = labelFont;
+        labelCtx.font = 'bold 20px Arial, sans-serif';
         em = labelCtx.measureText(t).width / 20;
     }
     catch { /* no canvas: the average character width */ }
@@ -561,10 +557,10 @@ export function styleColorOf(style) {
 // states per bar — Projection order (red) · Delivery delay / late strip
 // (blue) · Before PCD plan (yellow) · On-time delivery (grey)
 export const PLAN_STATE_COLORS = {
-    projection : { bg : '#ee2e24', fg : '#fff', label : 'Projection Order / PO not in ERP' },
-    late       : { bg : '#1e88e5', fg : '#fff', label : 'Delivery Delay (Late Strip)' },
+    projection : { bg : '#b92c3a', fg : '#fff', label : 'Projection Order / PO not in ERP' },
+    late       : { bg : '#075db5', fg : '#fff', label : 'Delivery Delay (Late Strip)' },
     beforePcd  : { bg : '#f9a825', fg : '#222', label : 'Before PCD Plan' },
-    onTime     : { bg : '#9e9e9e', fg : '#fff', label : 'On-Time Delivery' }
+    onTime     : { bg : '#526175', fg : '#fff', label : 'On-Time Delivery' }
 };
 export function planStateOf(raw, startDate, endDate) {
     if (!raw) return 'onTime';
@@ -641,13 +637,7 @@ export function autoBuyerColor(buyer) {
 }
 export const buyerColorOf = buyer => colorState.buyerColors[buyerKey(buyer)] || autoBuyerColor(buyer);
 // white or dark text, whichever reads on the colour
-export function textOnColor(hex) {
-    const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(hex || ''));
-    if (!m) return '#fff';
-    const [r, g, b] = [m[1], m[2], m[3]].map(x => parseInt(x, 16) / 255);
-    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    return lum > 0.6 ? '#222' : '#fff';
-}
+export const textOnColor = stripInk;
 // query = the toolbar quick search (text); ids = the Find panel's result set
 // (multi-criteria) — when set it decides hit / dim, the text query is ignored
 export const searchState = { query : '', ids : null };
@@ -3232,7 +3222,7 @@ export const schedulerProConfig = {
         // summed quantity, the others are hidden (the data stays separate)
         const cg = uiHooks.consol?.get(String(e.id));
         if (cg && !cg.head) { renderData.cls.add('mb-consol-member'); return ''; }
-        let consolHtml = '';
+        let run = null;
         if (cg?.head) {
             let right = null;
             try { right = this.getCoordinateFromDate(cg.lastEnd, true); } catch { right = null; }
@@ -3241,10 +3231,7 @@ export const schedulerProConfig = {
             // the strip shows what is still to sew over the whole run (planner,
             // 2026-11-28: "consolidated → the strip shows the remaining qty")
             // — the same figure as the tooltip's Production · N bars Remaining
-            const run  = consolRunProduction(cg);
-            const encQ = n => StringHelper.encodeHtml(fmtQty(n));
-            // a narrow run shows the figure alone (the bar count is in the title) — the full value always fits
-            consolHtml = `<span class="mb-consol-badge" title="Consolidated — ${cg.count} bars of the same order · ${encQ(run.plan)} pcs · done ${encQ(run.made)} · remaining ${encQ(run.left)}">${renderData.width >= 120 ? `⧉${cg.count} · ` : ''}⏳${encQ(run.left)}</span>`;
+            run = consolRunProduction(cg);
         }
         // The joint of two orders (planner, 2026-11-21, FastReact beside
         // MbmPlan): where the next bar on the line starts where this one ends,
@@ -3287,7 +3274,8 @@ export const schedulerProConfig = {
         renderData.cls.add(`mb-risk-${colorKey}`);
         if (orderTypeOf(r.po, r.orderType) === 'confirm' || isSwappedConfirmRaw(r)) renderData.cls.add('mb-confirm-order');
         if (r.confirmMismatch) renderData.cls.add('mb-qty-mismatch');
-        if (stripNotesOf(r).length) renderData.cls.add('mb-has-note');
+        const hasNote = stripNotesOf(r).length > 0;
+        if (hasNote) renderData.cls.add('mb-has-note');
 
         const q = (searchState.query || '').trim().toLowerCase();
         // (the dim class goes on the WRAP too: the joint mark is the wrap's
@@ -3339,12 +3327,12 @@ export const schedulerProConfig = {
             // Late strip qty: the part planned up to the delivery date stays
             // grey, the part after it is blue (overlay below) — one bar, two parts
             // …and a projection order keeps its red (planner, 2026-12-29)
-            renderData.style = isProjectionRaw(r) || isPoGoneRaw(r) ? `background-color:${PLAN_STATE_COLORS.projection.bg};border-color:#000;color:#fff` : 'background-color:#9e9e9e;border-color:#000;color:#fff';
+            paint(isProjectionRaw(r) || isPoGoneRaw(r) ? PLAN_STATE_COLORS.projection.bg : PLAN_STATE_COLORS.onTime.bg);
         }
         else {
             // Product delivery: the bar wears its delivery month's colour
             const c = deliveryMonthColor(r.ship);
-            if (c) renderData.style = `background-color:${c.bg};border-color:#000;color:${c.fg}`;
+            if (c) paint(c.bg);
         }
 
         if (r.stage) {
@@ -3361,25 +3349,6 @@ export const schedulerProConfig = {
         const line = (raw, c) => barModeLine(raw, colorState.mode, c);
         const full = line(rr);
         const w = renderData.width || 0;
-        const compact = w > 0 && w < full.length * 6.8 + 12;
-        const text = compact ? line(rr, true) : full;
-        // A SMALL bar its one-line text does not fit in gets the best-fit
-        // label (barLabelFit.mjs): from the bar's very edge, no "…", a font
-        // that steps down to 8 px, and the order (or style) on a second line
-        // when the bar is tall enough — 26H1LEV871's 2-day strip read "0.."
-        let tiny = null;
-        // (the normal label loses 32 px of the bar: Bryntum's 10-px content
-        // margin on each side, the label's own 6 + 4 px, the border)
-        if (w > 0 && w < TINY_MAX_WIDTH && labelEm(this, colorState.mode === 'product' ? full : text) * 10 + 32 > w) {
-            const ident = tinyLabelLines(colorState.mode, {
-                buyer   : buyerShortOf(barBuyerOf(rr)) || barBuyerOf(rr) || '',
-                product : itemLabelOf(rr) || '',
-                style   : barStyleOf(rr) || '',
-                order   : barOrderNo(rr) || '',
-                date    : rr.ship ? fmtDateDdMonRr(orderDeliveryOf(rr.ship)) : ''
-            });
-            tiny = fitBarLabel({ ...ident, base : 10, min : 10, width : w, height : (this.rowHeight || 48) * BAR_H_RATIO, measure : t => labelEm(this, t) });
-        }
         // Learning-curve ramp: hatched overlay on the bar's head — a shade on
         // top of (never replacing) the status/risk colour — plus a small
         // purple corner triangle at the bar's top-left as the marker
@@ -3392,23 +3361,17 @@ export const schedulerProConfig = {
             // the ramp's dashed end is left off when it reaches the bar's end
             // or comes within a few px of it: the only mark at the seam of two
             // orders is the black joint (planner, 2026-11-21)
-            ? `<div class="mb-lc-seg${lcFrac >= 0.995 || (w > 0 && w * (1 - lcFrac) < 8) ? ' mb-lc-full' : ''}" style="width:${(lcFrac * 100).toFixed(1)}%"></div><span class="mb-lc-mark" title="Learning curve — ${StringHelper.encodeHtml(r.lc.profileName || '')}"></span>`
+            ? `<div class="mb-lc-seg${lcFrac >= 0.995 || (w > 0 && w * (1 - lcFrac) < 8) ? ' mb-lc-full' : ''}" style="width:${(lcFrac * 100).toFixed(1)}%"></div><span class="mb-lc-mark" style="display:${w < 55 ? 'none' : 'block'}" title="Learning curve — ${StringHelper.encodeHtml(r.lc.profileName || '')}"></span>`
             : '';
         // Multiple strip handling: live-linked bars carry a small link badge
         const lk = r.lcLink;
         const linkHtml = lk
-            ? `<span class="mb-linked-badge${tiny ? ' mb-linked-badge-sm' : ''}" title="${StringHelper.encodeHtml(
+            ? `<span class="mb-linked-badge" title="${StringHelper.encodeHtml(
                 `Linked Build-Up Curve\nReference: ${lk.refOrder || lk.refId}\nCurve: ${lk.curve || '—'} (v${lk.version || 1}, ${lk.mode || 'copy'})\nLast Updated: ${String(lk.lastSync || lk.linkedAt || '').slice(0, 10)}`)}">🔗</span>`
             : '';
-        // Product mode: the type sits in the MIDDLE of the bar as a pill that
-        // stays readable over the learning-curve hatch and its corner marker
-        let inner = StringHelper.encodeHtml(text);
-        if (colorState.mode === 'product' && !tiny) {
-            inner = `<span class="mb-ptype">${StringHelper.encodeHtml(full)}</span>`;
-        }
         // Late strip qty mode: blue overlay from the delivery date to the bar's
         // end, with the quantity that falls after the date
-        let lateHtml = '';
+        let lateHtml = '', late = '', lateWidth = 0;
         if (colorState.mode === 'latesplit' && r.ship && r.status !== 'completed' && renderData.width > 0) {
             // Sewing has to close delivery − 7 WORKING days with a wash, − 4
             // without (sewCloseDay; wash = the ERP style, as the Orders list
@@ -3435,23 +3398,31 @@ export const schedulerProConfig = {
                     lateQtyCache.set(key, lateQty);
                 }
                 if (e.startDate > shipEnd && !lateQty) lateQty = Number(r.qty) || 0;
-                const wide = renderData.width * (1 - frac) > 46;
-                lateHtml = `<div class="mb-late-part" style="left:${(frac * 100).toFixed(2)}%" title="after the desired sewing finish ${StringHelper.encodeHtml(fmtDate(shipEnd))} (delivery ${StringHelper.encodeHtml(fmtDate(r.ship))} − ${lead} working days, ${wash === false ? 'non-wash' : wash ? 'wash' : 'wash not known — taken as wash'}): ${StringHelper.encodeHtml(fmtQty(lateQty))} pcs">${wide && lateQty ? `<span class="mb-late-qty">late ${StringHelper.encodeHtml(fmtQty(lateQty))}</span>` : ''}</div>`;
+                lateWidth = w * (1 - frac);
+                if (lateQty) late = 'Late ' + fmtQty(lateQty);
+                lateHtml = `<div class="mb-late-part" style="left:${(frac * 100).toFixed(2)}%" title="after the desired sewing finish ${StringHelper.encodeHtml(fmtDate(shipEnd))} (delivery ${StringHelper.encodeHtml(fmtDate(r.ship))} − ${lead} working days, ${wash === false ? 'non-wash' : wash ? 'wash' : 'wash not known — taken as wash'}): ${StringHelper.encodeHtml(fmtQty(lateQty))} pcs"></div>`;
             }
         }
         const sibHtml = lateSib
             ? `<span class="mb-order-late-dot" title="${StringHelper.encodeHtml(`Another bar of this order is late: ${lateSib.label} ends ${fmtDate(lateSib.end)} — delivery ${fmtDate(lateSib.ship)}`)}"></span>`
             : '';
-        if (tiny) {
-            return `
-            ${lateHtml}${lcHtml}${linkHtml}${consolHtml}${sibHtml}<div class="mb-bar mb-bar-center mb-bar-tiny" style="font-size:${tiny.font}px">${
-                tiny.lines.map((t, i) => `<div class="mb-bar-l1${i ? ' mb-bar-t2' : ''}">${StringHelper.encodeHtml(t)}</div>`).join('')
-            }</div>`;
-        }
-        return `
-            ${lateHtml}${lcHtml}${linkHtml}${consolHtml}${sibHtml}<div class="mb-bar mb-bar-center${colorState.mode === 'product' ? ' mb-bar-product' : ''}">
-                <div class="mb-bar-l1">${inner}</div>
-            </div>`;
+        const orderMode = colorState.mode === 'latesplit';
+        const primary = orderMode ? (barOrderNo(rr) || barStyleOf(rr) || full) : full;
+        const compact = orderMode ? line(rr, true).replace(':', ' · ') : full;
+        const left = w < 55 ? 2 : lcHtml ? 9 : w < 80 ? 3 : 6;
+        const right = (w < 55 ? 2 : 4) + (hasNote ? 14 : 0) + (lk ? 14 : 0) + (lateSib ? 14 : 0);
+        const font = w < 85 || (this.rowHeight || 48) < 30 || r.parked ? 10 : 11;
+        const { text, balance, delay } = stripCaption({
+            width : w - left - right - 3, primary : String(primary), suffix : orderMode, full, compact,
+            late, lateWidth : lateWidth - right, remaining : run ? fmtQty(run.left) : '', count : cg?.count,
+            measure : t => Math.ceil(labelEm(t) * font)
+        });
+        const enc = t => StringHelper.encodeHtml(String(t));
+        const quantity = balance
+            ? `<span class="mb-consol-badge" title="Consolidated · ${cg.count} strips · ${enc(fmtQty(run.plan))} pcs · remaining ${enc(fmtQty(run.left))}">${enc(balance)}</span>` : '';
+        const badge = delay ? `<span class="mb-late-qty">${enc(delay)}</span>` : '';
+        return `${lateHtml}${lcHtml}${linkHtml}${sibHtml}<div class="mb-bar mb-bar-center" style="padding:0 ${right}px 0 ${left}px;font-size:${font}px">
+            <span class="mb-bar-l1">${enc(text)}</span>${quantity}${badge}</div>`;
     },
 
     // Press-and-hold: the bar attaches to the pointer on mouse DOWN (the

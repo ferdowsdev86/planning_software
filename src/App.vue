@@ -20601,9 +20601,9 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         </div>
                         <div v-if="colorMode === 'latesplit'" class="fr-colormenu-legend">
                             <div class="fr-colormenu-legend-t">One strip, two parts · sewing has to close delivery − 7 working days (wash) / − 4 working days (non-wash)</div>
-                            <span class="fr-colormenu-chip" style="background:#9e9e9e;color:#fff">on time — up to the desired finish</span>
-                            <span class="fr-colormenu-chip" style="background:#1e88e5;color:#fff">late — planned after it (qty shown)</span>
-                            <span class="fr-colormenu-chip" style="background:#ee2e24;color:#fff">projection order</span>
+                            <span class="fr-colormenu-chip" :style="{ background: PLAN_STATE_COLORS.onTime.bg, color: PLAN_STATE_COLORS.onTime.fg }">on time — up to the desired finish</span>
+                            <span class="fr-colormenu-chip" :style="{ background: PLAN_STATE_COLORS.late.bg, color: PLAN_STATE_COLORS.late.fg }">late — planned after it (qty shown)</span>
+                            <span class="fr-colormenu-chip" :style="{ background: PLAN_STATE_COLORS.projection.bg, color: PLAN_STATE_COLORS.projection.fg }">projection order</span>
                         </div>
                         <div v-if="colorMode === 'product'" class="fr-colormenu-legend">
                             <div class="fr-colormenu-legend-t">Items on this board <a class="fr-colormenu-link" @click.stop="openEffProfiles">colours…</a></div>
@@ -26467,20 +26467,16 @@ select.pl-groupby { width : 100%; max-width : 100%; font-size : 12px; text-align
 .mb-bar { padding : 2px 4px; overflow : hidden; line-height : 1.35; }
 .mb-bar-l1 { font-weight : bold; white-space : nowrap; }
 
-/* Learning-curve ramp: hatched shade over the bar's first working days —
-   sits ON TOP of the status/risk colour without replacing it */
+/* Show learning progress along the bottom, clear of the label. */
 .mb-lc-seg {
-    position       : absolute;
-    left           : 0;
-    top            : 0;
-    bottom         : 0;
+    position : absolute;
+    left : 0;
+    bottom : 0;
+    height : min(3px, 16%);
+    z-index : 2;
     pointer-events : none;
-    background     : repeating-linear-gradient(
-        -45deg,
-        rgba(255,255,255,.32) 0 5px,
-        rgba(0,0,0,.08)       5px 10px
-    );
-    border-right   : 2px dashed rgba(0,0,0,.55);
+    background : repeating-linear-gradient(-45deg, #fff9 0 3px, #15132e66 3px 6px);
+    border-right : 1px solid #fff;
 }
 /* the ramp covers the whole bar: its end IS the bar's end — no dashed end
    beside the black joint with the next order */
@@ -26495,8 +26491,8 @@ select.pl-groupby { width : 100%; max-width : 100%; font-size : 12px; text-align
     z-index        : 2;
     width          : 0;
     height         : 0;
-    border-top     : 10px solid #4a148c;
-    border-right   : 10px solid transparent;
+    border-top     : 7px solid #4a148c;
+    border-right   : 7px solid transparent;
     filter         : drop-shadow(0 0 0.6px #fff);
     pointer-events : none;
 }
@@ -26742,12 +26738,12 @@ body.mb-dq-header .mb-hdr-dq.mb-hdr-dq-off { color : #888; font-weight : normal;
 .b-sch-event.mb-qty-mismatch::before {
     background : repeating-linear-gradient(135deg, #ffe082 0 8px, #ff8f00 8px 16px) !important;
 }
-.b-sch-event.mb-qty-mismatch { outline : 2px solid #e65100; outline-offset : -2px; color : #3e2723 !important; }
+.b-sch-event.mb-qty-mismatch { outline : 2px solid #e65100; outline-offset : -2px; }
 /* Buyer / Plan status mode: the fill is the buyer's / status colour and
    nothing else — the mismatch keeps its orange outline, no hatch over it;
    a late bar shows a red marker along its bottom edge instead of a red fill */
 .b-sch-event.mb-qty-mismatch::before { background : none !important; }
-.b-sch-event.mb-qty-mismatch { color : inherit !important; }
+
 .b-sch-event.mb-late { box-shadow : inset 0 -4px 0 #ee2e24 !important; }
 /* blue dot (bottom-right): another bar of this order — on another line — is late */
 .mb-order-late-dot {
@@ -26764,13 +26760,11 @@ body.mb-dq-header .mb-hdr-dq.mb-hdr-dq-off { color : #888; font-weight : normal;
 /* Late strip qty mode: the blue part of a bar after its delivery date */
 .mb-late-part {
     position : absolute; top : 0; bottom : 0; right : 0;
-    background : #1e88e5; z-index : 1; pointer-events : none;
-    border-left : 1px solid #0d47a1;
-    display : flex; align-items : center; justify-content : flex-end; padding-right : 4px; box-sizing : border-box; overflow : hidden;
+    background : #075db5; z-index : 1; pointer-events : none;
+    border-left : 1px solid #ffffff70;
 }
-.mb-late-qty { font-size : 10px; font-weight : 800; color : #fff; background : rgba(0,0,0,.35); padding : 0 6px; border-radius : 8px; white-space : nowrap; }
 body.mb-color-latesplit .b-sch-event.mb-late { box-shadow : none !important; }   /* the blue part already says it */
-body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2; }
+
 .fr-colormenu-late { background : #fff; color : #b00020; border : 1px solid #ddd; box-shadow : inset 0 -3px 0 #ee2e24; }
 .sop-opts { display : flex; align-items : center; gap : 12px; flex-wrap : wrap; margin-bottom : 8px; font-size : 12.5px; }
 .bs-dialog { width : 1040px; }
@@ -26933,55 +26927,42 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
 }
 .mb-bar-l2 { white-space : nowrap; font-size : 9.5px; }
 
-/* Order bars: one line of buyer/order info, starting at the bar's LEFT edge
-   (vertically centred) — the text begins where the bar begins, not mid-bar */
+/* Use the entire event width. Quantities occupy their own flex slots. */
+.b-sch-event > .b-sch-event-content:has(> .mb-bar-center) {
+    margin : 0 !important;
+    padding : 0 !important;
+    color : inherit;
+}
 .mb-bar-center {
-    font-size : 10px;
-    height          : 100%;
-    display         : flex;
-    align-items     : center;
-    justify-content : flex-start;
-    padding         : 0 4px 0 6px;
+    position : relative;
+    z-index : 3;
+    box-sizing : border-box;
+    display : flex;
+    align-items : center;
+    gap : 4px;
+    font : bold 11px/1.1 Arial, sans-serif;
+    letter-spacing : normal;
+    text-shadow : none;
+    color : inherit;
+    pointer-events : none;
 }
-.mb-bar-center .mb-bar-l1 { text-overflow : ellipsis; overflow : hidden; }
-/* Best-fit label of a small bar (barLabelFit.mjs): the text starts at the
-   bar's very edge, is cut at its end without "…", sits above the learning-
-   curve hatch, and takes a second line (order / style) when the bar is tall
-   enough — all strip labels use 10 px */
-.mb-bar-center.mb-bar-tiny {
-    flex-direction  : column;
-    align-items     : flex-start;
-    justify-content : center;
-    padding         : 0 1px;
-    line-height     : 1.1;
-    position        : relative;
-    z-index         : 3;
+.mb-bar-center .mb-bar-l1 {
+    flex : 1 1 0;
+    min-width : 0;
+    overflow : hidden;
+    text-overflow : ellipsis;
 }
-.mb-bar-center.mb-bar-tiny .mb-bar-l1 { text-overflow : clip; max-width : 100%; }
-/* Bryntum keeps 10 px of air on each side of a bar's content — on a 43-px
-   strip that left 13 px for the text ("0.."). A small bar gives it all to
-   the label. */
-.b-sch-event > .b-sch-event-content:has(> .mb-bar-tiny) { margin : 0 !important; }
-.mb-bar-tiny .mb-bar-t2 { font-weight : 600; }
-/* the link badge of a small bar: smaller, under the text */
-.mb-linked-badge.mb-linked-badge-sm { font-size : 7px; opacity : .7; z-index : 2; }
-/* Colour by: Product — the product type as a pill at the start of the bar,
-   above the LC hatch / marker, readable on any bar colour */
-.mb-bar-product { position : relative; z-index : 3; }
-.mb-bar-product .mb-bar-l1 { display : flex; align-items : center; justify-content : flex-start; gap : 6px; overflow : hidden; }
-.mb-ptype {
-    flex          : 0 0 auto;
-    padding       : 1px 8px;
-    border-radius : 10px;
-    background    : rgba(0, 0, 0, 0.55);
-    color         : #fff;
-    font-size     : 11px;
-    font-weight   : 800;
-    letter-spacing : .2px;
-    box-shadow    : 0 0 0 1px rgba(255, 255, 255, 0.55);
-    white-space   : nowrap;
+.mb-late-qty, .mb-consol-badge {
+    flex : none;
+    white-space : nowrap;
+    background : #072e5e;
+    color : #fff;
+    padding : 1px 3px;
+    border-radius : 3px;
+    font-size : inherit;
+    line-height : 1;
 }
-.mb-ptype-rest { flex : 0 1 auto; overflow : hidden; text-overflow : ellipsis; white-space : nowrap; font-weight : 600; opacity : .95; }
+.mb-consol-badge { background : #fff; color : #102b53; }
 
 .b-sch-event.mb-risk-green  { background : #43a047; color : #fff; }
 .b-sch-event.mb-risk-yellow { background : #f9a825; color : #222; }
@@ -27005,8 +26986,8 @@ body.mb-color-latesplit .b-sch-event .mb-bar { position : relative; z-index : 2;
 .b-sch-event.mb-risk-late {
     box-shadow : none;
 }
-.b-sch-event.mb-risk-red::after,
-.b-sch-event.mb-risk-late::after {
+.b-sch-event.mb-risk-red:not(.mb-has-note)::after,
+.b-sch-event.mb-risk-late:not(.mb-has-note)::after {
     content      : '';
     position     : absolute;
     top          : 0;
@@ -28191,37 +28172,9 @@ body.mb-carry-active * { cursor : grabbing !important; }
 .b-sch-event.mb-consol-member { display : none !important; }
 .b-sch-event-wrap:has(.mb-consol-member) { display : none !important; }
 .b-sch-event.mb-consol-head { box-shadow : inset 0 0 0 2px rgba(255, 255, 255, .45); }
-.mb-consol-badge {
-    /* a solid end cap as tall as the bar, the figure centred in it: reads on
-       any bar colour and on a compressed row (13-px bars) alike (planner,
-       2026-11-29, screenshot of "⧉6 · ⏳8,690" — 8.5 px, grey on blue, its
-       last digit under the 📝 mark: "the marked value must show clearly and
-       in full") */
-    position      : absolute;
-    top           : 0;
-    bottom        : 0;
-    right         : 3px;
-    z-index       : 4;
-    display       : flex;
-    align-items   : center;
-    box-sizing    : border-box;
-    padding       : 0 5px;
-    border        : 1px solid #ffffff;
-    border-radius : 3px;
-    background    : #0d2b72;
-    color         : #ffffff;
-    font-size     : 11px;
-    font-weight   : 800;
-    line-height   : 1;
-    font-variant-numeric : tabular-nums;
-    white-space   : nowrap;
-    pointer-events : none;
-}
-/* the corner marks keep their own place: the badge stands left of the 📝
-   note mark and the 🔗 link mark, never under them */
-.b-sch-event.mb-has-note .mb-consol-badge,
-.b-sch-event:has(.mb-linked-badge) .mb-consol-badge { right : 17px; }
-.b-sch-event.mb-has-note:has(.mb-linked-badge) .mb-consol-badge { right : 30px; }
+.b-sch-event.mb-has-note .mb-order-late-dot,
+.b-sch-event:has(.mb-linked-badge) .mb-order-late-dot { right : 17px; }
+.b-sch-event.mb-has-note:has(.mb-linked-badge) .mb-order-late-dot { right : 31px; }
 .b-sch-event.mb-has-note:has(.mb-linked-badge) .mb-linked-badge { right : 15px; }
 /* Ctrl+click multi-selection */
 .b-sch-event.mb-multi-sel {
