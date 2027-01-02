@@ -2533,7 +2533,16 @@ export function fetchBarHistory(ids) {
     const hit = barHistCache.get(ids);
     if (hit && Date.now() - hit.at < BAR_HIST_TTL) return Promise.resolve(hit);
     if (tipOffline()) return Promise.resolve({ at : Date.now(), error : 'the planning API is not reachable' });
-    return fetch(`${tipApiBase()}/bar-history?ids=${encodeURIComponent(ids)}`)
+    // The endpoint accepts twelve bars per request. Large consolidated
+    // strips still need the history of every constituent.
+    const parts = ids.split(',');
+    if (parts.length > 12) {
+        const batches = [];
+        for (let i = 0; i < parts.length; i += 12) batches.push(fetchBarHistory(parts.slice(i, i + 12).join(',')));
+        return Promise.all(batches).then(entries => entries.find(e => e.error)
+            || { at : Date.now(), bars : entries.flatMap(e => e.bars) });
+    }
+    return fetch(`${tipApiBase()}/bar-history?ids=${encodeURIComponent(ids)}`, { cache : 'no-store' })
         .then(res => res.json())
         .then(j => {
             const entry = j?.success ? { at : Date.now(), bars : j.bars || [] } : { at : Date.now(), error : j?.error || 'no answer' };

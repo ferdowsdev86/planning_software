@@ -13,7 +13,7 @@
 // --------------------------------------------------------------------------
 
 export const ORDER_LOG_FIELDS = ['pcd', 'shipment_date', 'smv', 'order_quantity'];
-export const ORDER_LOG_LABEL = { pcd : 'PCD', shipment_date : 'Ex-factory', smv : 'SMV', order_quantity : 'Order qty' };
+export const ORDER_LOG_LABEL = { pcd : 'PCD', shipment_date : 'Delivery / Ex-factory', smv : 'SMV', order_quantity : 'Order qty' };
 
 const ymd = v => {
     const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(String(v ?? ''));
@@ -45,5 +45,23 @@ export function orderChangeText(c) {
     const dm = v => { const d = ymd(v); return d ? `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(2, 4)}` : '—'; };
     const show = v => (f === 'pcd' || f === 'shipment_date') ? dm(v)
         : f === 'order_quantity' ? Number(v || 0).toLocaleString('en-US') : String(v ?? '—');
-    return `${ORDER_LOG_LABEL[f] || f} changed: ${show(c.old_value ?? c.from)} → ${show(c.new_value ?? c.to)}`;
+    const isPO = c.erp_po_id && !String(c.erp_po_id).startsWith('proj-');
+    const label = isPO && f === 'order_quantity' ? 'PO row qty' : ORDER_LOG_LABEL[f] || f;
+    return `${label} changed: ${show(c.old_value ?? c.from)} → ${show(c.new_value ?? c.to)}`;
+}
+
+// Confirmed strips reference colour rows. The order total and delivery date
+// live on a different row (proj-*), including after conversion or re-keying.
+export function stripChanges(logs, orders, parent, projection) {
+    const codes = new Set(orders.map(o => o.order_code).filter(Boolean));
+    if (projection) codes.add(projection);
+    const ids = new Set(orders.map(o => Number(o.id)));
+    return logs.filter(c => {
+        const direct = ids.has(Number(c.order_row_id));
+        if (!c.order_code) return direct;
+        const header = String(c.erp_po_id || '').startsWith('proj-');
+        // An OS strip may share its parent's header, never a sibling allocation's POs.
+        if (!codes.has(c.order_code)) return header && c.order_code === parent;
+        return header || direct || c.field !== 'smv';
+    });
 }

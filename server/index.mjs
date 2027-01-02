@@ -13,7 +13,7 @@ import { groupAndSplit, deliveryStatus, firstGroupDelivery } from './groupingSer
 import { reconcileSewingOutput, sewKeyOfRow, sewingOutputSql, boardToday } from './sewingOutput.mjs';
 import { sewingActualsSql, normalizeActualRows } from './sewingActuals.mjs';
 import { buildBarHistory } from './barHistory.mjs';
-import { orderFieldChanges } from './orderFieldLog.mjs';
+import { orderFieldChanges, stripChanges } from './orderFieldLog.mjs';
 import { resolveEffectivePcd, projectedEligibility } from './pcdService.mjs';
 import { simulateAllocation, pickCurve } from './planAllocation.mjs';
 import { buildCalendar, simulateBar, prevRunKey } from './prodDayBars.mjs';
@@ -768,26 +768,26 @@ app.get(`${BASE}/bar-history`, async (req, res) => {
             `SELECT po, order_code, event_id, note, created_by, created_at FROM planning_strip_notes
               WHERE deleted_at IS NULL AND (event_id IN (${ph})${pos.length ? ` OR po IN (${pos.map(() => '?').join(',')})` : ''})
               ORDER BY id`, [...ids, ...pos]);
-        // PCD / ex-factory / SMV / order qty changes of those rows (the ERP sync logs them)
+        const parentOf = e => {
+            try { return JSON.parse(e.notes || '{}')?.os?.mbm || null; }
+            catch { return null; }
+        };
         const logRowIds = [...new Set([...orderRows, ...projRows].map(o => Number(o.id)).filter(v => v > 0))];
-        let fieldLogs = [];
-        if (logRowIds.length) {
-            try {
-                [fieldLogs] = await pool.query(
-                    `SELECT order_row_id, po_number, field, old_value, new_value, changed_at FROM planning_order_field_logs
-                      WHERE order_row_id IN (${logRowIds.map(() => '?').join(',')}) ORDER BY id`, logRowIds);
-            }
-            catch { /* table not there yet: no change rows */ }
-        }
+        const codes = [...new Set([...orderRows.map(o => o.order_code), ...projCodes, ...events.map(parentOf)].filter(Boolean))];
+        const where = [], args = [];
+        if (logRowIds.length) { where.push('order_row_id IN (?)'); args.push(logRowIds); }
+        if (codes.length) { where.push('order_code IN (?)'); args.push(codes); }
+        // Report lookup failures to Notes instead of showing a false empty history.
+        const [fieldLogs] = where.length ? await pool.query(
+            `SELECT id, order_code, erp_po_id, order_row_id, po_number, field, old_value, new_value, changed_at
+               FROM planning_order_field_logs WHERE ${where.join(' OR ')} ORDER BY id`, args) : [[]];
         const bars = events.map(e => {
             const rowIds = new Set(rowIdsOf(e));
             let orders = orderRows.filter(o => rowIds.has(Number(o.id)));
-            if (!orders.length && !e.planning_order_id) {
-                const code = String(e.event_code || '').slice(8).replace(/-\d{1,2}$/, '');
-                orders = projRows.filter(o => o.order_code === code);
-            }
+            const projection = !e.planning_order_id && String(e.event_code || '').startsWith('ev-proj:')
+                ? e.event_code.slice(8).replace(/-\d{1,2}$/, '') : null;
+            if (!orders.length && projection) orders = projRows.filter(o => o.order_code === projection);
             const myPos = new Set(orders.map(o => o.po_number).filter(Boolean));
-            const myRows = new Set(orders.map(o => Number(o.id)));
             return {
                 id : e.id, code : e.event_code, status : e.event_status,
                 po : [...myPos].slice(0, 3).join(', ') || null,
@@ -795,7 +795,7 @@ app.get(`${BASE}/bar-history`, async (req, res) => {
                     event : e, orders, lineName,
                     logs : logs.filter(l => Number(l.event_id) === Number(e.id)),
                     notes : noteRows.filter(n => Number(n.event_id) === Number(e.id) || (n.po && myPos.has(n.po))),
-                    changes : fieldLogs.filter(c => myRows.has(Number(c.order_row_id)))
+                    changes : stripChanges(fieldLogs, orders, parentOf(e), projection)
                 })
             };
         });

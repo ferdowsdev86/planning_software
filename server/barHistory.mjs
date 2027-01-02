@@ -160,7 +160,12 @@ export function buildBarHistory({ event, orders = [], logs = [], lineName, notes
     // --- PCD / ex-factory / SMV / order qty as the ERP changed them
     const many = new Set(orders.map(o => o.po_number).filter(Boolean)).size > 1;
     for (const c of changes) {
-        rows.push({ at : c.changed_at, by : 'ERP', kind : 'change', text : `${orderChangeText(c)}${many && c.po_number ? ` (PO ${c.po_number})` : ''}` });
+        const header = String(c.erp_po_id || '').startsWith('proj-');
+        const scope = c.order_code ? [c.order_code, header ? 'Order' : (c.po_number ? `PO ${c.po_number}` : 'PO row'),
+            !header && c.erp_po_id ? `row ${c.erp_po_id}` : ''].filter(Boolean).join(' · ') : '';
+        const text = scope ? `${scope} · ${orderChangeText(c)}`
+            : `${orderChangeText(c)}${many && c.po_number ? ` (PO ${c.po_number})` : ''}`;
+        rows.push({ at : c.changed_at, by : 'ERP', kind : 'change', changeId : c.id, text });
     }
     // --- the planners' notes
     for (const n of notes) rows.push({ at : n.created_at, by : n.created_by || null, kind : 'note', text : String(n.note || '') });

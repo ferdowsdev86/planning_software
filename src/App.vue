@@ -61,7 +61,7 @@ import {
     loadStripNotesDb, addStripNoteDb, deleteStripNoteDb, tooltipBulkDb, loadBuyerColorsDb, saveBuyerColorsDb, setPlanLockDb, loadErpOrderInfoDb,
     loadWhatIfDb, createWhatIfDb, renameWhatIfDb, deleteWhatIfDb, whatIfView, loadSewingActualsDb
 } from './api.js';
-import { attributeActualsToBars, buildProgressRows, performanceAdjustment, forecastRemaining, adaptCurve, curveFactorAt, FORECAST_WINDOW_DAYS } from './forecastService.mjs';
+import { attributeActualsToBars, buildProgressRows, performanceAdjustment, forecastRemaining, forecastStart, forecastFinish, adaptCurve, curveFactorAt, FORECAST_WINDOW_DAYS } from './forecastService.mjs';
 import {
     PLANNING_MASTERS, classifyVolume, blockDuration, forwardPass,
     backwardPass, feasibility, sequenceOptions, autoPlanOrders
@@ -180,7 +180,13 @@ function cacheHasLines(cache) {
     return (cache?.apiData?.resources || []).some(r => r.lineRow);
 }
 
+let forecastRefresh;
 function markBoardDirty() {
+    clearTimeout(forecastRefresh);
+    forecastRefresh = setTimeout(() => {
+        try { applySewingActuals(); }
+        catch (e) { console.warn('[forecast] refresh after edit failed', e.message); }
+    }, 350);
     const uid = currentUnitId.value;
     if (uid && boardUnitCache[uid]) boardUnitCache[uid].dirty = true;
     prof.time('dirty:syncOrdersListFromBoard', () => syncOrdersListFromBoard());
@@ -15072,35 +15078,31 @@ function computeBarForecast(s, ev, actDays, todayYmd) {
     // learning days consumed = production working days from the first actual through yesterday
     const consumed = firstAct ? rows.filter(r => !r.off && r.ymd >= firstAct && r.ymd < todayYmd).length : 0;
     const now = new Date();
+    const resumeAt = forecastStart(now, ev.startDate);
     let capacityDays = [];
     if (remaining > 0) {
         try {
             // the line's full-day capacity per coming day (no ramp inside the
             // model) — the adapted curve stage sets each day's factor here
-            const capSim = simulateStrip(s, { ...raw, made : 0, qty : Math.max(1000, remaining * 4), lc : curve ? undefined : raw.lc }, lid, now);
+            const capSim = simulateStrip(s, { ...raw, made : 0, qty : Math.max(1000, remaining * 4), lc : curve ? undefined : raw.lc }, lid, resumeAt);
             let i = 0;
             capacityDays = capSim.days.map(d => {
                 const peak = curve ? d.fullTarget : peakOf(d);
                 const factor = curve ? curveFactorAt(curve.steps, curve.stage, d.off ? i : i++) : d.factor;
-                return { ymd : ymdOf(d.date), off : d.off, fullTarget : curve ? Math.max(1, Math.round(peak * factor)) : d.fullTarget, peak, factor, winF : d.winF, span : d.span };
+                return { ymd : ymdOf(d.date), off : d.off, fullTarget : curve ? Math.max(1, Math.round(peak * factor)) : d.fullTarget, peak, factor, winF : d.winF, span : d.span, ws0 : d.ws0 };
             });
         }
         catch { capacityDays = []; }
     }
-    // simulateStrip already gives today only the window from now (winF) — no second today factor
+    // simulateStrip already clipped the first shift at resumeAt.
     const fc = forecastRemaining({ remaining, capacityDays, ratio : adj.ratio, todayYmd, todayFrac : 1 });
     let forecastEnd = null;
     if (remaining <= 0) {
         // sewn in full: the sewing ended on the last day with output
-        const lastAct = Object.keys(actDays || {}).sort().pop() || null;
+        const lastAct = realKeys.filter(k => Number(actDays[k]?.qty) > 0).pop() || null;
         forecastEnd = lastAct ? workEndOfDay(new Date(`${lastAct}T00:00:00`)) : new Date(Math.min(+now, +ev.endDate));
     }
-    else if (fc.finishYmd) {
-        const d = new Date(`${fc.finishYmd}T00:00:00`);
-        const ws = startOfWorkDay(d), we = workEndOfDay(d);
-        const from = fc.finishYmd === todayYmd ? Math.max(+ws, +now) : +ws;
-        forecastEnd = new Date(from + fc.finishFrac * Math.max(0, +we - from));
-    }
+    else if (fc.finishYmd) forecastEnd = forecastFinish(fc, capacityDays, resumeAt);
     const targetDay = sewTargetDay(raw.ship);
     const targetEnd = targetDay ? endOfWorkDay(targetDay) : null;
     const unattributed = rows.reduce((a, r) => a + (r.actual != null && !r.attributed ? r.actual : 0), 0);
@@ -15544,23 +15546,34 @@ function snWhen(d) {
 // notes, today's sewing output — oldest first, read from GET /bar-history
 const snHist = ref(null);          // { bars : [{ id, po, code, status, rows : [{ date, by, kind, text }] }] } | { error } | null (loading)
 const SN_ICON = { import : '📥', create : '➕', plan : '✏️', remove : '✖', prod : '🧵', note : '📝', erp : '📊', change : '🔁' };
+const snChangesOnly = ref(false);
 const snHistRows = computed(() => {
     const h = snHist.value;
     if (!h || h.error) return [];
     const bars = h.bars || [];
     const out = [];
+    const seen = new Set();
     for (const b of bars) {
         for (const r of b.rows || []) {
+            if (r.changeId != null) {
+                if (seen.has(r.changeId)) continue;
+                seen.add(r.changeId);
+            }
             const when = String(r.date || r.at || '');
             const m = /^(\d{4}-\d\d-\d\d)(?:[ T](\d\d:\d\d))?/.exec(when);
-            out.push({ kind : r.kind || 'plan', day : m ? m[1] : when, time : m ? (m[2] || '') : '', by : r.by || '', text : r.text || '', bar : bars.length > 1 ? (b.po || b.code || b.id) : '' });
+            out.push({ kind : r.kind || 'plan', day : m ? m[1] : when, time : m ? (m[2] || '') : '', by : r.by || '', text : r.text || '', bar : bars.length > 1 && !r.changeId ? (b.po || b.code || b.id) : '' });
         }
     }
     return out;
 });
+const snChanges = computed(() => snHistRows.value.filter(r => r.kind === 'change')
+    .sort((a, b) => (b.day + b.time).localeCompare(a.day + a.time)));
+const snVisibleRows = computed(() => snChangesOnly.value ? snChanges.value : snHistRows.value);
 // the planners' note behind a history row (so the author / a manager can delete it)
 const snNoteOf = row => row.kind === 'note' ? snRows.value.find(n => n.note === row.text && (!row.by || n.by === row.by)) : null;
 function snLoadHistory(rec) {
+    snChangesOnly.value = false;
+    invalidateBarHistory();
     snHist.value = null;
     const ids = barHistoryIds(rec);
     if (!ids.length) { snHist.value = { bars : [] }; return; }
@@ -21664,6 +21677,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                 </div>
                 <div class="sn-toolbar">
                     <button class="cal-btn st-btn sn-tb" @click="snFocusNew"><span class="sn-new">NEW</span> Notes</button>
+                    <button class="cal-btn st-btn sn-tb" :aria-pressed="snChangesOnly" @click="snChangesOnly = !snChangesOnly">{{ snChangesOnly ? 'All history' : 'Order changes (' + snChanges.length + ')' }}</button>
                     <button class="cal-btn st-btn sn-tb" :disabled="!snHistRows.length && !snRows.length" @click="snPrint">🖨 Print</button>
                     <button class="cal-btn st-btn sn-tb" @click="snOpen = false">✖ Close</button>
                     <span class="sn-order"><b>Products</b> <input class="cal-in" readonly :value="snTitle"></span>
@@ -21686,8 +21700,9 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                     <div class="sn-list sn-hist">
                         <div v-if="snHist === null" class="sn-none">Loading the bar's history…</div>
                         <div v-else-if="snHist.error" class="sn-none">History could not be loaded — {{ snHist.error }}<template v-if="snRows.length"> · the planners' notes are listed below</template></div>
-                        <template v-if="snHistRows.length">
-                            <div v-for="(r, i) in snHistRows" :key="i" class="sn-hrow" :class="'sn-h-' + r.kind">
+                        <div v-else-if="snChangesOnly && !snChanges.length" class="sn-none">No recorded ERP changes for this order.</div>
+                        <template v-else-if="snVisibleRows.length">
+                            <div v-for="(r, i) in snVisibleRows" :key="i" class="sn-hrow" :class="'sn-h-' + r.kind">
                                 <span class="sn-new sn-hnew">NEW</span>
                                 <span class="sn-hday">{{ r.day }}<span v-if="r.time" class="sn-htime">{{ r.time }}</span></span>
                                 <span class="sn-hby" :title="r.by ? 'by ' + r.by : 'user not recorded'">{{ r.by || '#' }}</span>
@@ -24962,7 +24977,7 @@ body {
 .sp-dialog { width : 980px; max-width : 96vw; }
 /* Strip notes window (FastReact Notes) */
 .sn-dialog { width : 780px; max-width : 96vw; max-height : 90vh; display : flex; flex-direction : column; }
-.sn-toolbar { display : flex; align-items : center; gap : 6px; padding : 6px 10px; background : #e9e7df; border-bottom : 1px solid #c9c5b8; }
+.sn-toolbar { display : flex; flex-wrap : wrap; align-items : center; gap : 6px; padding : 6px 10px; background : #e9e7df; border-bottom : 1px solid #c9c5b8; }
 .sn-tb { padding : 3px 10px; font-size : 12px; }
 .sn-new { display : inline-block; background : #f6d34a; color : #5a4300; font-size : 8px; font-weight : 800; padding : 1px 4px; border-radius : 3px; margin-right : 4px; vertical-align : middle; }
 .sn-order { margin-left : 14px; display : flex; align-items : center; gap : 8px; font-size : 12px; flex : 1; }
@@ -24975,6 +24990,7 @@ body {
 .sn-none { background : #c8c8c8; color : #fff; text-align : center; padding : 4px; font-size : 13px; }
 /* the bar's history rows (FastReact Notes window): NEW chip · date · user · text */
 .sn-hist { max-height : 56vh; }
+.sn-h-change { background : #fff6d8; color : #643b05; }
 .sn-hrow { display : grid; grid-template-columns : 34px 150px 90px 1fr 22px; gap : 0 8px; align-items : baseline; padding : 5px 8px; border-bottom : 1px solid #e3e6ec; font-size : 12.5px; }
 .sn-hrow:nth-child(even) { background : #f6f8fb; }
 .sn-hrow:hover { background : #e9f0fb; }

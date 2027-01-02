@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { attributeActualsToBars, buildProgressRows, performanceAdjustment, forecastRemaining, adaptCurve, curveFactorAt } from './forecastService.mjs';
+import { attributeActualsToBars, buildProgressRows, performanceAdjustment, forecastStart, forecastFinish, forecastRemaining, adaptCurve, curveFactorAt } from './forecastService.mjs';
 
 test('adaptive curve: the next day expects the step after the stage the output reached — below plan stays / falls back, above plan moves on', () => {
     const pct = [20, 40, 70, 100];
@@ -159,4 +159,28 @@ test('PO-level output before every strip starts lands on the EARLIEST strip — 
     assert.ok(!byBar.has('s2'), 'the later strip takes none of them');
     assert.equal(Object.keys(byBar.get('s1').days).length, 2);
     assert.equal(byBar.get('s1').days['2026-11-10'].attributed, false, 'still marked PO-level (line not attributed)');
+});
+
+test('27SUNAU012: 723 pcs scheduled Jan 6 cannot finish Jan 2 or before 09:00', () => {
+    const now = new Date(2027, 0, 2, 9);
+    const scheduled = new Date(2027, 0, 6, 9);
+    const start = forecastStart(now, scheduled);
+    assert.deepEqual(start, scheduled);
+    const days = [{ ymd : '2027-01-06', ws0 : +new Date(2027,0,6,8), span : 36000000, winF : 0.9, fullTarget : 1000 }];
+    const fc = forecastRemaining({ remaining : 723, capacityDays : days });
+    const finish = forecastFinish(fc, days, start);
+    assert.equal(finish.getDate(), 6);
+    assert.ok(finish > scheduled);
+    assert.equal(+finish - +start, 723 * 36000);
+});
+
+test('ongoing work uses now and skips off days and closed windows', () => {
+    const now = new Date(2027,0,7,18);
+    const start = forecastStart(now, new Date(2027,0,6,9));
+    assert.deepEqual(start, now);
+    const days = [7,8,9].map(d => ({ ymd : '2027-01-0' + d, ws0 : +new Date(2027,0,d,8),
+        span : 36000000, fullTarget : 500, off : d === 8, winF : d === 7 ? 0 : 1 }));
+    const fc = forecastRemaining({ remaining : 250, capacityDays : days });
+    assert.deepEqual(forecastFinish(fc, days, start), new Date(2027,0,9,13));
+    assert.equal(forecastFinish({}, [], start), null);
 });

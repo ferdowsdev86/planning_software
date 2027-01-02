@@ -102,3 +102,14 @@ test('a log that only knows the bar from a later moment (pull forward, removed, 
     ] });
     assert.deepEqual(rows.map(r => r.text.split(':')[0]), ['Bar created on the board (EV-C7-SEW)']);
 });
+
+test('history distinguishes header delivery and PO row quantity on a confirmed strip', () => {
+    const changes = [
+        { id : 18, field : 'shipment_date', order_code : 'X', erp_po_id : 'proj-3', old_value : '2027-01-18', new_value : '2027-01-24' },
+        { id : 19, field : 'order_quantity', order_code : 'X', erp_po_id : '42', po_number : 'ABC', old_value : '100', new_value : '130' }
+    ];
+    const rows = buildBarHistory({ event : {}, changes });
+    assert.deepEqual(rows.map(r => r.changeId), [18, 19]);
+    assert.match(rows[0].text, /X · Order · Delivery .*18\/01\/27 → 24\/01\/27/);
+    assert.match(rows[1].text, /PO ABC · row 42 · PO row qty changed: 100 → 130/);
+});

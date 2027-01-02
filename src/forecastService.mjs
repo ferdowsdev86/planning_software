@@ -230,7 +230,7 @@ export function forecastRemaining({ remaining = 0, capacityDays = [], ratio = 1,
         if (d.off) continue;
         const peak = num(d.peak) > 0 ? num(d.peak) : num(d.fullTarget);
         let cap = Math.min(Math.round(num(d.fullTarget) * num(ratio || 1)), peak);
-        cap = Math.max(0, Math.floor(cap * (num(d.winF) > 0 ? num(d.winF) : 1)));
+        cap = Math.max(0, Math.floor(cap * (d.winF == null ? 1 : Math.max(0, Math.min(1, num(d.winF))))));
         if (d.ymd === todayYmd) cap = Math.floor(cap * Math.max(0, Math.min(1, num(todayFrac))));
         if (cap <= 0) continue;
         const q = Math.min(cap, left);
@@ -239,4 +239,20 @@ export function forecastRemaining({ remaining = 0, capacityDays = [], ratio = 1,
         if (left <= 0) { finishYmd = d.ymd; finishFrac = q / cap; }
     }
     return { days : out, finishYmd, finishFrac, exhausted : left <= 0, allocated : out.reduce((a, x) => a + x.qty, 0), left };
+}
+
+// Historical targets can predate a replan. Remaining work cannot consume
+// capacity before the strip's current slot, even on a partially worked day.
+export function forecastStart(now, scheduled) {
+    const slot = +new Date(scheduled);
+    return new Date(Number.isFinite(slot) ? Math.max(+now, slot) : +now);
+}
+
+export function forecastFinish(fc, capacityDays, start) {
+    const day = capacityDays.find(d => d.ymd === fc.finishYmd);
+    if (!day || day.off || !(day.span > 0)) return null;
+    const from = Math.max(day.ws0, +start);
+    const end = day.ws0 + day.span;
+    if (!(end > from)) return null;
+    return new Date(from + Math.min(1, Math.max(0, fc.finishFrac)) * (end - from));
 }
