@@ -946,41 +946,7 @@ export function resolveProfileType(po, profileValues, preferred) {
     return productTypeFor(po);
 }
 
-// Planning rule: line efficiency is the floor. If the product (profile)
-// efficiency is lower than or equal to the line's own efficiency, the line
-// efficiency applies; only a HIGHER product efficiency overrides it.
-// The product type is matched against profile keys the same way the tooltip
-// does (exact, then case-insensitive, then fuzzy) so an ERP category like
-// "Pant" finds a profile row named "5 Pkt Pant".
-// Buyer rule (all boards, 2026-10-05): G-Star orders are planned at 40%
-// efficiency by default — before any line / product profile figure. A
-// strip's own plan efficiency (set by the planner) still overrides it.
-export const BUYER_DEFAULT_EFF = [{ match : /g[\s-]?star/i, eff : 40 }];
-export function buyerDefaultEff(buyer) {
-    const b = String(buyer || '');
-    const hit = BUYER_DEFAULT_EFF.find(x => x.match.test(b));
-    return hit ? hit.eff : null;
-}
-
-export function resolveProfileEfficiency(profileValues, productType, fallback) {
-    const lineEff = Number(fallback) || 0;
-    let tv = Number(profileValues?.[productType]);
-    if (!(tv > 0) && productType && profileValues) {
-        const want = String(productType).trim().toLowerCase();
-        const typed = Object.keys(profileValues)
-            .filter(k => k !== '_Default' && Number(profileValues[k]) > 0);
-        const hit = typed.find(k => k.toLowerCase() === want)
-            || typed.find(k => want.includes(k.toLowerCase()) || k.toLowerCase().includes(want));
-        if (hit) tv = Number(profileValues[hit]);
-    }
-    const dv = Number(profileValues?._Default);
-    // The profile's product-type efficiency is authoritative — it may be
-    // BELOW the line default (a 50% jacket on a 60% line); only when the
-    // profile has no figure for the type do _Default / line efficiency apply
-    if (tv > 0) return tv;
-    if (dv > 0) return dv;
-    return lineEff || 0;
-}
+export { resolveProfileEfficiency } from './stripEfficiency.mjs';
 
 function mkOrder(o) {
     const line   = LINE_BY_ID[o.line];

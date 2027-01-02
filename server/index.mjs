@@ -2042,9 +2042,7 @@ app.get(`${BASE}/production-day-bars`, async (req, res) => {
         const lineUnitOf = e => lineById.get(Number(e.resource_id))?.unit_id ?? null;
         const sewnOnLine = await sewnMovedStrips(evRows
             .filter(e => movedOffLine({ rowUnit : rowUnitOf(e), lineUnit : lineUnitOf(e) })).map(e => e.id));
-        const unitOf = e => {
-            let n = {};
-            try { n = JSON.parse(e.notes || '{}') || {}; } catch { /* no notes */ }
+        const unitOf = (e, n) => {
             return barBoardUnit({ rowUnit : rowUnitOf(e), notesUnit : n.unit, lineUnit : lineUnitOf(e),
                 sewn : sewnOnLine.has(Number(e.id)) });
         };
@@ -2054,8 +2052,10 @@ app.get(`${BASE}/production-day-bars`, async (req, res) => {
             if (!L) continue;
             const code = e.order_code || projCode(e.event_code);
             if (code && completed.has(code)) continue;
-            if (unitOf(e) !== Number(L.unit_id)) continue;          // shown on another unit's board, not this line's
-            bars.push({ e, L, code, productType : e.product_category, style : e.style_no, start : e.start_date, end : e.end_date, id : e.id });
+            let notes = {};
+            try { notes = JSON.parse(e.notes || '{}') || {}; } catch { /* legacy notes */ }
+            if (unitOf(e, notes) !== Number(L.unit_id)) continue;          // shown on another unit's board, not this line's
+            bars.push({ e, L, code, stripEff : notes.stripEff, productType : e.product_category, style : e.style_no, start : e.start_date, end : e.end_date, id : e.id });
         }
         const byLine = new Map();
         for (const b of bars) (byLine.get(b.L.id) || byLine.set(b.L.id, []).get(b.L.id)).push(b);
@@ -2069,7 +2069,7 @@ app.get(`${BASE}/production-day-bars`, async (req, res) => {
             const buyer = e.buyer_name || (projCode(e.event_code) && String(e.event_name || '').includes('|') ? String(e.event_name).split('|')[0].trim() : '') || '';
             const qty = Number(e.planned_quantity) || 0;
             const sim = simulateBar(ctxByUnit[Number(L.unit_id)], { id : L.id, name : L.name, manpower : L.manpower, eff : L.eff, hours : L.hours },
-                { start : b.start, end : b.end, qty, made : made.get(ref) || 0, smv : e.smv, productType : b.productType, buyer, style : b.style,
+                { start : b.start, end : b.end, stripEff : b.stripEff, qty, made : made.get(ref) || 0, smv : e.smv, productType : b.productType, buyer, style : b.style,
                     prevKey : prevRunKey(byLine.get(L.id), b.start, e.id) }, date);
             rows.push({
                 eventId : e.id, eventRef : ref,

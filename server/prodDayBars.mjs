@@ -7,7 +7,8 @@
 // curve over the first working days when the line changes product / style,
 // and the part of the day the bar's saved window covers.
 // Pure functions — no DB, no Express (tests in prodDayBars.test.mjs).
-import { buyerDefaultEff, profileEfficiency, runKeyOf, ymdOf } from './planAllocation.mjs';
+import { stripEfficiency } from '../src/stripEfficiency.mjs';
+import { profileEfficiency, runKeyOf, ymdOf } from './planAllocation.mjs';
 
 const DAY_MS = 86400000;
 const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
@@ -66,8 +67,7 @@ export function simulateBar(ctx, L, bar, untilYmd) {
     const curve = ctx.curve && Array.isArray(ctx.curve.pct) && ctx.curve.pct.length ? ctx.curve : null;
     const manpower = Number(L.manpower) > 0 ? Number(L.manpower) : 50;
     const lineEff  = Number(L.eff) > 0 ? Number(L.eff) : 50;
-    let eff = buyerDefaultEff(bar.buyer) ?? profileEfficiency(ctx.profiles?.[L.name], bar.productType, lineEff);
-    if (!(eff > 0)) eff = lineEff;
+    const eff = stripEfficiency(profileEfficiency(ctx.profiles?.[L.name], bar.productType, lineEff), bar.stripEff);
     const smv = Math.max(0.1, Number(bar.smv) || 0.1);
     const rate = manpower * eff / 100 / smv;              // pieces per working minute at full speed
     const runKey = runKeyOf(bar.productType, bar.style);

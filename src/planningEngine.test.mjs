@@ -155,3 +155,14 @@ test('older rule on request (sameOrderSerial false): the second piece starts par
     assert.equal(+placements[0].start, +placements[1].start, 'same start');
     assert.notEqual(placements[0].line.id, placements[1].line.id, 'parallel lines');
 });
+
+test('000AZF: current profile × strip replaces stale planEff, even below the line default', () => {
+    const saved = { ...order, style : '000AZF', productType : 'Chino', planEff : 60, stripEff : 90 };
+    for (const [profile, expected] of [[100, 90], [80, 72], [50, 45], [0, 54]]) {
+        const { placements } = autoPlanOrders([saved], [lines()[0]], {
+            ...ctxBase, efficiencyOf : () => profile
+        });
+        assert.equal(placements[0].planEff, expected);
+        assert.equal(placements[0].availMin, 50 * 600 * expected / 100);
+    }
+});

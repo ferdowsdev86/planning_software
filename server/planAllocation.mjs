@@ -1,3 +1,5 @@
+import { resolveProfileEfficiency as profileEfficiency, stripEfficiency } from '../src/stripEfficiency.mjs';
+export { profileEfficiency };
 // ---------------------------------------------------------------------------
 // Plan allocation simulation (pure — no DB / Express; node-tested) behind the
 // "Plan allocation" tab of the Available Order report. It lays the AVAILABLE
@@ -12,9 +14,7 @@
 //                   overrides (Change working hours, 0 = off day) and the
 //                   per-line overrides (a line's own figure beats the unit's)
 //   capacity        manpower × line minutes × efficiency % ÷ SMV per day;
-//                   efficiency = buyer rule (G-Star 40 %) → the line's
-//                   efficiency profile (product type %, else _Default) → the
-//                   line efficiency
+//                   efficiency = product profile (or default) × strip multiplier
 //   occupied lines  saved bars keep their minutes of every day they cover;
 //                   only the free rest of a day can take a new order
 //   plan qty        +3 % (the board's planQtyOf) — capacity is consumed at
@@ -41,7 +41,6 @@
 export const SEW_START_BEFORE_PCD = 8;
 export const SEW_END_BEFORE_SHIP  = 7;
 export const PLAN_EXTRA           = 0.03;
-export const BUYER_DEFAULT_EFF    = [{ match : /g[\s-]?star/i, eff : 40 }];
 const DAY_MS  = 86400000;
 const MAX_WIN = 400;   // days — guards the day loops
 
@@ -60,31 +59,6 @@ export function toDay(v) {
     return d;
 }
 const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
-
-export function buyerDefaultEff(buyer) {
-    const b = String(buyer || '');
-    const hit = BUYER_DEFAULT_EFF.find(x => x.match.test(b));
-    return hit ? hit.eff : null;
-}
-
-// Line profile (product type → efficiency %) resolution — the board's
-// resolveProfileEfficiency: exact key, case-insensitive, then a substring
-// match either way ("Pant" finds "5 Pkt Pant"); the type's figure is
-// authoritative, else _Default, else the line efficiency
-export function profileEfficiency(values, productType, lineEff) {
-    let tv = Number(values?.[productType]);
-    if (!(tv > 0) && productType && values) {
-        const want = String(productType).trim().toLowerCase();
-        const typed = Object.keys(values).filter(k => k !== '_Default' && Number(values[k]) > 0);
-        const hit = typed.find(k => k.toLowerCase() === want)
-            || typed.find(k => want.includes(k.toLowerCase()) || k.toLowerCase().includes(want));
-        if (hit) tv = Number(values[hit]);
-    }
-    const dv = Number(values?._Default);
-    if (tv > 0) return tv;
-    if (dv > 0) return dv;
-    return Number(lineEff) || 0;
-}
 
 // Style identity of the learning-curve run (the board's styleBaseKey)
 export function styleBaseKey(style) {
@@ -212,11 +186,11 @@ export function simulateUnit(unit, today) {
         const k = `${o.productType || ''}|${o.buyer || ''}`;
         let v = L.effs.get(k);
         if (v == null) {
-            v = buyerDefaultEff(o.buyer) ?? profileEfficiency(profiles[L.name], o.productType, L.eff);
+            v = profileEfficiency(profiles[L.name], o.productType, L.eff);
             if (!(v > 0)) v = L.eff;
             L.effs.set(k, v);
         }
-        return v;
+        return stripEfficiency(v, o.stripEff);
     }
     // Dry run of `rem` plan pieces of order o on line L between wStart and
     // wEnd. Like a bar on the board the order runs as ONE CONTIGUOUS RUN of

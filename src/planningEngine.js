@@ -1,3 +1,4 @@
+import { stripEfficiency } from './stripEfficiency.mjs';
 // ---------------------------------------------------------------------------
 // MBM Production Planning Engine
 // Implements docs/srs-planning.md sections 5, 6, 8.1, 8.2, 9.1, 9.2, 9.3, 10
@@ -503,12 +504,9 @@ export function autoPlanOrders(orders, lineStates, ctx) {
         if (idealStart < todayStart) idealStart = new Date(todayStart);
 
         const candidates = lineStates.map(line => {
-            // Line efficiency is the floor: a product-profile efficiency only
-            // applies when it is higher than the line's own efficiency
-            const planEff = Math.max(
-                Number(efficiencyOf(line.id, profType(o))) || 0,
-                Number(line.eff) || 0
-            ) || 50;
+            const planEff = stripEfficiency(
+                Number(efficiencyOf(line.id, profType(o))) || Number(line.eff) || 50, o.stripEff
+            );
             // Per-line working hours (planning_resources.working_hours_per_day)
             // override the global default working day
             const lineWorkMin = Number(line.hours) > 0 ? Number(line.hours) * 60 : workMinPerDay;

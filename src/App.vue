@@ -1,4 +1,5 @@
 <script setup>
+import { stripEfficiency } from './stripEfficiency.mjs';
 import { allocationPreview, orderKey } from './unitAllocation.mjs';
 import { demandSummary, matchesOrder, carryBox, planBalance } from './findQuantities.mjs';
 import { ref, shallowRef, computed, watch, onMounted, toRaw } from 'vue';
@@ -8,7 +9,7 @@ import {
     schedulerProConfig, uiHooks, colorState, searchState, stripNotesFor, noteKeyOf, stripNotesOf, setStripNotes, tipPoQuery, tipKeyOf, tipDataFromCache, warmTipCache, fetchBarHistory, barHistoryIds, invalidateBarHistory, buyerColorOf, autoBuyerColor, buyerKey, textOnColor, BUYER_PALETTE, styleColorOf, productTypeColor, PLAN_STATE_COLORS, recalcCapacity, planOrderDrop,
     pushFollowers, lockedBar, pullFlushFollowers, packBoardGaps, enforceSequentialLines, buildLineIndex, computeInsertStart, invalidateBarsByLine, barsOnLine, tryMergeAdjacent, keptApart, joinSideBySide, splitBarIntoPieces, mergeBars, nextStripEventCode, noteManualGap, lineIdOf, isHoldingRes, isSewingRes, isHoldId, firstHoldId, pickHoldId, floorLabelOf, setBarTooltipEnabled, removedDbEventIds, finishedDbEventIds, applyLearningCurves, deriveLcForPlacement, invalidateWorkDayCache,
     refreshGrandTotals, beginBoardInteraction, endBoardInteraction, isBoardInteracting, BAR_H_RATIO,
-    applyLineFormulaDuration, sopForRaw, lineCalcParams, tooltipEfficiency, simulateStrip, lcAtDone, rampDaysRun, holdCapacitySet, itemLabelOf, headerDayQty, prof, splitTargetAt, splitRunKeeping
+    applyLineFormulaDuration, sopForRaw, lineCalcParams, firstLineIdOf, tooltipEfficiency, simulateStrip, lcAtDone, rampDaysRun, holdCapacitySet, itemLabelOf, headerDayQty, prof, splitTargetAt, splitRunKeeping
 } from './AppConfig.js';
 import { plan as sopPlan } from './sopTimeline.mjs';
 import {
@@ -17,7 +18,7 @@ import {
     elapsedDays, isOffDay, calcRisk, fmtQty, fmtDate, fmtDateDdMonRr,
     addCalDays, randSmv, orderColor, mbmOrderNo, orderTypeOf, orderFamilyKey, VIEW_START, VIEW_END,
     nextStartAfter, WORK_MIN_PER_DAY, clampIntoWorkWindow, resolveProfileType, resolveProfileEfficiency,
-    computeLineUtil, formulaWorkingDays, isLateVsDelivery, planQtyOf, buyerDefaultEff,
+    computeLineUtil, formulaWorkingDays, isLateVsDelivery, planQtyOf,
     isLateVsTarget, earliestSewStart, sewTargetDay, SEW_START_AFTER_PCD_DAYS, SEW_END_BEFORE_DELIVERY_DAYS, workingMinutesBetween
 } from './planningData.js';
 import { deliveryMonthColor, lineOverrideOf, isLineOffDay, clampIntoLineWorkWindow, clampDropIntoDay, productTypeFor, erpOrderInfo, orderTwinOf, barBuyerOf, barOrderNo, barStyleOf, WORK_SNAP_MIN, planLeftOf } from './planningData.js';
@@ -84,9 +85,9 @@ const legendBar = computed(() => {
     let made = Number(r.made) || 0;
     if (!made && src.id) { try { made = madeOf(boardProdStore(), String(src.id)); } catch { /* none */ } }
     const lid  = src.lid || null;
-    const base = Number(r.planEff) > 0 ? Number(r.planEff) : (buyerDefaultEff(r.buyer) ?? (lid ? tooltipEfficiency(lid, r.productType) : null));
+    const base = lid ? tooltipEfficiency(isHoldId(lid) ? firstLineIdOf(getInstance()) : lid, r.productType) : null;
     const strip = Number(r.stripEff) > 0 ? Number(r.stripEff) : 100;
-    const result = base != null ? Math.round(base * strip / 100) : null;
+    const result = base != null ? Math.round(stripEfficiency(base, strip)) : null;
     const calDays = start && end ? Math.max(1, Math.round((end - start) / 864e5)) : null;
     return {
         order   : r.mbmOrder || mbmOrderNo(r.po, r.mbmOrder) || '—',
@@ -281,7 +282,7 @@ function snapshotBoardState(s) {
             start    : ev.startDate?.getTime?.() ?? null,
             end      : ev.endDate?.getTime?.() ?? null,
             eff      : Number(raw.stripEff) || 100,
-            peff     : Number(raw.planEff) || 0,
+            peff     : lid ? tooltipEfficiency(isHoldId(lid) ? firstLineIdOf(s) : lid, raw.productType) : 0,
             lcm      : raw.lcManual?.name || ''
         };
     }
@@ -1284,7 +1285,6 @@ async function runLiveOrderPlan(s, {
             mbmOrder : o.mbmOrder,
             productType : o.productType,
             color    : o.color,
-            planEff  : p.planEff,
             bufferDays : p.feas?.bufferDays,
             verdict,
             criticalPath : {
@@ -1595,7 +1595,7 @@ async function runLiveOrderPlan(s, {
         }
         // pieces a line makes per working day for this order (profile / line efficiency)
         const outPerDay = (l, o) => {
-            const eff = Math.max(Number(lineEfficiencyOf(l.id, profOf(o))) || 0, Number(l.eff) || 0) || 50;
+            const eff = stripEfficiency(lineEfficiencyOf(l.id, profOf(o)) || Number(l.eff) || 50, o.stripEff);
             const mins = (Number(l.manpower) || 50) * (Number(l.hours) > 0 ? Number(l.hours) * 60 : WORK_MIN_PER_DAY) * eff / 100;
             return Math.max(1, mins / (Number(o.smv) > 0 ? Number(o.smv) : 18));
         };
@@ -2443,7 +2443,13 @@ function applyApiBoardData(s, data) {
     clearDayPlanChips();
     // Every board open (fresh or cached) refreshes the shared efficiency
     // profiles from the DB; bars re-render once they arrive
-    loadEffProfilesDb().then(rows => { if (applyEffProfilesFromDb(rows)) getInstance()?.refreshRows?.(); }).catch(() => { /* offline */ });
+    loadEffProfilesDb().then(rows => {
+        if (s !== getInstance() || !applyEffProfilesFromDb(rows)) return;
+        clearDayPlanChips();
+        applyLearningCurves(s);
+        recalcCapacity(s);
+        s.refreshRows?.();
+    }).catch(() => { /* offline */ });
     withBoardBatch(s, () => loadBoardInline(s, data));
     apLockGuard = null;   // a freshly loaded board has no unsaved Auto Plan run
     boardDbState = snapshotBoardState(s);
@@ -2862,15 +2868,12 @@ const propsLine = computed(() => {
     };
 });
 
-const propsProfile = computed(() => {
-    const lid = propsLine.value?.id;
-    const pid = lid ? lineProfileMap.value[lid] : null;
-    return (pid && effList.value.find(p => p.id === pid)) || effList.value[0] || null;
-});
+const propsProfile = computed(() => profileOfLine(propsLine.value?.id));
 
 function profileOfLine(lid) {
+    if (isHoldId(lid)) lid = firstLineIdOf(getInstance());
     const pid = lid ? lineProfileMap.value[lid] : null;
-    return (pid && effList.value.find(p => p.id === pid)) || effList.value[0] || null;
+    return (pid && effList.value.find(p => p.id === pid)) || null;
 }
 
 function stripProfileType(raw, lid) {
@@ -2879,11 +2882,10 @@ function stripProfileType(raw, lid) {
 }
 
 function readProfileEff(raw, lid) {
-    const buyerEff = buyerDefaultEff(raw?.buyer);
-    if (buyerEff) return buyerEff;
+    if (isHoldId(lid)) lid = firstLineIdOf(getInstance());
     const profile = profileOfLine(lid);
     const pType = stripProfileType(raw, lid);
-    return resolveProfileEfficiency(profile?.values, pType, LINE_BY_ID[lid]?.eff) || 55;
+    return resolveProfileEfficiency(profile?.values, pType, LINE_BY_ID[lid]?.eff) || 50;
 }
 
 const propsRouteName = computed(() => {
@@ -5198,7 +5200,7 @@ function apLineRatePerDay(s, lid, raw) {
     const base = LINE_BY_ID[lid] || {};
     const manpower = Number(res?.data?.manpower) || base.manpower || 50;
     const hours = Number(res?.data?.hours) || base.hours || 0;
-    const eff = Math.max(Number(lineEfficiencyOf(lid, raw.profileType || raw.productType)) || 0, Number(res?.data?.eff) || base.eff || 0) || 50;
+    const eff = lineCalcParams(s, raw, lid).effPct;
     const mins = manpower * (hours > 0 ? hours * 60 : WORK_MIN_PER_DAY) * eff / 100;
     return Math.max(1, mins / (Number(raw.smv) > 0 ? Number(raw.smv) : 18));
 }
@@ -6510,7 +6512,7 @@ const DAY_ABBR = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 // Day capacity of a bar on its line (minutes) — manpower × hours × the
 // PRODUCT efficiency (profile value for the bar's product type, else the
-// line default), × strip efficiency; a plan efficiency set on the bar wins.
+// line default) × strip efficiency.
 // Used by the board day chips and the Planned schedule so both show the
 // same day output as the duration formula.
 function barDayCapacity(raw, lid) {
@@ -6775,21 +6777,16 @@ function propsUpdate() {
     // un-ticked, an Auto plan piece keeps its own flag (which never blocks)
     if (propsForm.value.keepSeparate) { raw.keepSeparate = true; raw.keepSepUser = true; }
     else { delete raw.keepSepUser; raw.keepSeparate = !!(raw.keepSeparate && (raw.split || raw.gapFill || raw.pieceOf != null)); }
-    raw.planEff      = pe;
 
     const lid = propsLine.value?.id;
     const pType = stripProfileType(raw, lid);
     const key = pType && pType !== '_Default' ? pType : '_Default';
-    let profile = propsProfile.value;
-    if (!profile && lid) {
-        const mapped = lineProfileMap.value[lid];
-        profile = effList.value.find(p => p.id === mapped) || effList.value[0];
-    }
+    const profile = propsProfile.value;
     if (profile) {
         if (!profile.values) profile.values = {};
         profile.values[key] = pe;
         raw.productType = pType || key;
-        saveEffState();
+        saveEffState(rec);
     }
 
     if (lid && !isHoldId(lid) && raw.status !== 'completed') {
@@ -8100,8 +8097,7 @@ function availableProductTypes(lineId) {
     const canDo = lineCanDo(LINE_BY_ID[lineId]);
     if (canDo.length) return canDo;
     const pid = lineId ? lineProfileMap.value[lineId] : null;
-    const profile = (pid && effList.value.find(p => p.id === pid))
-        || effList.value[0];
+    const profile = pid && effList.value.find(p => p.id === pid);
     const values = profile?.values || {};
     const named = Object.entries(values)
         .filter(([name, eff]) => name !== '_Default' && Number(eff) > 0)
@@ -8220,9 +8216,38 @@ function applyEffProfilesFromDb(rows) {
     return list.length;
 }
 
-function saveEffState() {
+// Compare against the last committed profiles in localStorage. The editor
+// mutates its Vue draft before Update, so comparing two Vue reads misses edits.
+function saveEffState(skipRecord = null) {
+    const s = getInstance();
+    const index = s && buildLineIndex(s);
+    const candidates = [];
+    for (const ev of s?.eventStore?.records || []) {
+        const raw = ev.data.raw;
+        if (!raw || raw.stage || ev === skipRecord || lockedBar(ev) || Number(raw.made) > 0) continue;
+        const lid = lineIdOf(s, ev, index);
+        if (!lid || isHoldId(lid)) continue;
+        candidates.push({ ev, lid, before : lineCalcParams(s, raw, lid).effPct });
+    }
     localStorage.setItem('mbm-eff-list', JSON.stringify(effList.value));
     localStorage.setItem('mbm-line-prof', JSON.stringify(lineProfileMap.value));
+    const changed = candidates.filter(({ ev, lid, before }) =>
+        lineCalcParams(s, ev.data.raw, lid).effPct !== before);
+    if (changed.length) {
+        beginBoardInteraction(s, 'batch');
+        try {
+            const lines = new Set();
+            for (const { ev, lid } of changed.sort((a,b) => a.ev.startDate - b.ev.startDate)) {
+                resizeBarForEfficiency(s, ev, lid);
+                lines.add(lid);
+            }
+            clearDayPlanChips();
+            applyLearningCurves(s, { lineIds : lines });
+            recalcCapacity(s);
+            markBoardDirty();
+        }
+        finally { endBoardInteraction(s); }
+    }
     // Sandbox session (no edit lock): efficiency tests stay LOCAL only
     if (boardReadOnly.value) return;
     // Mirror to the efficiency_profile table (line / product / eff% / smv)
@@ -8434,12 +8459,7 @@ function effUpdate() {
         if (Number(r.data.eff) > 0) p.values._Default = Number(r.data.eff);
     }
     saveEffState();
-    toast(`"${p.name}" saved — product efficiency update হলো (line efficiency আলাদা: Line eff & hours form)`, 'ok');
-    if (s) {
-        beginBoardInteraction(s, 'batch');
-        try { packBoardGaps(s); }
-        finally { endBoardInteraction(s); }
-    }
+    toast(`"${p.name}" saved. Save the board to keep revised strip dates.`, 'ok');
 }
 
 // ---------------------------------------------------------------------------
@@ -8809,7 +8829,7 @@ function buildEffProfileRows(s) {
     const rows = [];
     for (const l of LINES) {
         const pid = lineProfileMap.value[l.id];
-        const profile = (pid && effList.value.find(p => p.id === pid)) || effList.value[0];
+        const profile = pid && effList.value.find(p => p.id === pid);
         if (!profile) continue;
         for (const [pt, eff] of Object.entries(profile.values || {})) {
             const arr = smvAgg[`${l.id}|${pt}`];
@@ -11062,7 +11082,7 @@ function restoreIncompleteProjections(s) {
                 unitId : tpl.unitId ?? currentUnitId.value, unitName : tpl.unitName,
                 groupIncomplete : tpl.groupIncomplete, linkedPoCount : tpl.linkedPoCount, erpQty : orderQty,
                 confirmMismatch : { confirmed : tpl.groupIncomplete.confirmedQty, full : orderQty },
-                stripEff : src?.stripEff, planEff : src?.planEff,
+                stripEff : src?.stripEff,
                 qty : b.qty, reqMin : Math.round(b.qty * smv), dur, start, end,
                 progress : 0, status : 'draft', parked : !b.line, userPinned : true,
                 holdReason : b.line ? undefined : 'Group quantity not complete — the projected order is back',
@@ -12305,9 +12325,7 @@ function dpStripDaily(ev, line, planEff = 0) {
     const lid = s ? lineIdOf(s, ev) : line?.id;
     const sim = simulateStrip(s, ev.data.raw, lid, ev.startDate, ev.endDate);
     const map = {}, effMap = {}, sahMap = {};
-    // the efficiency the BOARD plans this strip with (the planner's own Plan
-    // Eff on the strip first, then buyer rule / product profile / line, × the
-    // strip efficiency) — the report must not work out a figure of its own
+    // Use the board's profile × strip result before the daily learning ramp.
     const eff = Number(sim.effPct) > 0 ? Number(sim.effPct) : (Number(planEff) || 0);
     for (const x of sim.days) {
         if (!x.q) continue;
@@ -13229,10 +13247,7 @@ function generateDayPlan({ quiet = false } = {}) {
         // Only the quantity actually planned INSIDE the range counts as
         // Plan Qty for the range report; Allocated Qty stays the full bar
         const { map : dailyMap, effMap : dailyEff, sahMap : dailySah, effPct : boardEff } = dpStripDaily(ev, line);
-        // Plan Eff % = the efficiency the board sized this strip with (planner,
-        // 2026-12-26: a G-Star strip planned at 45 % read 18 % here — the
-        // report took the buyer rule and skipped the strip's own Plan Eff, so
-        // Plan Efficiency and Daily SAH came out far below the plan)
+        // Share the board's profile × strip calculation.
         const planEff = Math.round(boardEff);
         let inRangeQty = 0;
         if (dpScope.value !== 'board') {
@@ -14721,7 +14736,7 @@ function applyProdUpdates(s, { push = true, cut = true } = {}) {
                 continue;
             }
 
-            const availMin = (line.availMin || 12000) * (raw.stripEff || 100) / 100;
+            const { availMin } = barDayCapacity(raw, lid);
             const smv      = Math.max(0.1, Number(raw.smv) || randSmv(raw.po));
             const target   = Math.max(1, Math.floor(availMin / smv));
 
@@ -21130,7 +21145,7 @@ const prioCls = p => p === 1 ? 'mb-prio-1' : p === 2 ? 'mb-prio-2' : 'mb-prio-3'
                         <b>Plan allocation</b> tab: a PREDICTION from the available orders alone (unplanned + replaced) — the bars already on the planning board are <b>not</b> considered;
                         the orders are placed by PCD and delivery on every unit's own lines against their whole capacity —
                         sewing start = PCD − {{ SEW_START_BEFORE_PCD }} days (never before today) · sewing end = order delivery − {{ SEW_END_BEFORE_SHIP }} days ·
-                        line capacity = active lines × working days × hours × manpower × efficiency (buyer rule → line profile per product → line efficiency) ÷ SMV ·
+                        line capacity = active lines × working days × hours × manpower × efficiency (product profile or line default × strip efficiency) ÷ SMV ·
                         factory calendar: weekly off days, changed-hours dates (0 = off), per-line hours ·
                         Build up curve when the run planned right before on the line is another product / style — a changed-style run that cannot finish the order must outlive the ramp, 1-day scraps are not booked ·
                         capacity is taken at the plan qty (+3 %), figures are order pieces ·

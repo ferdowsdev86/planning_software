@@ -1,3 +1,4 @@
+import { stripEfficiency } from './stripEfficiency.mjs';
 import { DateHelper, StringHelper } from '@bryntum/schedulerpro';
 import {
     LINES, LINE_BY_ID, STAGE_RESOURCES, DEPENDENCIES, ymdOf,
@@ -11,7 +12,7 @@ import {
     formulaWorkingDays, applyFormulaToRaw, snapWorkMinutes, WORK_MIN_PER_DAY, WORK_SNAP_MIN, isLateVsDelivery, isLateVsTarget, isDeliveryDelay, isProjectionRaw, isSwappedConfirmRaw, isPoGoneRaw, orderWashOf, sewCloseDay, finishLeadDays, earliestSewStart, sewTargetDay,
     dayCapacityFactor, hmToHours, calendarState,
     workDayUnits, planQtyOf, workingMinutesBetween,
-    buyerDefaultEff, deliveryMonthColor
+    deliveryMonthColor
 } from './planningData.js';
 import { fitBarLabel, tinyLabelLines, TINY_MAX_WIDTH } from './barLabelFit.mjs';
 // Bar height as a share of the row (CSS --mb-row-h × this; the drop ghost and
@@ -194,7 +195,7 @@ function tooltipProductType(po, lineId, preferred) {
         const map = lsJson('mbm-line-prof', {}) || {};
         const list = lsJson('mbm-eff-list', []) || [];
         const pid = lineId ? map[lineId] : null;
-        const profile = (pid && list.find(p => p.id === pid)) || list[0];
+        const profile = pid && list.find(p => p.id === pid);
         return resolveProfileType(po, profile?.values, preferred);
     }
     catch { /* ignore */ }
@@ -220,7 +221,7 @@ export function tooltipEfficiency(lineId, productType, fallbackEff) {
         const map = lsJson('mbm-line-prof', {}) || {};
         const list = lsJson('mbm-eff-list', []) || [];
         const pid = lineId ? map[lineId] : null;
-        const profile = (pid && list.find(p => p.id === pid)) || list[0];
+        const profile = pid && list.find(p => p.id === pid);
         const v = resolveProfileEfficiency(profile?.values, productType, fb);
         if (v > 0) return v;
     }
@@ -238,7 +239,7 @@ export function lineCalcParams(scheduler, raw, lineId) {
     const res = scheduler?.resourceStore?.getById(lineId);
     // RULE (planner, 2026-12-05): a strip on a Holding Row is sized EXACTLY as
     // it would be on the unit's line 1 — line 1's manpower and hours, its
-    // product profile / buyer rule, the strip's plan and strip efficiency —
+    // product profile and the strip multiplier —
     // so "12 days on line 1" is 12 days parked too (the row's bare 60 % made
     // a parked strip far longer than the line). Only a board without a line
     // falls back to the row's own figures.
@@ -250,21 +251,16 @@ export function lineCalcParams(scheduler, raw, lineId) {
         if (res?.data?.capSet) {
             return {
                 manpower : holdManpowerOf(raw),
-                effPct   : Math.max(1, Number(res.data.eff) || 1),
+                effPct   : stripEfficiency(Math.max(1, Number(res.data.eff) || 1), raw.stripEff),
                 mins     : Math.max(60, (Number(res.data.hours) || 10) * 60)
             };
         }
     }
     const manpower = Number(res?.data?.manpower ?? LINE_BY_ID[lineId]?.manpower) || 50;
     const lineEff  = Number(res?.data?.eff ?? LINE_BY_ID[lineId]?.eff) || 50;
-    // buyer rule (G-Star 40%) sits between the planner's own figure and the profile
-    const profileEff = buyerDefaultEff(raw.buyer) ?? tooltipEfficiency(lineId, raw.productType, lineEff);
-    const baseEff = Number(raw.planEff) > 0
-        ? Number(raw.planEff)
-        : (Number(profileEff) > 0 ? Number(profileEff) : lineEff);
-    const strip = Math.max(1, Number(raw.stripEff) || 100);
+    const baseEff = tooltipEfficiency(lineId, raw.productType, lineEff);
     const mins  = Number(res?.data?.hours) > 0 ? Number(res.data.hours) * 60 : WORK_MIN_PER_DAY;
-    return { manpower, effPct : baseEff * strip / 100, mins };
+    return { manpower, effPct : stripEfficiency(baseEff, raw.stripEff), mins };
 }
 
 // RAMP DAYS A BAR HAS BEHIND IT when it stands at `start` (planner,
@@ -884,7 +880,8 @@ function grandTotalMaps() {
             // Same day-wise distribution the Day Plan Report uses, but on the
             // REMAINING qty (order qty minus saved production) so the footer
             // matches what is actually left on the board after prod updates
-            const availMin = (line.availMin || 12000) * (raw.stripEff || 100) / 100;
+            const { manpower, mins, effPct } = lineCalcParams(s, raw, lid);
+            const availMin = manpower * mins * effPct / 100;
             const smv      = Math.max(0.1, Number(raw.smv) || randSmv(raw.po));
             const target   = Math.max(1, Math.floor(availMin / smv));
             const evMade   = Object.values(prodStore[String(ev.id)] || {})
@@ -917,9 +914,7 @@ function grandTotalMaps() {
                         const key = ymdKeyOf(d);
                         plan[key] = (plan[key] || 0) + q;
                         sah[key]  = (sah[key]  || 0) + q * smv / 60;
-                        effW[key] = (effW[key] || 0) + q * (Number(raw.planEff) > 0
-                            ? Number(raw.planEff)
-                            : (buyerDefaultEff(raw.buyer) ?? (tooltipEfficiency(lid, raw.productType, line.eff) || line.eff || 0)));
+                        effW[key] = (effW[key] || 0) + q * effPct;
                         lastKey = key;
                     }
                 }
@@ -928,9 +923,7 @@ function grandTotalMaps() {
             if (remaining > 0 && lastKey) {
                 plan[lastKey] += remaining;
                 sah[lastKey]  = (sah[lastKey] || 0) + remaining * smv / 60;
-                effW[lastKey] = (effW[lastKey] || 0) + remaining * (Number(raw.planEff) > 0
-                    ? Number(raw.planEff)
-                    : (buyerDefaultEff(raw.buyer) ?? (tooltipEfficiency(lid, raw.productType, line.eff) || line.eff || 0)));
+                effW[lastKey] = (effW[lastKey] || 0) + remaining * effPct;
             }
         }
     }
@@ -1376,7 +1369,7 @@ function lcTypeKey(po, lineId, preferred) {
         catch { lcProfCache = { map : {}, list : [] }; }
     }
     const pid = lineId ? lcProfCache.map[lineId] : null;
-    const profile = (pid && lcProfCache.list.find(p => p.id === pid)) || lcProfCache.list[0];
+    const profile = pid && lcProfCache.list.find(p => p.id === pid);
     return resolveProfileType(po, profile?.values, preferred);
 }
 
@@ -1494,7 +1487,7 @@ export function applyLearningCurves(scheduler, { lineIds = null } = {}) {
                 viaPlacement : manual ? true : !!raw.lc?.viaPlacement
             };
             // Tooltip data even when geometry stays untouched. Base eff
-            // (profile/plan eff × strip eff) shows for EVERY bar — with or
+            // (profile eff × strip eff) shows for EVERY bar — with or
             // without a ramp — so a strip-efficiency edit is always visible
             const { manpower, effPct, mins } = lineCalcParams(scheduler, raw, res.id);
             raw.lc.baseEffPct = Math.round(effPct * 10) / 10;
@@ -1806,12 +1799,7 @@ export function splitBar(scheduler, rec, { dur1 = null, qty2 = null }) {
 
     const orig = { ...raw };
     const manpower = Number(res?.data?.manpower ?? line.manpower) || 50;
-    const lineEff  = Number(res?.data?.eff ?? line.eff) || 50;
-    const profileEff = buyerDefaultEff(orig.buyer) ?? tooltipEfficiency(rid, orig.productType, lineEff);
-    const baseEff = Number(orig.planEff) > 0
-        ? Number(orig.planEff)
-        : (Number(profileEff) > 0 ? Number(profileEff) : lineEff);
-    const usedEff = baseEff * (Math.max(1, Number(orig.stripEff) || 100) / 100);
+    const usedEff = lineCalcParams(scheduler, orig, rid).effPct;
     let q1, q2, d1, d2;
 
     if (qty2 !== null) {
@@ -2391,7 +2379,7 @@ export function planOrderDrop(scheduler, order, resourceRecord, date) {
     const hint = line || LINE_BY_ID[order.suitable?.[0]] || LINES[0];
     const manpower = Number(resourceRecord.data?.manpower ?? hint?.manpower) || 50;
     const lineEff  = Number(resourceRecord.data?.eff ?? hint?.eff) || 50;
-    const profileEff = buyerDefaultEff(order.buyer) ?? tooltipEfficiency(resourceRecord.id, order.productType, lineEff);
+    const profileEff = lineCalcParams(scheduler, order, resourceRecord.id).effPct;
     const dropWorkMin = Number(resourceRecord.data?.hours) > 0
         ? Number(resourceRecord.data.hours) * 60 : WORK_MIN_PER_DAY;
     const reqMin = Math.round(order.qty * order.smv);
@@ -3830,17 +3818,16 @@ function renderTip4(e, r, { detail, poSummary, pending = false }) {
                 return `${day} ${p(x.getHours())}:${p(x.getMinutes())}`;
             };
             const ddMon = d => fmtDateDdMonRr(d ? new Date(d) : null) || ymd(d) || '—';
-            const lid   = e.resourceId ?? e.data.resourceId;
+            const assigned = e.resources?.[0]?.id ?? e.resourceId ?? e.data.resourceId;
+            const lid = isHoldId(assigned) ? firstLineIdOf() : assigned;
             const ptype = tooltipProductType(r.po, lid, r.productType);
             // Round for display — ERP FLOAT columns arrive as long float32
             // artifacts (e.g. 132.83999633789062)
             const smv   = Math.round((Number(r.smv) || randSmv(r.po)) * 100) / 100;
-            // The efficiency the bar is actually sized with: plan / product
-            // profile efficiency × strip efficiency (same as the formula)
-            const baseEffT = Number(r.planEff) > 0 ? Number(r.planEff) : (buyerDefaultEff(r.buyer) ?? tooltipEfficiency(lid, ptype));
+            const baseEffT = tooltipEfficiency(lid, r.productType);
             const stripT   = Number(r.stripEff) > 0 ? Number(r.stripEff) : 100;
             const eff      = stripT !== 100
-                ? `${Math.round(baseEffT * stripT / 100)}% (${baseEffT}% × strip ${stripT}%)`
+                ? `${Math.round(stripEfficiency(baseEffT, stripT))}% (${baseEffT}% × strip ${stripT}%)`
                 : `${baseEffT}%`;
             const order = mbmOrderNo(r.po, r.mbmOrder);
             const deliv = r.ship ? new Date(r.ship) : orderDeliveryOf(r.ship);
@@ -4170,8 +4157,8 @@ function renderTip4(e, r, { detail, poSummary, pending = false }) {
           ${R('Profile', enc(applied ? (lc.profileName || '—') : '—'))}
           ${R('Product type', enc(lc.typeKey || ptype || '—'))}
           ${R('Base eff', enc(Number(r.stripEff) > 0 && Number(r.stripEff) !== 100
-              ? `${lc.baseEffPct ?? Math.round(baseEffT * stripT / 100)}% (${baseEffT}% × strip ${Number(r.stripEff)}%)`
-              : `${lc.baseEffPct ?? baseEffT}%`))}
+              ? `${Math.round(stripEfficiency(baseEffT, stripT))}% (${baseEffT}% × strip ${Number(r.stripEff)}%)`
+              : `${baseEffT}%`))}
         </div>
         ${dayRows ? `<table class="tip4-po-tbl tip4-lc-tbl">
           <thead><tr><th>Ramp</th><th>Applied eff</th><th>Daily capacity</th></tr></thead>

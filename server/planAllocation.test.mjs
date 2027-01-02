@@ -46,7 +46,7 @@ test('a saved bar keeps its minutes: only the free part of the day is used', () 
     near(o.days['2026-11-03'], Math.round(1800 * 10000 / 10300));
 });
 
-test('efficiency: buyer rule beats the profile, the profile beats the line, _Default fills the gap', () => {
+test('efficiency: the profile applies across buyers, _Default fills the gap', () => {
     assert.equal(profileEfficiency({ Pant : 70, _Default : 55 }, 'Pant', 60), 70);
     assert.equal(profileEfficiency({ '5 Pkt Pant' : 70, _Default : 55 }, 'pant', 60), 70);   // substring match
     assert.equal(profileEfficiency({ Shirt : 70, _Default : 55 }, 'Pant', 60), 55);
@@ -56,10 +56,10 @@ test('efficiency: buyer rule beats the profile, the profile beats the line, _Def
     // window 2 Nov → 3 Nov (late? no: PCD−8 = 2 Nov, ship−7 = 3 Nov) → two days
     const base = mk('X', {});                                   // 60 % → 1,800 / day
     const prof = mk('X', { 'Line 01' : { Pant : 90 } });        // 90 % → 2,700 / day
-    const gstar = mk('G-Star RAW', { 'Line 01' : { Pant : 90 } });   // 40 % → 1,200 / day
+    const gstar = mk('G-Star RAW', { 'Line 01' : { Pant : 90 } });   // same profile across buyers
     near(base.days['2026-11-02'], Math.round(1800 * 100000 / 103000));
     near(prof.days['2026-11-02'], Math.round(2700 * 100000 / 103000));
-    near(gstar.days['2026-11-02'], Math.round(1200 * 100000 / 103000));
+    near(gstar.days['2026-11-02'], prof.days['2026-11-02']);
 });
 
 test('learning curve: a product / style changeover ramps the first 3 working days, a continuation does not', () => {

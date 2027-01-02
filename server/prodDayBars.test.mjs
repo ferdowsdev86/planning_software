@@ -56,3 +56,17 @@ test('prevRunKey: the run that ended right before the bar, not a later one', () 
     assert.equal(prevRunKey(bars, '2026-11-04T08:00:00'), 'shorts|z9999');
     assert.equal(prevRunKey(bars, '2026-10-20T08:00:00'), null);
 });
+
+test('daily production uses the current product profile and saved strip multiplier across units', () => {
+    for (const name of ['MBM Line 01', 'CEIL Line 01', 'Line 01']) {
+        const ctx = { cal : cal(), profiles : { [name] : { Chino : 100 } } };
+        const saved = bar({ style : '000AZF', productType : 'Chino', stripEff : 90, planEff : 60 });
+        const first = simulateBar(ctx, { ...LINE, name }, saved);
+        assert.equal(first.eff, 90);
+        assert.equal(first.days.get('2026-11-01'), 2700);
+        ctx.profiles[name].Chino = 50;
+        assert.equal(simulateBar(ctx, { ...LINE, name }, saved).eff, 45);
+        delete saved.stripEff;
+        assert.equal(simulateBar(ctx, { ...LINE, name }, saved).eff, 50);
+    }
+});

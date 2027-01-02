@@ -226,11 +226,8 @@ function eventNotesPayload(raw, onHold, unitId = null) {
     // Production already cut off the SAVED start — a reload must not cut it again
     const cutMade = Number(raw._cutMade ?? raw.madeBase) || 0;
     notes.madeBase = cutMade;       // explicit, 0 included — no server inference
-    // Strip/profile efficiency edits from the properties dialog must survive
-    // a reload — without them the duration formula re-runs on the old values
-    // and the bar snaps back to its pre-edit length
+    // Only the multiplier belongs to the strip. The line owns the profile.
     if (Number(raw.stripEff) > 0 && Number(raw.stripEff) !== 100) notes.stripEff = Number(raw.stripEff);
-    if (Number(raw.planEff) > 0) notes.planEff = Number(raw.planEff);
     if (raw.keepSeparate) notes.keepSeparate = true;
     if (raw.keepSepUser) notes.keepSepUser = true;   // the planner's own "Keep separate" tick
     // a gap-fill piece stays linked to its order (Orders list status) across reloads
@@ -439,7 +436,6 @@ function buildEventRaw(e, effUnitId, qty, orderQty, smv, dur, start, end, ship, 
         // Saved efficiency edits (Strip/Order properties dialog) come back so
         // the duration formula reproduces the edited bar after reload
         stripEff     : Number(noteGroup.stripEff) > 0 ? Number(noteGroup.stripEff) : 100,
-        planEff      : Number(noteGroup.planEff) > 0 ? Number(noteGroup.planEff) : 0,
         keepSeparate : !!noteGroup.keepSeparate,
         keepSepUser  : !!noteGroup.keepSepUser,
         gapFill      : !!noteGroup.gapFill,
